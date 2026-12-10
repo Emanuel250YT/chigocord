@@ -57,7 +57,7 @@ pub fn strip(ui: &mut Ui, message: &Message) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for reaction in &message.reactions {
-            let response = chip(ui, reaction);
+            let response = chip(ui, message.id, reaction);
             let name = reaction.emoji.name.clone().unwrap_or_default();
             let tip = if reaction.emoji.id.is_some() { format!(":{name}:") } else { name };
             if response.on_hover_text(tip).clicked() {
@@ -79,7 +79,7 @@ pub fn strip(ui: &mut Ui, message: &Message) {
     });
 }
 
-fn chip(ui: &mut Ui, reaction: &Reaction) -> egui::Response {
+fn chip(ui: &mut Ui, message: Id, reaction: &Reaction) -> egui::Response {
     let (background, border) = if reaction.me { (theme::ACCENT.gamma_multiply(0.15), theme::ACCENT) } else { (theme::EMBED, theme::EMBED) };
     let inner = fill(background).stroke(Stroke::new(1.0, border)).corner_radius(8.0).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -89,7 +89,7 @@ fn chip(ui: &mut Ui, reaction: &Reaction) -> egui::Response {
             ui.label(RichText::new(reaction.count.to_string()).font(theme::bold(13.0)).color(color));
         });
     });
-    ui.interact(inner.response.rect, egui::Id::unique(("reaction", reaction.emoji.id, reaction.emoji.name.clone())), Sense::click())
+    ui.interact(inner.response.rect, egui::Id::unique(("reaction", message, reaction.emoji.id, reaction.emoji.name.clone())), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
 }
 

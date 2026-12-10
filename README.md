@@ -114,8 +114,14 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 - Names in the chat take the color of the person's highest colored role, as in Discord; the roles
   of authors seen only in history are asked for over the gateway.
 - Clicking a name or picture (in the chat, the member list or a call) opens the person's profile
-  card: names, status, activity, roles and a Message button. Right-clicking opens their menu
-  (Message, Mention, add or remove as a friend, their volume in a call, Copy ID).
+  card: banner, names, pronouns, about me, member since, roles, and Message, Call and More; the
+  picture opens large, and View Full Profile shows mutual servers and friends and connected
+  accounts. Right-clicking opens their menu (Message, Call, Mention, add or remove as a friend,
+  Block, their volume or mute in a call, Copy ID).
+- Reactions: click one to add or take back yours, or open the emoji picker (server emojis and
+  the common ones, with search) from a message's hover button, its reactions or its menu.
+- Join servers from an invite link or code, leave them, and mute servers, channels and direct
+  messages.
 - Friends: the home screen lists friends online or all of them, pending requests (accept,
   ignore, cancel) and blocked people, and adds friends by username.
 - Group DMs: add friends to a group from its header; the owner removes people from their menu.
@@ -149,7 +155,10 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   when there is none. 720p30 to 1440p60. The stream has its own voice-gateway connection with
   DAVE end-to-end encryption of every frame, and never sends a frame in the clear when the call
   uses DAVE. A preview of what goes out shows in the voice channel's view, the call and the
-  stream panel.
+  stream panel. Full-screen games are captured too.
+- Streams follow the network: lost packets in the server's reports, or frames backing up, lower
+  the bitrate (never under 30%) so frames keep arriving whole at the same size and frame rate;
+  it climbs back when the network is clean.
 
 ### Desktop and performance
 
@@ -224,7 +233,8 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   DAVE, Opus); cpal opens the microphone and speakers and converts to and from 48 kHz; RNNoise
   cleans the microphone.
 - `src/stream/`: screen sharing. `capture.rs` (DXGI duplication, grid, scaling to NV12, pointer),
-  `encoder.rs` (Media Foundation H.264 on NVENC, AMF, Quick Sync or the CPU), `rtp.rs` (H.264
+  `encoder.rs` (Media Foundation H.264 on NVENC, AMF, Quick Sync or the CPU), `rate.rs` (the
+  bitrate against packet loss), `rtp.rs` (H.264
   RTP packets, RTCP sender reports and feedback, and the `_rtpsize` transport encryption),
   `connection.rs` (the stream's voice gateway, UDP and DAVE transitions), `mod.rs` (Go Live
   signalling, the capture thread and the preview).

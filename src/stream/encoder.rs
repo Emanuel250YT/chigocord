@@ -222,6 +222,19 @@ pub struct Encoder {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
+    /// Changes the bitrate while encoding (Media Foundation encoders take it between frames).
+    /// Returns false when this encoder doesn't allow it.
+    pub fn set_bitrate(&mut self, bits: u32) -> bool {
+        let Some(codec) = &self.codec else { return false };
+        let done = unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bits)) }.is_ok();
+        if done {
+            self.settings.bitrate = bits;
+        }
+        done
+    }
+}
+
+impl Encoder {
     pub fn new(choice: Choice, settings: Settings) -> anyhow::Result<Self> {
         start_media_foundation()?;
         let hardware: Vec<IMFActivate> = if choice == Choice::Software { Vec::new() } else { enumerate(true) };
