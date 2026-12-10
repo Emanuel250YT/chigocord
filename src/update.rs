@@ -196,7 +196,10 @@ pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> an
     if actual != expected {
         bail!("{} does not match its SHA-256 (got {actual}, expected {expected})", zip.name);
     }
-    verify(&RELEASE_KEY, &bytes, &signature).with_context(|| format!("{} is not signed by Chigocord's release key", zip.name))?;
+    // The signature covers the version too, so an older signed zip published under a newer tag
+    // (a downgrade) does not pass.
+    verify(&RELEASE_KEY, &manifest(&latest, &actual), &signature)
+        .with_context(|| format!("{} is not signed by Chigocord's release key as version {latest}", zip.name))?;
     let exe = exe.to_owned();
     tokio::task::spawn_blocking(move || {
         let program = extract(&bytes, "chigocord.exe")?;
@@ -204,6 +207,11 @@ pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> an
     })
     .await??;
     Ok(Some(latest))
+}
+
+/// What a release's signature covers: its version and the SHA-256 of its zip.
+fn manifest(version: &str, sha256: &str) -> Vec<u8> {
+    format!("chigocord-update\n{version}\n{sha256}\n").into_bytes()
 }
 
 /// Checks `signature` (base64, as `sign` writes it) over `data` against the public key `key`.
@@ -226,12 +234,15 @@ fn sign(seed: &str, data: &[u8]) -> anyhow::Result<String> {
     Ok(STANDARD.encode(key.sign(data).to_bytes()))
 }
 
-/// `--sign-release <zip>` in the release workflow: writes `<zip>.sig`, signed with the key in the
-/// `CHIGOCORD_SIGNING_KEY` environment variable, and checks it against the key built in, so a
-/// release signed with any other key fails here and not on people's computers.
+/// `--sign-release <zip>` in the release workflow: writes `<zip>.sig`, the signature of this
+/// build's version and the zip's SHA-256 with the key in the `CHIGOCORD_SIGNING_KEY` environment
+/// variable. It checks the key against the one built in, so a release signed with any other key
+/// fails here and not on people's computers.
 pub fn sign_release(zip: &Path) -> anyhow::Result<PathBuf> {
     let seed = std::env::var("CHIGOCORD_SIGNING_KEY").context("CHIGOCORD_SIGNING_KEY is not set")?;
-    let data = std::fs::read(zip).with_context(|| format!("reading {}", zip.display()))?;
+    let bytes = std::fs::read(zip).with_context(|| format!("reading {}", zip.display()))?;
+    let sha256: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let data = manifest(env!("CARGO_PKG_VERSION"), &sha256);
     let signature = sign(&seed, &data)?;
     verify(&RELEASE_KEY, &data, &signature).context("CHIGOCORD_SIGNING_KEY is not the key this build trusts")?;
     let mut out = zip.as_os_str().to_owned();
@@ -369,7 +380,7 @@ fn extract(zip: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use std::io::Write;
 
-    use crate::update::{extract, install, newer, sibling, sign, verify};
+    use crate::update::{extract, install, manifest, newer, sibling, sign, verify};
 
     /// A zip as `Compress-Archive` writes one: a folder, then the files, deflated or stored.
     fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -437,6 +448,11 @@ mod tests {
         assert!(verify(&other, &zip, &signature).is_err());
         assert!(verify(&public, &zip, "not base64!").is_err());
         assert!(verify(&public, &zip, "c2hvcnQ=").is_err());
+        // A signed release republished under another version does not pass.
+        let hash = "ab".repeat(32);
+        let signed = sign(&seed, &manifest("0.2.0", &hash)).unwrap();
+        assert!(verify(&public, &manifest("0.2.0", &hash), &signed).is_ok());
+        assert!(verify(&public, &manifest("0.9.0", &hash), &signed).is_err());
     }
 
     #[test]
