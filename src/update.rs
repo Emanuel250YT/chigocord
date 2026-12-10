@@ -1,8 +1,12 @@
 //! Updates from GitHub. A while after start, and every six hours, the latest release is compared
-//! with this build. A newer one is downloaded, its zip checked against the SHA-256 published with
-//! it, and its executable put in place of the running one (Windows lets a running executable be
-//! renamed, not overwritten). The new version runs from the next start; the app offers to
-//! restart now. The previous executable is deleted at the next start.
+//! with this build. A newer one is downloaded, its zip checked against the ed25519 signature and
+//! the SHA-256 published with it, and its executable put in place of the running one (Windows
+//! lets a running executable be renamed, not overwritten). The new version runs from the next
+//! start; the app offers to restart now. The previous executable is deleted at the next start.
+//!
+//! The signature is what makes an update trusted: the SHA-256 only proves the download is whole,
+//! since whoever can publish a zip can publish its hash. The signing key's private half never
+//! goes in the repository; the release workflow reads it from the `UPDATE_SIGNING_KEY` secret.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,12 +14,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::cache::debug_log;
 
 const LATEST: &str = "https://api.github.com/repos/Emanuel250YT/chigocord/releases/latest";
+/// The public half of the ed25519 key that signs release zips.
+const RELEASE_KEY: [u8; 32] = [
+    201, 181, 169, 221, 15, 41, 242, 78, 86, 53, 139, 148, 4, 192, 182, 139, 57, 232, 94, 90, 154, 42, 169, 200, 238, 188, 212, 243, 58, 165, 229, 141,
+];
 /// Long enough after start not to compete with logging in and the first screen.
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -164,7 +175,14 @@ pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> an
     let zip = release.assets.iter().find(|a| a.name.ends_with("-windows-x64.zip")).ok_or_else(|| anyhow!("release {latest} has no Windows zip"))?;
     let sum_name = format!("{}.sha256", zip.name);
     let sum = release.assets.iter().find(|a| a.name == sum_name).ok_or_else(|| anyhow!("release {latest} has no {sum_name}"))?;
+    let signature_name = format!("{}.sig", zip.name);
+    let signature = release
+        .assets
+        .iter()
+        .find(|a| a.name == signature_name)
+        .ok_or_else(|| anyhow!("release {latest} has no {signature_name}, so it is not installed"))?;
     downloading(&latest);
+    let signature = http.get(&signature.browser_download_url).send().await?.error_for_status()?.text().await?;
     let expected = http.get(&sum.browser_download_url).send().await?.error_for_status()?.text().await?;
     let expected = expected.split_whitespace().next().unwrap_or_default().to_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -178,6 +196,7 @@ pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> an
     if actual != expected {
         bail!("{} does not match its SHA-256 (got {actual}, expected {expected})", zip.name);
     }
+    verify(&RELEASE_KEY, &bytes, &signature).with_context(|| format!("{} is not signed by Chigocord's release key", zip.name))?;
     let exe = exe.to_owned();
     tokio::task::spawn_blocking(move || {
         let program = extract(&bytes, "chigocord.exe")?;
@@ -185,6 +204,41 @@ pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> an
     })
     .await??;
     Ok(Some(latest))
+}
+
+/// Checks `signature` (base64, as `sign` writes it) over `data` against the public key `key`.
+fn verify(key: &[u8; 32], data: &[u8], signature: &str) -> anyhow::Result<()> {
+    let signature = STANDARD.decode(signature.trim()).context("the signature is not base64")?;
+    let signature = Signature::from_slice(&signature).context("the signature has the wrong length")?;
+    let key = VerifyingKey::from_bytes(key).context("bad public key")?;
+    key.verify_strict(data, &signature).context("the signature does not match")?;
+    Ok(())
+}
+
+/// The base64 signature of `data` by the ed25519 key whose 32-byte seed is `seed` (base64).
+fn sign(seed: &str, data: &[u8]) -> anyhow::Result<String> {
+    let seed: [u8; 32] = STANDARD
+        .decode(seed.trim())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| anyhow!("the signing key must be a base64 32-byte seed"))?;
+    let key = SigningKey::from_bytes(&seed);
+    Ok(STANDARD.encode(key.sign(data).to_bytes()))
+}
+
+/// `--sign-release <zip>` in the release workflow: writes `<zip>.sig`, signed with the key in the
+/// `CHIGOCORD_SIGNING_KEY` environment variable, and checks it against the key built in, so a
+/// release signed with any other key fails here and not on people's computers.
+pub fn sign_release(zip: &Path) -> anyhow::Result<PathBuf> {
+    let seed = std::env::var("CHIGOCORD_SIGNING_KEY").context("CHIGOCORD_SIGNING_KEY is not set")?;
+    let data = std::fs::read(zip).with_context(|| format!("reading {}", zip.display()))?;
+    let signature = sign(&seed, &data)?;
+    verify(&RELEASE_KEY, &data, &signature).context("CHIGOCORD_SIGNING_KEY is not the key this build trusts")?;
+    let mut out = zip.as_os_str().to_owned();
+    out.push(".sig");
+    let out = PathBuf::from(out);
+    std::fs::write(&out, signature).with_context(|| format!("writing {}", out.display()))?;
+    Ok(out)
 }
 
 /// Whether version `a` is newer than `b` ("0.10.0" > "0.9.3").
@@ -315,7 +369,7 @@ fn extract(zip: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use std::io::Write;
 
-    use crate::update::{extract, install, newer, sibling};
+    use crate::update::{extract, install, newer, sibling, sign, verify};
 
     /// A zip as `Compress-Archive` writes one: a folder, then the files, deflated or stored.
     fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -367,6 +421,22 @@ mod tests {
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn only_zips_signed_with_the_release_key_pass() {
+        use base64::Engine;
+        let seed = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let public = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
+        let zip = b"the release zip".to_vec();
+        let signature = sign(&seed, &zip).unwrap();
+        assert!(verify(&public, &zip, &signature).is_ok());
+        assert!(verify(&public, &zip, &format!("{signature}\n")).is_ok());
+        assert!(verify(&public, b"another zip", &signature).is_err());
+        let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes();
+        assert!(verify(&other, &zip, &signature).is_err());
+        assert!(verify(&public, &zip, "not base64!").is_err());
+        assert!(verify(&public, &zip, "c2hvcnQ=").is_err());
     }
 
     #[test]

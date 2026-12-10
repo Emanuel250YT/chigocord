@@ -84,8 +84,8 @@ installed. Your login is kept in Windows Credential Manager and the cache in
 `%LOCALAPPDATA%\Chigocord`; closing the window keeps Chigocord in the notification area.
 
 From 0.2.0 on, Chigocord updates itself: it checks the GitHub releases, downloads a newer zip,
-checks its SHA-256 against the one published with it and puts the new `chigocord.exe` in place
-for the next start (a green download mark in the server rail restarts into it now). It can be
+installs it only if it carries a valid ed25519 signature by the release key built into Chigocord
+(and matches its SHA-256), and puts the new `chigocord.exe` in place for the next start (a green download mark in the server rail restarts into it now). It can be
 turned off in **Settings > Updates**. The folder has to be writable, so keep it out of
 `Program Files`.
 
@@ -229,7 +229,8 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   `connection.rs` (the stream's voice gateway, UDP and DAVE transitions), `mod.rs` (Go Live
   signalling, the capture thread and the preview).
 - `src/settings.rs`, `src/tray.rs`: options, start with Windows, the notification-area icon.
-- `src/update.rs`: automatic updates from the GitHub releases (SHA-256 check, executable swap).
+- `src/update.rs`: automatic updates from the GitHub releases (ed25519 signature and SHA-256
+  checks, executable swap).
 - `src/uploads.rs`, `src/media.rs`, `src/folders.rs`: file uploads, GIF and sticker URLs, and
   the server folder layout.
 - `src/captcha.rs`: the hCaptcha window Discord asks for at some logins, in a WebView2 child

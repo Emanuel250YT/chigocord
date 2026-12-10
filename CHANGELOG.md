@@ -17,8 +17,9 @@ All notable changes to Chigocord are listed here. The format follows
   `settings.json`.
 - Group DMs: add friends to a group from its header (up to 10 people), and the group's owner can
   remove people from the person menu.
-- Automatic updates: Chigocord checks its GitHub releases, downloads a newer version, checks its
-  SHA-256 and installs it for the next start, with a button to restart now. It can be turned off
+- Automatic updates: Chigocord checks its GitHub releases, downloads a newer version, installs
+  it only when it is signed by the release key built into Chigocord (ed25519) and matches its
+  SHA-256, and runs it from the next start, with a button to restart now. It can be turned off
   in the settings. Versions before 0.2.0 have to be updated by hand once.
 - Automatic gain control for the microphone (on by default).
 
