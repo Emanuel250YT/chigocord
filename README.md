@@ -1,26 +1,71 @@
+<div align="center">
+
+<img src="assets/icon.png" width="104" alt="Chigocord logo">
+
 # Chigocord
 
-A native Discord client written in Rust. No Electron, no Chromium, no JavaScript: one small
-executable that opens in milliseconds.
+**A native Discord client for Windows, written in Rust.**<br>
+No Electron, no Chromium, no JavaScript: one executable that opens in milliseconds.
 
+[![CI](https://github.com/Emanuel250YT/chigocord/actions/workflows/ci.yml/badge.svg)](https://github.com/Emanuel250YT/chigocord/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/Emanuel250YT/chigocord?label=release&color=2ea043)](https://github.com/Emanuel250YT/chigocord/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Emanuel250YT/chigocord/total?color=2ea043)](https://github.com/Emanuel250YT/chigocord/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.95%2B-CE422B?logo=rust&logoColor=white)
+
+[**Download for Windows**](https://github.com/Emanuel250YT/chigocord/releases/latest) ·
+[Website](https://emanuel250yt.github.io/chigocord/) ·
+[Build from source](#build-from-source) ·
+[Changelog](CHANGELOG.md)
+
+<img src="docs/screenshots/chat.png" width="920" alt="Chigocord showing a server channel with an embed, a code block, mentions and a GIF, next to the member list">
+
+</div>
+
+> [!WARNING]
 > **Unofficial.** Chigocord is not made or endorsed by Discord. Third-party clients are against
 > Discord's Terms of Service and an account that uses one can be suspended. Use it at your own risk.
 
-## Why it starts fast
+## Highlights
 
-- The window is native (egui on OpenGL), so there is no browser engine to boot.
-- At launch, three things run in parallel: the window opens, the last session (servers,
-  channels and recent messages) is read from disk, and the saved login is read and the gateway
-  dialed on a background tokio runtime. The first frame already has content.
-- The gateway speaks zlib-stream compressed JSON. Payloads are parsed into typed structs on the
-  network threads, so the UI thread never parses JSON.
-- Avatars, server icons and emojis are cached on disk and painted on the first frame of the
-  next launch.
+|  |  |
+|---|---|
+| **Native and fast** | egui on OpenGL, no browser engine. The window opens with your last session from disk while the gateway connects. |
+| **Voice with end-to-end encryption** | Server voice channels and DM calls over DAVE, a voice gate, device pickers and RNNoise noise suppression. |
+| **Go Live, several screens at once** | DXGI capture laid out in a grid and encoded to H.264 on the graphics card (NVENC, AMF, Quick Sync) or the CPU. |
+| **Light on memory** | Only what is on screen is loaded; about 10 MB of the app's own data, and about 15 MB in the background. |
+| **The chat you expect** | Discord markdown, replies, embeds, GIFs, stickers, reactions, uploads with drag and drop, server folders. |
 
-`chigocord --bench` measures the startup (window on screen, Discord's READY), writes the numbers
-to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
+## Screenshots
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/call.png" alt="A voice channel with four tiles and a live stream"></td>
+    <td><img src="docs/screenshots/screen-share.png" alt="Choosing two screens and the stream quality before going live"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/profile.png" alt="A profile card with status, activity and roles"></td>
+    <td><img src="docs/screenshots/settings.png" alt="Settings with device pickers, noise suppression and input sensitivity"></td>
+  </tr>
+</table>
+
+## Download
+
+1. Download `Chigocord-<version>-windows-x64.zip` from the
+   [latest release](https://github.com/Emanuel250YT/chigocord/releases/latest) and extract it.
+2. Run `chigocord.exe`. The executable is not signed, so Windows SmartScreen may warn you:
+   choose **More info**, then **Run anyway**.
+3. Log in by scanning the QR code with the Discord phone app (**Settings > Scan QR Code**), or
+   paste a token.
+
+Needs 64-bit Windows 10 or 11. The Visual C++ runtime is in the zip, so nothing else has to be
+installed. Your login is kept in Windows Credential Manager and the cache in
+`%LOCALAPPDATA%\Chigocord`; closing the window keeps Chigocord in the notification area.
 
 ## Features
+
+### Chat
 
 - QR login (scan with the Discord phone app), the same handshake discord.com uses; the token is
   stored in Windows Credential Manager. Logging in with a pasted token also works.
@@ -51,11 +96,14 @@ to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
 - Server folders: drag servers onto each other or into folders, rename and recolor them. The
   first run imports the folders from your Discord settings; after that they are kept locally
   (`folders.json`) and not synced back.
-- Voice: join server voice channels, start calls in direct messages, answer or decline incoming
-  calls, mute and deafen. The voice connection is end-to-end encrypted with DAVE, as Discord
-  requires. A voice-activity gate sends audio only while you talk, and the people talking get a
-  green ring. There is no echo cancellation, so use headphones. Settings pick the microphone and
-  the speakers and set the input sensitivity against a live meter of your voice.
+
+### Voice and screen sharing
+
+- Join server voice channels, start calls in direct messages, answer or decline incoming calls,
+  mute and deafen. The voice connection is end-to-end encrypted with DAVE, as Discord requires.
+  A voice-activity gate sends audio only while you talk, and the people talking get a green ring.
+  There is no echo cancellation, so use headphones. Settings pick the microphone and the
+  speakers and set the input sensitivity against a live meter of your voice.
 - Noise suppression (on by default): RNNoise, through the pure Rust `nnnoiseless`, takes steady
   noise such as a fan out of the microphone, and with it on the voice gate opens only for speech.
 - Clicking a voice channel joins it and shows its view: a tile for everyone in it (talking, muted,
@@ -65,8 +113,12 @@ to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
   side, three or four in two rows) with the mouse pointer drawn in, and encoded to H.264 by the
   graphics card through Media Foundation: NVIDIA NVENC, AMD AMF or Intel Quick Sync, or the CPU
   when there is none. 720p30 to 1440p60. The stream has its own voice-gateway connection with
-  DAVE end-to-end encryption of every frame. A preview of what goes out shows in the voice
-  channel's view, the call and the stream panel.
+  DAVE end-to-end encryption of every frame, and never sends a frame in the clear when the call
+  uses DAVE. A preview of what goes out shows in the voice channel's view, the call and the
+  stream panel.
+
+### Desktop and performance
+
 - Runs in the notification area: closing the window keeps it connected (optional), and it can
   start with Windows, minimized. Settings live in `settings.json`.
 - Light on memory: only the pictures on screen are loaded, and those not drawn for 20 seconds
@@ -79,6 +131,8 @@ to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
   open, most of it the OpenGL driver (Chigocord's own data is about 10 MB), and about 15 MB in
   the background.
 
+## Status
+
 Not yet: watching other people's streams, camera video, threads and forums, editing or deleting
 your own messages, adding reactions, notifications.
 
@@ -86,23 +140,44 @@ Screen sharing was tested locally (capture, layout and encoding with `--probe-st
 the CPU encoder) but the Go Live protocol is written from the desktop client's behavior and other
 open source clients; it is the part most likely to need fixes against Discord's servers.
 `debug.log` (next to `settings.json`) records each stream connection, the DAVE transitions and
-whether Discord's server reports receiving the video; it never holds tokens or keys.
+whether Discord's server reports receiving the video; it never holds tokens or keys. Attach it to
+[bug reports](https://github.com/Emanuel250YT/chigocord/issues/new/choose).
 
-## Build and run
+## Why it starts fast
+
+- The window is native (egui on OpenGL), so there is no browser engine to boot.
+- At launch, three things run in parallel: the window opens, the last session (servers,
+  channels and recent messages) is read from disk, and the saved login is read and the gateway
+  dialed on a background tokio runtime. The first frame already has content.
+- The gateway speaks zlib-stream compressed JSON. Payloads are parsed into typed structs on the
+  network threads, so the UI thread never parses JSON.
+- Avatars, server icons and emojis are cached on disk and painted on the first frame of the
+  next launch.
+
+`chigocord --bench` measures the startup (window on screen, Discord's READY), writes the numbers
+to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
+
+## Build from source
+
+You need Rust 1.95 or newer, Visual Studio 2022 with the C++ tools, and CMake (voice builds Opus
+with it).
 
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings, --demo-profile
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings, --demo-profile, --demo-quiet
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo test
 ```
 
 Release builds use fat LTO and are stripped; the executable is in `target/release/`.
+`.cargo/config.toml` pins the Visual Studio 2022 CMake generator, because CMake 4.0 does not know
+Visual Studio 2026. `build.rs` embeds the app manifest that turns on the segment heap.
 
-Voice needs CMake to build Opus. `.cargo/config.toml` pins the Visual Studio 2022 generator,
-because CMake 4.0 does not know Visual Studio 2026.
+Every push and pull request runs Clippy, the tests and a build on Windows
+([CI](.github/workflows/ci.yml)); pushing a `v*` tag builds the release zip and publishes it
+([Release](.github/workflows/release.yml)).
 
 ## Layout
 
@@ -112,7 +187,8 @@ because CMake 4.0 does not know Visual Studio 2026.
   properties).
 - `src/session.rs`: the network side; the UI sends commands and receives events.
 - `src/voice.rs`, `src/audio.rs`: calls. songbird runs the voice connection (voice gateway, UDP,
-  DAVE, Opus); cpal opens the microphone and speakers and converts to and from 48 kHz.
+  DAVE, Opus); cpal opens the microphone and speakers and converts to and from 48 kHz; RNNoise
+  cleans the microphone.
 - `src/stream/`: screen sharing. `capture.rs` (DXGI duplication, grid, scaling to NV12, pointer),
   `encoder.rs` (Media Foundation H.264 on NVENC, AMF, Quick Sync or the CPU), `rtp.rs` (H.264
   RTP packets, RTCP sender reports and feedback, and the `_rtpsize` transport encryption),
@@ -127,7 +203,17 @@ because CMake 4.0 does not know Visual Studio 2026.
 - `src/app.rs`, `src/ui.rs`, `src/markup.rs`, `src/theme.rs`: the interface; `src/ui/` holds
   calls and voice channel views, the member list, profile cards, menus, the picture viewer,
   settings and the screen picker.
-- `src/cache.rs`, `src/images.rs`, `src/secrets.rs`: the startup snapshot, image disk cache and
-  the token in Credential Manager.
+- `src/cache.rs`, `src/images.rs`, `src/secrets.rs`: the startup snapshot, pictures (disk cache,
+  texture cache, GIF player) and the token in Credential Manager.
 
 Paths inside the crate are absolute (`crate::...`), never `super::`.
+
+## Contributing
+
+Issues and pull requests are welcome; read [CONTRIBUTING.md](CONTRIBUTING.md) first. Report
+security problems privately, as [SECURITY.md](SECURITY.md) explains, and never paste a token
+anywhere.
+
+## License
+
+[MIT](LICENSE). Discord is a trademark of Discord Inc.; this project is not affiliated with it.

@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.95.0"
+
+jobs:
+  release:
+    name: Build and publish the Windows zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        id: package
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $name = "Chigocord-$version-windows-x64"
+          $dir = "dist/Chigocord"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/chigocord.exe, packaging/README.txt, LICENSE $dir
+
+          # The Visual C++ runtime the executable links, deployed next to it so nothing has to
+          # be installed.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
+          Copy-Item "$($crt.FullName)\vcruntime140.dll", "$($crt.FullName)\vcruntime140_1.dll" $dir
+
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Release notes
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?s)## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=\n## |\n\[[^\]]+\]: |\z)"
+          $notes = if ($changelog -match $pattern) { $Matches[1].Trim() } else { "Chigocord $version." }
+          $notes += "`n`n## Install`n`nExtract the zip and run ``chigocord.exe`` (Windows 10 or 11, 64-bit). It is not signed, so SmartScreen may warn: choose **More info**, then **Run anyway**.`n`nSHA-256 of ``${{ steps.package.outputs.name }}.zip``: ``${{ steps.package.outputs.hash }}```n`n> Chigocord is unofficial and not endorsed by Discord. Third-party clients are against Discord's Terms of Service; use it at your own risk."
+          $notes | Out-File -Encoding utf8 dist/notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "${{ steps.package.outputs.name }}"
+          gh release create "${{ github.ref_name }}" "dist/$name.zip" "dist/$name.zip.sha256" `
+            --title "Chigocord ${{ github.ref_name }}" --notes-file dist/notes.md
