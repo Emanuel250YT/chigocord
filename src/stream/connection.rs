@@ -229,7 +229,8 @@ impl Dave {
         if let Some(session) = &mut self.session
             && let Err(error) = session.prepare_transition(transition, version)
         {
-            crate::cache::debug_log(&format!("stream: DAVE prepare transition {transition}: {error:?}"));
+            // Never announce a key that is not there: start over with a new key package.
+            return self.invalid(socket, transition, &format!("transition {transition} ({error:?})")).await;
         }
         if transition == 0 {
             self.version = version;
@@ -240,15 +241,18 @@ impl Dave {
         Ok(())
     }
 
-    fn execute(&mut self, transition: u16) {
+    async fn execute(&mut self, socket: &mut Socket, transition: u16) -> anyhow::Result<()> {
         if let Some(version) = self.pending.remove(&transition) {
             self.version = version;
         }
         if let Some(session) = &mut self.session
             && let Err(error) = session.execute_transition(transition)
         {
+            // The key in use is not the group's: start over (frames are dropped meanwhile).
             crate::cache::debug_log(&format!("stream: DAVE execute transition {transition}: {error:?}"));
+            self.reinit(socket).await?;
         }
+        Ok(())
     }
 
     async fn invalid(&mut self, socket: &mut Socket, transition: u16, what: &str) -> anyhow::Result<()> {
@@ -281,7 +285,7 @@ impl Dave {
             Incoming::Json(op::DAVE_EXECUTE_TRANSITION, d) => {
                 let transition = d["transition_id"].as_u64().unwrap_or(0) as u16;
                 crate::cache::debug_log(&format!("stream: DAVE execute transition {transition}"));
-                self.execute(transition);
+                self.execute(socket, transition).await?;
                 return Ok(true);
             }
             Incoming::Json(op::DAVE_PREPARE_EPOCH, d) if d["epoch"].as_u64() == Some(1) => {
@@ -340,17 +344,21 @@ impl Dave {
         self.session.as_ref().is_some_and(|s| s.can_encrypt())
     }
 
-    /// End-to-end encrypts a frame when the call uses DAVE and the key is in place.
-    fn encrypt<'a>(&mut self, frame: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-        if let Some(session) = &mut self.session
-            && session.can_encrypt()
-        {
-            match session.encrypt(davey::MediaType::VIDEO, davey::Codec::H264, frame) {
-                Ok(sealed) => return sealed,
-                Err(error) => crate::cache::debug_log(&format!("stream: DAVE encrypt: {error:?}")),
+    /// The frame as it may go out: end-to-end encrypted when the call uses DAVE, in the clear only
+    /// when it does not (protocol version 0). `None` while DAVE has no key yet or encryption
+    /// fails: the frame is dropped rather than sent readable to Discord's servers.
+    fn encrypt<'a>(&mut self, frame: &'a [u8]) -> Option<std::borrow::Cow<'a, [u8]>> {
+        if self.version == 0 {
+            return Some(std::borrow::Cow::Borrowed(frame));
+        }
+        let session = self.session.as_mut().filter(|s| s.can_encrypt())?;
+        match session.encrypt(davey::MediaType::VIDEO, davey::Codec::H264, frame) {
+            Ok(sealed) => Some(sealed),
+            Err(error) => {
+                crate::cache::debug_log(&format!("stream: DAVE encrypt: {error:?}"));
+                None
             }
         }
-        std::borrow::Cow::Borrowed(frame)
     }
 }
 
@@ -510,12 +518,17 @@ pub async fn run(
             }
             frame = frames.recv() => {
                 let Some(frame) = frame else { return Ok(()) };
-                let sealed = dave.encrypt(&frame.data);
+                stats.frames += 1;
+                let Some(sealed) = dave.encrypt(&frame.data) else {
+                    // Viewers need a keyframe under the key once it is there.
+                    stats.dropped += 1;
+                    keyframe.store(true, Ordering::Relaxed);
+                    continue;
+                };
                 for packet in packetizer.packets(&sealed, &frame.spans, frame.timestamp)? {
                     udp.send(&packet).await?;
                 }
-                stats.frames += 1;
-                stats.encrypted += u64::from(sealed.len() != frame.data.len());
+                stats.encrypted += u64::from(matches!(sealed, std::borrow::Cow::Owned(_)));
             }
             _ = reports.tick() => {
                 if let Some(report) = packetizer.sender_report()? {
@@ -538,6 +551,8 @@ pub async fn run(
 struct Stats {
     frames: u64,
     encrypted: u64,
+    /// Held back because end-to-end encryption had no key yet.
+    dropped: u64,
     keyframe_requests: u64,
     reported: bool,
     logged: std::time::Instant,
@@ -545,7 +560,7 @@ struct Stats {
 
 impl Default for Stats {
     fn default() -> Self {
-        Self { frames: 0, encrypted: 0, keyframe_requests: 0, reported: false, logged: std::time::Instant::now() }
+        Self { frames: 0, encrypted: 0, dropped: 0, keyframe_requests: 0, reported: false, logged: std::time::Instant::now() }
     }
 }
 
@@ -574,9 +589,10 @@ impl Stats {
 
     fn log(&mut self, packetizer: &Packetizer) {
         crate::cache::debug_log(&format!(
-            "stream: {} frames ({} end-to-end encrypted), {} packets, {} KB sent; {} keyframe requests",
+            "stream: {} frames ({} end-to-end encrypted, {} held back without a key), {} packets, {} KB sent; {} keyframe requests",
             self.frames,
             self.encrypted,
+            self.dropped,
             packetizer.sent_packets,
             packetizer.sent_bytes / 1024,
             self.keyframe_requests,
@@ -587,7 +603,23 @@ impl Stats {
 
 #[cfg(test)]
 mod tests {
-    use crate::stream::connection::uuid;
+    use std::collections::{HashMap, HashSet};
+
+    use crate::stream::connection::{Dave, uuid};
+
+    fn dave(version: u16) -> Dave {
+        Dave { session: None, version, user: 1, channel: 2, pending: HashMap::new(), users: HashSet::new() }
+    }
+
+    #[test]
+    fn frames_never_go_out_in_the_clear_when_the_call_uses_dave() {
+        let frame = [0, 0, 0, 1, 0x65, 1, 2, 3];
+        assert!(dave(1).encrypt(&frame).is_none(), "no session");
+        let mut waiting = dave(1);
+        waiting.session = Some(davey::DaveSession::new(std::num::NonZeroU16::new(1).unwrap(), 1, 2, None).unwrap());
+        assert!(waiting.encrypt(&frame).is_none(), "no key yet");
+        assert_eq!(dave(0).encrypt(&frame).as_deref(), Some(&frame[..]), "a call without DAVE");
+    }
 
     #[test]
     fn connection_ids_are_version_4_uuids() {
