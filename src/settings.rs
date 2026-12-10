@@ -1,5 +1,7 @@
 //! The app's own options, kept in `settings.json`, and starting with Windows.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::cache::data_dir;
@@ -30,6 +32,12 @@ pub struct Settings {
     pub input_sensitivity: f32,
     /// Steady background noise (fans, air conditioning, hum) is taken out of the microphone.
     pub noise_suppression: bool,
+    /// The microphone's loudness is evened out (automatic gain control).
+    pub auto_gain: bool,
+    /// How loud each person plays in calls, by user id (1.0 when missing).
+    pub user_volumes: BTreeMap<u64, f32>,
+    /// New versions are looked for on GitHub at start and installed when the person agrees.
+    pub check_updates: bool,
 }
 
 impl Settings {
@@ -39,6 +47,8 @@ impl Settings {
             output: self.output_device.clone(),
             sensitivity: self.input_sensitivity,
             noise_suppression: self.noise_suppression,
+            auto_gain: self.auto_gain,
+            volumes: self.user_volumes.clone(),
         }
     }
 }
@@ -55,6 +65,9 @@ impl Default for Settings {
             output_device: None,
             input_sensitivity: crate::audio::DEFAULT_SENSITIVITY,
             noise_suppression: true,
+            auto_gain: true,
+            user_volumes: BTreeMap::new(),
+            check_updates: true,
         }
     }
 }

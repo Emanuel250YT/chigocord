@@ -96,6 +96,14 @@ pub fn fill(store: &mut Store) -> View {
     store.dms = vec![
         Channel { id: Id(500), kind: channel_kind::DM, recipients: vec![ana.clone()], ..Default::default() },
         Channel { id: Id(501), kind: channel_kind::DM, recipients: vec![leo.clone()], ..Default::default() },
+        Channel {
+            id: Id(502),
+            kind: channel_kind::GROUP_DM,
+            name: Some("Weekend crew".into()),
+            recipients: vec![ana.clone(), leo.clone()],
+            owner_id: Some(me.id),
+            ..Default::default()
+        },
     ];
 
     let mut reply = message(id_minutes_ago(30, 2), 101, &leo, "Is the new build out yet? 👀");
@@ -211,6 +219,18 @@ pub fn fill(store: &mut Store) -> View {
             ],
         }],
     });
+
+    // Friends, a request to answer and one sent.
+    let relationship = |user: &User, kind: u8| Relationship { id: user.id, kind, user: Some(user.clone()), nickname: None };
+    for (user, kind) in [
+        (&ana, relationship_kind::FRIEND),
+        (&leo, relationship_kind::FRIEND),
+        (&mia, relationship_kind::FRIEND),
+        (&kai, relationship_kind::INCOMING),
+        (&rin, relationship_kind::OUTGOING),
+    ] {
+        store.relationship_upsert(relationship(user, kind));
+    }
 
     store.me = Some(me);
     store.reindex();

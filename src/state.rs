@@ -12,6 +12,8 @@ const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
 /// Messages kept in memory per channel.
 const KEEP_MESSAGES: usize = 400;
+/// Messages kept for a chat in memory but not on screen: one page.
+const KEEP_IN_BACKGROUND: usize = 50;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Guild {
@@ -164,8 +166,10 @@ pub struct Store {
     pub people: HashMap<Id, User>,
     /// Who is online, idle or busy, and doing what. Absent means offline.
     pub presences: HashMap<Id, UserStatus>,
-    /// The live part of each guild's member list, for the channel on screen.
+    /// The live part of the member list of the guild on screen (`listed_guild`).
     pub member_lists: HashMap<Id, MemberList>,
+    /// The guild whose member list is kept; `None` keeps any (before a guild is opened).
+    listed_guild: Option<Id>,
     /// Roles and nicknames by guild and person, for names in the chat: messages loaded from
     /// history do not carry them, only live ones do.
     members: HashMap<Id, HashMap<Id, MemberInfo>>,
@@ -173,6 +177,8 @@ pub struct Store {
     asked_members: HashSet<(Id, Id)>,
     /// Guild of every guild channel, for events that only carry a channel id.
     channel_guild: HashMap<Id, Id>,
+    /// Friends, friend requests and blocked people, by the other person's id.
+    pub relationships: HashMap<Id, Relationship>,
 }
 
 impl Store {
@@ -251,6 +257,19 @@ impl Store {
             settings.iter().flat_map(|s| s.channel_overrides.iter()).filter(|o| o.muted).map(|o| o.channel_id).collect();
 
         self.people = users.clone();
+        self.relationships = ready
+            .relationships
+            .into_iter()
+            .map(|mut relationship| {
+                if relationship.user.is_none() {
+                    relationship.user = users.get(&relationship.id).cloned();
+                }
+                (relationship.id, relationship)
+            })
+            .collect();
+        for user in self.relationships.values().filter_map(|r| r.user.as_ref()) {
+            self.people.entry(user.id).or_insert_with(|| user.clone());
+        }
         self.voice.clear();
         self.calls.clear();
         self.presences.clear();
@@ -539,6 +558,50 @@ impl Store {
 
     // ---- Presence and member lists -----------------------------------------------------------
 
+    // ---- Friends and groups ---------------------------------------------------------------
+
+    /// A friend, a request or a block arrived or changed (a request accepted becomes a friend).
+    pub fn relationship_upsert(&mut self, mut relationship: Relationship) {
+        if relationship.user.is_none() {
+            relationship.user = self.relationships.get(&relationship.id).and_then(|old| old.user.clone());
+        }
+        if let Some(user) = &relationship.user {
+            self.people.insert(user.id, user.clone());
+        }
+        self.relationships.insert(relationship.id, relationship);
+    }
+
+    pub fn relationship_remove(&mut self, user: Id) {
+        self.relationships.remove(&user);
+    }
+
+    /// The people with one of these relationships, by name.
+    pub fn relations(&self, kinds: &[u8]) -> Vec<&Relationship> {
+        let mut found: Vec<&Relationship> =
+            self.relationships.values().filter(|r| kinds.contains(&r.kind) && r.user.is_some()).collect();
+        found.sort_by_cached_key(|r| r.user.as_ref().map(|u| u.display_name().to_lowercase()).unwrap_or_default());
+        found
+    }
+
+    /// Someone was added to a group.
+    pub fn recipient_add(&mut self, event: RecipientEvent) {
+        self.people.insert(event.user.id, event.user.clone());
+        if let Some(group) = self.dms.iter_mut().find(|c| c.id == event.channel_id)
+            && !group.recipients.iter().any(|u| u.id == event.user.id)
+        {
+            group.recipients.push(event.user);
+        }
+    }
+
+    /// Someone left or was removed from a group; when it is the account, the group goes.
+    pub fn recipient_remove(&mut self, event: RecipientEvent) {
+        if Some(event.user.id) == self.me_id() {
+            self.dms.retain(|c| c.id != event.channel_id);
+        } else if let Some(group) = self.dms.iter_mut().find(|c| c.id == event.channel_id) {
+            group.recipients.retain(|u| u.id != event.user.id);
+        }
+    }
+
     pub fn presence_update(&mut self, presence: &Presence) {
         let Some(id) = presence.user_id() else { return };
         match Status::parse(&presence.status) {
@@ -562,7 +625,18 @@ impl Store {
         }
     }
 
+    /// Keeps only `guild`'s member list: a big server's list is megabytes, and the guilds left
+    /// are no longer subscribed to (it loads again when one is opened).
+    pub fn show_member_list(&mut self, guild: Option<Id>) {
+        self.listed_guild = guild;
+        self.member_lists.retain(|id, _| Some(*id) == guild);
+    }
+
     pub fn member_list_update(&mut self, update: MemberListUpdate) {
+        if self.listed_guild.is_some_and(|guild| guild != update.guild_id) {
+            // A guild left a moment ago, before Discord took the unsubscribe.
+            return;
+        }
         let list = self.member_lists.entry(update.guild_id).or_default();
         if list.id != update.id {
             *list = MemberList { id: update.id.clone(), ..Default::default() };
@@ -684,7 +758,9 @@ impl Store {
         let mentions_me = self.mentions_me(&message);
         let author = message.author.id;
         let from_me = Some(author) == self.me_id();
-        if let (Some(guild), Some(member)) = (message.guild_id, message.member.as_ref()) {
+        // Roles and nicknames only for chats in memory: messages in every other channel of every
+        // guild would add their authors for nothing.
+        if let (Some(guild), Some(member), true) = (message.guild_id, message.member.as_ref(), self.logs.contains_key(&channel_id)) {
             let info = MemberInfo { roles: member.roles.clone(), nick: member.nick.clone() };
             self.members.entry(guild).or_default().insert(author, info);
         }
@@ -695,7 +771,9 @@ impl Store {
                 log.pending.retain(|p| &p.nonce != nonce);
             }
             log.messages.insert(id, message);
-            trim(log);
+            // A chat in the background keeps its latest page, as when it was left.
+            let keep = if viewing == Some(channel_id) || log.loading { KEEP_MESSAGES } else { KEEP_IN_BACKGROUND };
+            trim(log, keep);
         }
         if let Some(list) = self.typing.get_mut(&channel_id) {
             list.retain(|(user, _, _)| *user != author);
@@ -834,7 +912,7 @@ impl Store {
             log.messages.insert(message.id, message);
         }
         if before.is_none() {
-            trim(log);
+            trim(log, KEEP_MESSAGES);
         }
     }
 
@@ -887,8 +965,8 @@ impl Store {
     }
 }
 
-fn trim(log: &mut ChannelLog) {
-    while log.messages.len() > KEEP_MESSAGES {
+fn trim(log: &mut ChannelLog, keep: usize) {
+    while log.messages.len() > keep {
         log.messages.pop_first();
         log.reached_start = false;
     }

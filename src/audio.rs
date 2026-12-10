@@ -1,32 +1,52 @@
-//! Microphone and speakers for calls. The voice driver speaks 48 kHz stereo f32; devices use
-//! whatever Windows gives them, so audio is converted on the way in and out.
+//! Microphone and speakers for calls. The voice driver speaks 48 kHz; devices use whatever
+//! Windows gives them, so audio is converted on the way in and out.
 //!
-//! The microphone also runs a simple voice-activity gate, so silence is not transmitted and
-//! others see the speaking ring only while the person talks, as in Discord.
+//! On the way out the microphone becomes one clean channel (`Downmix`), is converted to 48 kHz
+//! (`Resampler`), loses steady background noise (`Denoiser`), is evened out in loudness
+//! (`Leveler`) and goes through a voice-activity gate, so silence is not transmitted and others
+//! see the speaking ring only while the person talks, as in Discord. It then waits in a short
+//! queue for the voice driver (`MicQueue`), which keeps a margin so a late device or a busy PC
+//! (a game running) does not leave gaps in the voice.
 //!
 //! The person picks the microphone and speakers in the settings (Windows' defaults otherwise),
 //! and the gate's level, which the settings show next to a live meter.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rubato::Resampler as _;
 use songbird::input::core::io::MediaSource;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const RATE: u32 = 48_000;
-/// The most audio kept waiting in either direction; older samples are dropped beyond it.
+/// 10 ms at `RATE`: the block the microphone is handled in.
+const BLOCK: usize = RATE as usize / 100;
+/// The most audio kept waiting for the speakers; older samples are dropped beyond it.
 const MAX_BUFFERED: Duration = Duration::from_millis(200);
 /// How long the gate stays open after the voice drops below the threshold.
 const HANGOVER: Duration = Duration::from_millis(400);
+/// The microphone queue's margin at the start of a call, and the most it grows to after gaps.
+const MARGIN_START: Duration = Duration::from_millis(40);
+const MARGIN_MOST: Duration = Duration::from_millis(120);
+/// How far past its margin the microphone queue may grow while the person talks before the
+/// delay is cut.
+const QUEUE_SLACK: Duration = Duration::from_millis(200);
 
 /// The voice gate's default level, in dBFS.
 pub const DEFAULT_SENSITIVITY: f32 = -45.0;
 /// The quietest level the sensitivity bar shows.
 pub const FLOOR_DB: f32 = -80.0;
+/// The loudest a person in the call can be turned up to, as in Discord (200%).
+pub const MOST_VOLUME: f32 = 2.0;
+
+/// Frames at `RATE` in `duration`.
+fn frames(duration: Duration) -> usize {
+    RATE as usize * duration.as_millis() as usize / 1000
+}
 
 /// What the person picked in the settings for calls.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +58,10 @@ pub struct Prefs {
     pub sensitivity: f32,
     /// Background noise is taken out of the microphone (`Denoiser`).
     pub noise_suppression: bool,
+    /// The microphone's loudness is evened out (`Leveler`).
+    pub auto_gain: bool,
+    /// How loud each person plays in calls (user id to gain, 1.0 when missing).
+    pub volumes: BTreeMap<u64, f32>,
 }
 
 /// Shared state the UI changes during a call.
@@ -49,8 +73,11 @@ pub struct Controls {
     pub threshold: AtomicU32,
     /// Whether the microphone goes through the `Denoiser`.
     suppress: AtomicBool,
+    /// Whether the microphone goes through the `Leveler`.
+    auto_gain: AtomicBool,
     /// The microphone and speakers to open, as in `Prefs`.
     devices: Mutex<(Option<String>, Option<String>)>,
+    volumes: Mutex<HashMap<u64, f32>>,
 }
 
 impl Controls {
@@ -58,12 +85,17 @@ impl Controls {
         Arc::new(Self {
             threshold: AtomicU32::new(linear(DEFAULT_SENSITIVITY).to_bits()),
             suppress: AtomicBool::new(true),
+            auto_gain: AtomicBool::new(true),
             ..Default::default()
         })
     }
 
     fn suppressing(&self) -> bool {
         self.suppress.load(Ordering::Relaxed)
+    }
+
+    fn leveling(&self) -> bool {
+        self.auto_gain.load(Ordering::Relaxed)
     }
 
     /// Nothing is transmitted while muted or deafened (deafening mutes too, as in Discord).
@@ -79,10 +111,18 @@ impl Controls {
         self.devices.lock().expect("devices lock").clone()
     }
 
+    /// How loud `user` plays (1.0 is as they send it).
+    pub fn volume(&self, user: u64) -> f32 {
+        self.volumes.lock().expect("volumes lock").get(&user).copied().unwrap_or(1.0)
+    }
+
     /// Takes the person's choices; `true` when the devices changed and must be reopened.
     pub fn apply(&self, prefs: &Prefs) -> bool {
         self.threshold.store(linear(prefs.sensitivity).to_bits(), Ordering::Relaxed);
         self.suppress.store(prefs.noise_suppression, Ordering::Relaxed);
+        self.auto_gain.store(prefs.auto_gain, Ordering::Relaxed);
+        *self.volumes.lock().expect("volumes lock") =
+            prefs.volumes.iter().map(|(user, volume)| (*user, volume.clamp(0.0, MOST_VOLUME))).collect();
         let next = (prefs.input.clone(), prefs.output.clone());
         let mut devices = self.devices.lock().expect("devices lock");
         let changed = *devices != next;
@@ -99,6 +139,18 @@ pub fn linear(db: f32) -> f32 {
 /// A linear RMS level to dBFS, floored at `FLOOR_DB`.
 pub fn decibels(level: f32) -> f32 {
     if level <= 0.0 { FLOOR_DB } else { (20.0 * level.log10()).max(FLOOR_DB) }
+}
+
+/// Leaves audio up to 0.9 as it is and bends anything louder smoothly toward full scale, instead
+/// of cutting it flat, which crackles.
+pub fn soft_clip(sample: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let magnitude = sample.abs();
+    if magnitude <= KNEE {
+        sample
+    } else {
+        sample.signum() * (KNEE + (1.0 - KNEE) * ((magnitude - KNEE) / (1.0 - KNEE)).tanh())
+    }
 }
 
 /// A microphone or speaker Windows offers.
@@ -157,17 +209,16 @@ fn pick(input: bool, id: Option<&str>) -> (Option<cpal::Device>, Option<String>)
     }
 }
 
-/// Interleaved f32 samples between a device callback and the voice driver.
+/// Interleaved f32 samples between the voice driver and the speakers.
 pub struct Buffer {
     samples: Mutex<VecDeque<f32>>,
-    ready: Condvar,
     channels: usize,
     rate: AtomicU32,
 }
 
 impl Buffer {
     pub fn new(channels: usize, rate: u32) -> Arc<Self> {
-        Arc::new(Self { samples: Mutex::new(VecDeque::new()), ready: Condvar::new(), channels, rate: AtomicU32::new(rate) })
+        Arc::new(Self { samples: Mutex::new(VecDeque::new()), channels, rate: AtomicU32::new(rate) })
     }
 
     pub fn rate(&self) -> u32 {
@@ -187,7 +238,6 @@ impl Buffer {
             // Whole frames only, so channels never swap.
             samples.drain(..extra - extra % self.channels);
         }
-        self.ready.notify_one();
     }
 
     fn clear(&self) {
@@ -195,38 +245,156 @@ impl Buffer {
     }
 }
 
-/// The microphone as a byte stream for songbird's raw f32 input. Reads wait briefly for audio
-/// and fall back to silence, so a stalled device never ends the track.
+/// Writes a count to the debug log the first few times and then now and again, so a problem
+/// shows without filling the log.
+fn log_count(count: u32, what: &str) {
+    if count <= 5 || count.is_multiple_of(100) {
+        crate::cache::debug_log(&format!("{what} ({count} so far)"));
+    }
+}
+
+/// The microphone at 48 kHz mono, waiting for the voice driver.
+///
+/// The driver takes 20 ms every 20 ms by its own clock, the microphone delivers by the device's
+/// in blocks of its own size, and either may run late on a busy PC. So sending starts only once
+/// `margin` of audio is waiting, and when the queue runs dry anyway it waits to refill and the
+/// margin grows. While the gate is closed the queue holds only silence, so it is brought back to
+/// the margin then, which takes out any delay built up while talking.
+pub struct MicQueue {
+    samples: Mutex<VecDeque<f32>>,
+    /// Frames to have waiting before sending (again).
+    margin: AtomicUsize,
+    gaps: AtomicU32,
+    cuts: AtomicU32,
+}
+
+impl MicQueue {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            samples: Mutex::default(),
+            margin: AtomicUsize::new(frames(MARGIN_START)),
+            gaps: AtomicU32::new(0),
+            cuts: AtomicU32::new(0),
+        })
+    }
+
+    fn margin(&self) -> usize {
+        self.margin.load(Ordering::Relaxed)
+    }
+
+    /// Raises the margin to `to` (never past `MARGIN_MOST`); the margin now.
+    fn grow_margin(&self, to: usize) -> usize {
+        let to = to.min(frames(MARGIN_MOST));
+        self.margin.fetch_max(to, Ordering::Relaxed).max(to)
+    }
+
+    /// A device delivering in big blocks needs room for two of them.
+    fn note_block(&self, len: usize) {
+        if len * 2 > self.margin() {
+            self.grow_margin(len * 2);
+        }
+    }
+
+    /// Voice from the open gate.
+    pub fn push(&self, voice: &[f32]) {
+        let mut samples = self.samples.lock().expect("mic queue lock");
+        samples.extend(voice);
+        let margin = self.margin();
+        if samples.len() > margin + frames(QUEUE_SLACK) {
+            // The device ran ahead of the driver for a long while: back to the margin.
+            let extra = samples.len() - margin;
+            samples.drain(..extra);
+            log_count(self.cuts.fetch_add(1, Ordering::Relaxed) + 1, "microphone queue cut back");
+        }
+    }
+
+    /// Silence from the closed gate, only as much as keeps the margin (and a block) waiting.
+    fn push_silence(&self, len: usize) {
+        let mut samples = self.samples.lock().expect("mic queue lock");
+        let room = (self.margin() + BLOCK).saturating_sub(samples.len());
+        samples.extend(std::iter::repeat_n(0.0, len.min(room)));
+    }
+
+    /// The gate just opened. The silence still waiting stands for the moment before, so it is
+    /// replaced by what the microphone heard then: the first sound of a word is sent too.
+    fn reveal(&self, before: &VecDeque<f32>) {
+        let mut samples = self.samples.lock().expect("mic queue lock");
+        let n = samples.len().min(before.len());
+        let start = samples.len() - n;
+        for (slot, sample) in samples.range_mut(start..).zip(before.range(before.len() - n..)) {
+            *slot = *sample;
+        }
+    }
+}
+
+/// Bytes in one frame of what `MicSource` gives songbird: stereo f32.
+const FRAME_BYTES: usize = 8;
+/// Reads after which `MicSource` is surely read by the voice driver's own thread (songbird
+/// probes the stream's header on a pool thread first).
+const BOOST_AFTER: u32 = 50;
+
+/// The microphone as a byte stream for songbird's raw f32 input (stereo, the same voice on both
+/// channels). Reads never wait: before the margin is reached, and when the queue runs dry, they
+/// give silence.
 pub struct MicSource {
-    buffer: Arc<Buffer>,
+    queue: Arc<MicQueue>,
+    /// The margin was reached and the queue has not run dry since.
+    flowing: bool,
+    reads: u32,
 }
 
 impl MicSource {
-    pub fn new(buffer: Arc<Buffer>) -> Self {
-        Self { buffer }
+    pub fn new(queue: Arc<MicQueue>) -> Self {
+        Self { queue, flowing: false, reads: 0 }
+    }
+}
+
+impl Drop for MicSource {
+    fn drop(&mut self) {
+        let gaps = self.queue.gaps.load(Ordering::Relaxed);
+        let cuts = self.queue.cuts.load(Ordering::Relaxed);
+        if gaps + cuts > 0 {
+            let margin = self.queue.margin() * 1000 / RATE as usize;
+            crate::cache::debug_log(&format!("microphone queue: {gaps} gaps, {cuts} cuts, margin {margin} ms"));
+        }
     }
 }
 
 impl Read for MicSource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let wanted = (out.len() / 4).max(1);
-        let samples = self.buffer.samples.lock().expect("audio buffer lock");
-        let (mut samples, _) = self
-            .buffer
-            .ready
-            .wait_timeout_while(samples, Duration::from_millis(30), |s| s.is_empty())
-            .expect("audio buffer lock");
-        if samples.is_empty() {
-            // 10 ms of silence.
-            let silence = (RATE as usize / 100 * self.buffer.channels).min(wanted);
-            out[..silence * 4].fill(0);
-            return Ok(silence * 4);
+        if self.reads == BOOST_AFTER {
+            boost_thread();
+        }
+        self.reads = self.reads.saturating_add(1);
+        if out.len() < FRAME_BYTES {
+            // Never asked for by songbird; zero bytes would end the track.
+            out.fill(0);
+            return Ok(out.len());
+        }
+        // One block at most, so the audio waits here, where the margin is kept, and not in
+        // songbird's read-ahead.
+        let wanted = (out.len() / FRAME_BYTES).min(BLOCK);
+        let mut samples = self.queue.samples.lock().expect("mic queue lock");
+        if !self.flowing && samples.len() >= self.queue.margin() {
+            self.flowing = true;
+        }
+        if self.flowing && samples.is_empty() {
+            self.flowing = false;
+            let margin = self.queue.grow_margin(self.queue.margin() + 2 * BLOCK);
+            let gaps = self.queue.gaps.fetch_add(1, Ordering::Relaxed) + 1;
+            log_count(gaps, &format!("microphone queue ran dry, margin now {} ms", margin * 1000 / RATE as usize));
+        }
+        if !self.flowing {
+            out[..wanted * FRAME_BYTES].fill(0);
+            return Ok(wanted * FRAME_BYTES);
         }
         let n = wanted.min(samples.len());
-        for (chunk, sample) in out.chunks_exact_mut(4).zip(samples.drain(..n)) {
-            chunk.copy_from_slice(&sample.to_le_bytes());
+        for (frame, sample) in out.chunks_exact_mut(FRAME_BYTES).zip(samples.drain(..n)) {
+            let bytes = sample.to_le_bytes();
+            frame[..4].copy_from_slice(&bytes);
+            frame[4..].copy_from_slice(&bytes);
         }
-        Ok(n * 4)
+        Ok(n * FRAME_BYTES)
     }
 }
 
@@ -246,128 +414,171 @@ impl MediaSource for MicSource {
     }
 }
 
-/// Linear resampling of interleaved frames, keeping its position across calls.
+/// Raises the thread above normal priority, as cpal does for its own audio threads, so a game
+/// keeping the processor busy does not hold back the voice. Used on songbird's thread, which
+/// reads the microphone and sends the voice every 20 ms.
+#[cfg(windows)]
+fn boost_thread() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: the calling thread's own pseudo-handle, which needs no closing.
+    if let Err(error) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
+        crate::cache::debug_log(&format!("voice thread priority: {error}"));
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_thread() {}
+
+/// Sample-rate conversion of interleaved audio with rubato's FFT resampler. A straight line
+/// between samples (the simple way) adds harsh, metallic tones, worst from the 16 kHz of headset
+/// microphones. It works on 10 ms chunks; what is left waits for the next call.
 pub struct Resampler {
-    /// Input frames per output frame.
-    step: f64,
-    position: f64,
+    /// `None` when the rates match.
+    inner: Option<rubato::FftFixedIn<f32>>,
     channels: usize,
-    last: Vec<f32>,
+    chunk: usize,
+    /// One buffer per channel.
+    pending: Vec<Vec<f32>>,
+    out: Vec<Vec<f32>>,
 }
 
 impl Resampler {
     pub fn new(from: u32, to: u32, channels: usize) -> Self {
-        Self { step: from as f64 / to as f64, position: 0.0, channels, last: vec![0.0; channels] }
+        let chunk = (from as usize / 100).max(1);
+        let inner = if from == to || from == 0 || to == 0 {
+            None
+        } else {
+            rubato::FftFixedIn::new(from as usize, to as usize, chunk, 1, channels).ok()
+        };
+        let out = inner.as_ref().map(|r| r.output_buffer_allocate(true)).unwrap_or_default();
+        Self { inner, channels, chunk, pending: vec![Vec::new(); channels], out }
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let ch = self.channels;
-        let frames = input.len() / ch;
-        if frames == 0 {
+        let input = &input[..input.len() / ch * ch];
+        let Some(inner) = self.inner.as_mut() else {
+            out.extend_from_slice(input);
             return;
+        };
+        for (c, plane) in self.pending.iter_mut().enumerate() {
+            plane.extend(input.iter().skip(c).step_by(ch));
         }
-        if (self.step - 1.0).abs() < f64::EPSILON {
-            out.extend_from_slice(&input[..frames * ch]);
-            return;
-        }
-        // Frame 0 is the last one of the previous call, frames 1..=n are this input.
-        let frame = |i: usize, c: usize| if i == 0 { self.last[c] } else { input[(i - 1) * ch + c] };
-        while self.position + 1.0 <= frames as f64 {
-            let i = self.position as usize;
-            let t = (self.position - i as f64) as f32;
-            for c in 0..ch {
-                out.push(frame(i, c) * (1.0 - t) + frame(i + 1, c) * t);
+        while self.pending[0].len() >= self.chunk {
+            let Ok((_, written)) = inner.process_into_buffer(&self.pending, &mut self.out, None) else {
+                // Cannot happen with these buffers; drop the audio rather than stall.
+                self.pending.iter_mut().for_each(|plane| plane.clear());
+                return;
+            };
+            for i in 0..written {
+                out.extend(self.out.iter().map(|plane| plane[i]));
             }
-            self.position += self.step;
-        }
-        self.position -= frames as f64;
-        self.last.copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
-    }
-}
-
-/// What the audio thread tells the call.
-#[derive(Debug)]
-pub enum Signal {
-    /// The voice gate opened or closed.
-    Speaking(bool),
-    Failed(String),
-}
-
-/// Open devices; dropping this closes them.
-pub struct Devices {
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for Devices {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            for plane in &mut self.pending {
+                plane.drain(..self.chunk);
+            }
         }
     }
 }
 
-/// Opens the default microphone and speakers on their own thread (cpal streams must stay on
-/// the thread that made them). The mic feeds `mic` at 48 kHz stereo; `speaker` is drained at
-/// the output device's own rate, which is written into it.
-pub fn open(mic: Arc<Buffer>, speaker: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Devices {
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    let thread = std::thread::Builder::new()
-        .name("audio".into())
-        .spawn(move || {
-            let (input_id, output_id) = controls.devices();
-            let (input_device, input_note) = pick(true, input_id.as_deref());
-            let (output_device, output_note) = pick(false, output_id.as_deref());
-            if let Some(device) = &input_device {
-                crate::cache::debug_log(&format!("microphone: {}", name_of(device)));
-            }
-            let input = input_device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
-                capture(&device, mic, controls.clone(), signals.clone())
-            });
-            let output = output_device.ok_or_else(|| "No speakers found.".to_owned()).and_then(|device| {
-                playback(&device, speaker, controls)
-            });
-            for note in [input_note, output_note].into_iter().flatten() {
-                let _ = signals.send(Signal::Failed(note));
-            }
-            for error in [input.as_ref().err(), output.as_ref().err()].into_iter().flatten() {
-                crate::cache::debug_log(error);
-                let _ = signals.send(Signal::Failed(error.clone()));
-            }
-            // Keep the streams alive until the call ends.
-            let _ = stopped.recv();
-            drop(input);
-            drop(output);
-        })
-        .ok();
-    Devices { stop: Some(stop), thread }
+/// Turns a device's channels into one. Most microphones carry the same voice on every channel
+/// and are averaged; some leave a channel silent or out of phase, which averaging would halve or
+/// cancel into a thin, hollow voice, so only the channels that agree with the loudest one are
+/// used. Decided again every half second.
+struct Downmix {
+    channels: usize,
+    window: usize,
+    seen: usize,
+    loudest: usize,
+    used: Vec<bool>,
+    /// Over the window, per channel: its energy, and its product with the loudest channel.
+    energy: Vec<f64>,
+    shared: Vec<f64>,
 }
 
-/// RMS of a block of samples.
-fn rms(samples: &[f32]) -> f32 {
-    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+impl Downmix {
+    fn new(channels: usize, rate: u32) -> Self {
+        let channels = channels.max(1);
+        Self {
+            channels,
+            window: (rate as usize / 2).max(1),
+            seen: 0,
+            loudest: 0,
+            used: vec![true; channels],
+            energy: vec![0.0; channels],
+            shared: vec![0.0; channels],
+        }
+    }
+
+    fn process(&mut self, interleaved: &[f32], out: &mut Vec<f32>) {
+        let ch = self.channels;
+        if ch == 1 {
+            out.extend_from_slice(interleaved);
+            return;
+        }
+        let count = self.used.iter().filter(|u| **u).count().max(1) as f32;
+        for frame in interleaved.chunks_exact(ch) {
+            let reference = frame[self.loudest] as f64;
+            let mut sum = 0.0;
+            for (c, sample) in frame.iter().enumerate() {
+                let value = *sample as f64;
+                self.energy[c] += value * value;
+                self.shared[c] += value * reference;
+                if self.used[c] {
+                    sum += sample;
+                }
+            }
+            out.push(sum / count);
+        }
+        self.seen += interleaved.len() / ch;
+        if self.seen >= self.window {
+            self.decide();
+        }
+    }
+
+    fn decide(&mut self) {
+        let loudest = (0..self.channels).max_by(|a, b| self.energy[*a].total_cmp(&self.energy[*b])).unwrap_or(0);
+        let top = self.energy[loudest];
+        // Only a window with sound in it says anything (above about -60 dBFS).
+        if top / self.seen as f64 > 1e-6 {
+            if loudest == self.loudest {
+                let used: Vec<bool> = (0..self.channels)
+                    .map(|c| {
+                        let agreement = self.shared[c] / (self.energy[c] * top).sqrt().max(f64::MIN_POSITIVE);
+                        c == loudest || (self.energy[c] > top * 0.1 && agreement > 0.5)
+                    })
+                    .collect();
+                if used != self.used {
+                    let names: Vec<String> = (0..self.channels).filter(|c| used[*c]).map(|c| (c + 1).to_string()).collect();
+                    crate::cache::debug_log(&format!("microphone channels: using {} of {}", names.join(", "), self.channels));
+                    self.used = used;
+                }
+            } else {
+                // Agreement is measured against the loudest channel: measure again against it.
+                self.loudest = loudest;
+            }
+        }
+        self.seen = 0;
+        self.energy.iter_mut().for_each(|e| *e = 0.0);
+        self.shared.iter_mut().for_each(|s| *s = 0.0);
+    }
 }
 
-/// Opens a microphone and hands each block it captures to `on_mono` as mono f32, with the
-/// device's sample rate.
+/// Opens a microphone and hands each block it captures to `on_mono` as one channel (`Downmix`),
+/// with the device's sample rate.
 fn input_stream(device: &cpal::Device, mut on_mono: impl FnMut(&[f32], u32) + Send + 'static) -> Result<cpal::Stream, String> {
     let supported = device.default_input_config().map_err(|e| format!("Microphone: {e}"))?;
     let format = supported.sample_format();
     let config = supported.config();
     let channels = config.channels as usize;
     let rate = config.sample_rate;
+    let mut downmix = Downmix::new(channels, rate);
+    let mut interleaved = Vec::new();
     let mut mono = Vec::new();
     let mut on_samples = move |samples: &mut dyn Iterator<Item = f32>| {
+        interleaved.clear();
+        interleaved.extend(samples);
         mono.clear();
-        let mut frame_sum = 0.0;
-        for (i, sample) in samples.enumerate() {
-            frame_sum += sample;
-            if i % channels == channels - 1 {
-                mono.push(frame_sum / channels as f32);
-                frame_sum = 0.0;
-            }
-        }
+        downmix.process(&interleaved, &mut mono);
         on_mono(&mono, rate);
     };
     let error = |e: cpal::Error| crate::cache::debug_log(&format!("microphone error: {e}"));
@@ -459,6 +670,41 @@ impl Denoiser {
     }
 }
 
+/// Automatic gain control, as Discord has: brings a quiet microphone up and a loud one down to
+/// an even speaking level. It listens only while the person talks and moves slowly, so it
+/// follows the microphone and the distance to it, not each word; peaks are rounded off.
+#[derive(Default)]
+struct Leveler {
+    gain_db: f32,
+}
+
+/// The level the loud parts of speech are brought to (RMS of 10 ms, dBFS).
+const SPEAKING_LEVEL: f32 = -20.0;
+const MOST_BOOST: f32 = 15.0;
+const MOST_CUT: f32 = -12.0;
+
+impl Leveler {
+    /// Follows a block of voice.
+    fn listen(&mut self, voice: &[f32]) {
+        let level = decibels(rms(voice));
+        if voice.is_empty() || level <= FLOOR_DB {
+            return;
+        }
+        let wanted = (SPEAKING_LEVEL - level).clamp(MOST_CUT, MOST_BOOST);
+        // Down quickly, so a shout does not stay loud; up slowly, so a soft word does not pump.
+        let speed = if wanted < self.gain_db { 30.0 } else { 5.0 };
+        let step = speed * voice.len() as f32 / RATE as f32;
+        self.gain_db += (wanted - self.gain_db).clamp(-step, step);
+    }
+
+    fn apply(&self, samples: &mut [f32]) {
+        let gain = linear(self.gain_db);
+        for sample in samples {
+            *sample = soft_clip(*sample * gain);
+        }
+    }
+}
+
 /// The microphone as it would be sent: at 48 kHz, through the `Denoiser` when it is on.
 #[derive(Default)]
 struct Voice {
@@ -488,29 +734,121 @@ impl Voice {
     }
 }
 
-fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Result<cpal::Stream, String> {
+/// What the audio thread tells the call.
+#[derive(Debug)]
+pub enum Signal {
+    /// The voice gate opened or closed.
+    Speaking(bool),
+    Failed(String),
+}
+
+/// Open devices; dropping this closes them.
+pub struct Devices {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Opens the microphone and speakers on their own thread (cpal streams must stay on the thread
+/// that made them). The microphone feeds `mic`; `speaker` is drained at the output device's own
+/// rate, which is written into it.
+pub fn open(mic: Arc<MicQueue>, speaker: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Devices {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || {
+            let (input_id, output_id) = controls.devices();
+            let (input_device, input_note) = pick(true, input_id.as_deref());
+            let (output_device, output_note) = pick(false, output_id.as_deref());
+            let input = input_device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
+                capture(&device, mic, controls.clone(), signals.clone())
+            });
+            let output = output_device.ok_or_else(|| "No speakers found.".to_owned()).and_then(|device| {
+                playback(&device, speaker, controls)
+            });
+            for note in [input_note, output_note].into_iter().flatten() {
+                let _ = signals.send(Signal::Failed(note));
+            }
+            for error in [input.as_ref().err(), output.as_ref().err()].into_iter().flatten() {
+                crate::cache::debug_log(error);
+                let _ = signals.send(Signal::Failed(error.clone()));
+            }
+            // Keep the streams alive until the call ends.
+            let _ = stopped.recv();
+            drop(input);
+            drop(output);
+        })
+        .ok();
+    Devices { stop: Some(stop), thread }
+}
+
+/// RMS of a block of samples.
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+/// How much of what the microphone heard is kept for when the gate opens (`MicQueue::reveal`).
+const PRE_ROLL: Duration = Duration::from_millis(80);
+
+fn capture(device: &cpal::Device, mic: Arc<MicQueue>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Result<cpal::Stream, String> {
+    if let Ok(config) = device.default_input_config() {
+        // What the device delivers, for when someone sounds wrong in a call.
+        crate::cache::debug_log(&format!(
+            "microphone: {}, {} Hz, {} channels, {:?}",
+            name_of(device),
+            config.sample_rate(),
+            config.channels(),
+            config.sample_format()
+        ));
+    }
     let mut voice = Voice::default();
-    let mut stereo = Vec::new();
+    let mut leveler = Leveler::default();
+    let mut block = Vec::new();
+    let mut before: VecDeque<f32> = VecDeque::with_capacity(frames(PRE_ROLL) + BLOCK);
     let mut gate_open = false;
     let mut last_loud = Instant::now() - HANGOVER;
     input_stream(device, move |mono, rate| {
         // The gate listens to what would be sent, so suppressed noise does not open it.
         let (samples, loud) = voice.process(mono, rate, controls.suppressing(), controls.threshold());
+        if samples.is_empty() {
+            return;
+        }
+        mic.note_block(samples.len());
+        block.clear();
+        block.extend_from_slice(samples);
         if loud {
             last_loud = Instant::now();
+        }
+        if controls.leveling() {
+            if loud {
+                leveler.listen(&block);
+            }
+            leveler.apply(&mut block);
         }
         let open = last_loud.elapsed() < HANGOVER && !controls.silenced();
         if open != gate_open {
             gate_open = open;
+            if open {
+                mic.reveal(&before);
+            }
             let _ = signals.send(Signal::Speaking(open));
         }
-        stereo.clear();
-        for sample in samples {
-            let value = if open { *sample } else { 0.0 };
-            stereo.push(value);
-            stereo.push(value);
+        if open {
+            mic.push(&block);
+        } else {
+            mic.push_silence(block.len());
         }
-        mic.push(&stereo);
+        before.extend(&block);
+        let extra = before.len().saturating_sub(frames(PRE_ROLL));
+        before.drain(..extra);
     })
 }
 
@@ -649,6 +987,9 @@ pub fn flush(buffer: &Buffer) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::io::Read;
+
     use crate::audio::*;
 
     /// Steady hiss like a fan's, at about -30 dBFS (a fixed sequence, so the test is repeatable).
@@ -660,6 +1001,22 @@ mod tests {
                 (seed >> 8) as f32 / (1 << 24) as f32 * 0.11 - 0.055
             })
             .collect()
+    }
+
+    fn tone(hz: f32, rate: u32, frames: usize, amplitude: f32) -> Vec<f32> {
+        (0..frames).map(|i| amplitude * (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin()).collect()
+    }
+
+    /// The strength of one frequency in `samples` (Goertzel), as an amplitude.
+    fn strength(samples: &[f32], hz: f32, rate: u32) -> f32 {
+        let w = std::f32::consts::TAU * hz / rate as f32;
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for sample in samples {
+            let s = sample + 2.0 * w.cos() * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2).sqrt() * 2.0 / samples.len() as f32
     }
 
     #[test]
@@ -704,29 +1061,156 @@ mod tests {
     }
 
     #[test]
-    fn resampler_keeps_the_rate_ratio() {
+    fn resampler_keeps_the_rate_ratio_and_the_level() {
         let mut resampler = Resampler::new(44_100, 48_000, 1);
         let mut out = Vec::new();
-        let input = vec![0.5; 441];
-        for _ in 0..100 {
-            resampler.process(&input, &mut out);
+        let input = tone(1_000.0, 44_100, 44_100, 0.5);
+        // In uneven blocks, as devices deliver them.
+        for block in input.chunks(437) {
+            resampler.process(block, &mut out);
         }
-        // One second in, one second out (within a frame).
-        assert!((out.len() as i64 - 48_000).abs() <= 1, "{}", out.len());
-        // The first frames ease in from the silence before the stream started.
-        assert!(out.iter().skip(2).all(|s| (*s - 0.5).abs() < 1e-6));
+        // One second in, one second out, but for the last chunk still waiting.
+        assert!((48_000 - out.len() as i64).abs() <= 480, "{}", out.len());
+        let settled = &out[4_800..];
+        assert!((rms(settled) - 0.5 / 2f32.sqrt()).abs() < 0.01, "level {}", rms(settled));
     }
 
     #[test]
-    fn mic_source_never_ends() {
-        let buffer = Buffer::new(2, RATE);
-        let mut source = MicSource::new(buffer.clone());
-        let mut bytes = [1u8; 64];
+    fn a_headset_microphone_is_converted_without_metallic_tones() {
+        // A 1 kHz voice from a 16 kHz headset: a straight line between samples would add copies
+        // of it at 15 and 17 kHz.
+        let mut resampler = Resampler::new(16_000, 48_000, 1);
+        let mut out = Vec::new();
+        resampler.process(&tone(1_000.0, 16_000, 16_000, 0.5), &mut out);
+        let settled = &out[4_800..];
+        let voice = strength(settled, 1_000.0, RATE);
+        let image = strength(settled, 15_000.0, RATE).max(strength(settled, 17_000.0, RATE));
+        assert!(voice > 0.45, "voice {voice}");
+        assert!(decibels(image / voice) < -60.0, "copies at {:.1} dB", decibels(image / voice));
+    }
+
+    #[test]
+    fn stereo_resampling_keeps_the_channels_apart() {
+        let mut resampler = Resampler::new(48_000, 44_100, 2);
+        let mut out = Vec::new();
+        let input: Vec<f32> = (0..9_600).flat_map(|_| [0.25, -0.25]).collect();
+        resampler.process(&input, &mut out);
+        let settled = &out[out.len() / 2..];
+        assert!(settled.chunks_exact(2).all(|f| (f[0] - 0.25).abs() < 1e-3 && (f[1] + 0.25).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_channel_out_of_phase_is_left_out() {
+        let voice = tone(300.0, RATE, RATE as usize * 2, 0.3);
+        let interleaved: Vec<f32> = voice.iter().flat_map(|s| [*s, -*s * 0.9]).collect();
+        let mut downmix = Downmix::new(2, RATE);
+        let mut out = Vec::new();
+        for block in interleaved.chunks(2 * BLOCK) {
+            downmix.process(block, &mut out);
+        }
+        // Averaged, the two would nearly cancel; after the first windows, only the loud one is used.
+        let settled = &out[out.len() - RATE as usize / 2..];
+        assert!((rms(settled) - rms(&voice)).abs() < 0.01, "{} vs {}", rms(settled), rms(&voice));
+    }
+
+    #[test]
+    fn matching_channels_are_averaged_and_a_silent_one_dropped() {
+        let voice = tone(300.0, RATE, RATE as usize * 2, 0.3);
+        let mut downmix = Downmix::new(3, RATE);
+        let interleaved: Vec<f32> = voice.iter().flat_map(|s| [*s, *s * 0.8, 0.0]).collect();
+        let mut out = Vec::new();
+        for block in interleaved.chunks(3 * BLOCK) {
+            downmix.process(block, &mut out);
+        }
+        assert_eq!(downmix.used, [true, true, false]);
+        let settled = &out[out.len() - RATE as usize / 2..];
+        assert!((rms(settled) - rms(&voice) * 0.9).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_leveler_brings_a_quiet_voice_up_and_stops_at_its_limit() {
+        let mut leveler = Leveler::default();
+        let quiet = tone(300.0, RATE, BLOCK, linear(-40.0) * 2f32.sqrt());
+        for _ in 0..1_000 {
+            leveler.listen(&quiet);
+        }
+        assert!((leveler.gain_db - MOST_BOOST).abs() < 0.01, "{}", leveler.gain_db);
+        let mut loud = tone(300.0, RATE, BLOCK, 0.99);
+        for _ in 0..100 {
+            leveler.listen(&loud);
+        }
+        assert!(leveler.gain_db < 0.0, "a loud voice is brought down: {}", leveler.gain_db);
+        leveler.apply(&mut loud);
+        assert!(loud.iter().all(|s| s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn soft_clip_keeps_quiet_audio_and_rounds_peaks() {
+        assert_eq!(soft_clip(0.5), 0.5);
+        assert_eq!(soft_clip(-0.9), -0.9);
+        assert!(soft_clip(3.0) <= 1.0 && soft_clip(3.0) > 0.95);
+        assert!(soft_clip(-3.0) >= -1.0);
+        assert!(soft_clip(0.95) < 0.95, "bent past the knee");
+    }
+
+    fn read_frames(source: &mut MicSource, frames: usize) -> Vec<f32> {
+        let mut bytes = vec![0u8; frames * FRAME_BYTES];
         let n = source.read(&mut bytes).unwrap();
-        assert!(n > 0 && bytes[..n].iter().all(|b| *b == 0), "silence when nothing was captured");
-        buffer.push(&[0.25, -0.25]);
-        let n = source.read(&mut bytes).unwrap();
-        assert_eq!(n, 8);
-        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.25);
+        bytes[..n].chunks_exact(FRAME_BYTES).map(|f| f32::from_le_bytes(f[..4].try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn mic_source_never_ends_or_waits() {
+        let queue = MicQueue::new();
+        let mut source = MicSource::new(queue.clone());
+        let started = Instant::now();
+        let silence = read_frames(&mut source, 960);
+        assert!(!silence.is_empty() && silence.iter().all(|s| *s == 0.0), "silence when nothing was captured");
+        assert!(started.elapsed() < Duration::from_millis(5), "a read never waits for the microphone");
+        // Below the margin it keeps giving silence.
+        queue.push(&[0.25; BLOCK]);
+        assert!(read_frames(&mut source, BLOCK).iter().all(|s| *s == 0.0));
+        // With the margin waiting, the voice flows, one block per read at most.
+        queue.push(&[0.25; 4 * BLOCK]);
+        let voice = read_frames(&mut source, 960);
+        assert_eq!(voice.len(), BLOCK);
+        assert!(voice.iter().all(|s| *s == 0.25));
+    }
+
+    #[test]
+    fn a_dry_queue_waits_to_refill_and_grows_its_margin() {
+        let queue = MicQueue::new();
+        let mut source = MicSource::new(queue.clone());
+        queue.push(&vec![0.5; frames(MARGIN_START)]);
+        while read_frames(&mut source, BLOCK).first() == Some(&0.5) {}
+        assert_eq!(queue.gaps.load(Ordering::Relaxed), 1);
+        assert!(queue.margin() > frames(MARGIN_START));
+        // Not flowing again until the bigger margin is waiting.
+        queue.push(&vec![0.5; frames(MARGIN_START)]);
+        assert!(read_frames(&mut source, BLOCK).iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn silence_brings_the_queue_back_to_its_margin() {
+        let queue = MicQueue::new();
+        let talked = frames(Duration::from_millis(150));
+        queue.push(&vec![0.5; talked]);
+        queue.push_silence(BLOCK);
+        assert_eq!(queue.samples.lock().unwrap().len(), talked, "no silence is added past the margin");
+        let quiet = MicQueue::new();
+        quiet.push_silence(10 * BLOCK);
+        assert_eq!(quiet.samples.lock().unwrap().len(), quiet.margin() + BLOCK);
+    }
+
+    #[test]
+    fn the_word_before_the_gate_opened_is_sent() {
+        let queue = MicQueue::new();
+        queue.push_silence(frames(MARGIN_START));
+        let before: VecDeque<f32> = (0..frames(Duration::from_millis(80))).map(|i| i as f32).collect();
+        queue.reveal(&before);
+        let samples = queue.samples.lock().unwrap();
+        // The waiting silence became the latest of what was heard, in order.
+        assert_eq!(samples.back(), before.back());
+        assert_eq!(samples.front(), before.get(before.len() - samples.len()));
     }
 }

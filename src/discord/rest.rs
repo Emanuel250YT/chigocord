@@ -310,6 +310,43 @@ impl Rest {
         self.send(|| self.request(Method::POST, &path).json(&body)).await.map(|_| ())
     }
 
+    /// Sends a friend request to the person with this username.
+    pub async fn send_friend_request(&self, username: &str, captcha: Option<CaptchaAnswer>) -> Result<(), RestError> {
+        let body = json!({ "username": username, "discriminator": null });
+        let context = context_properties("Add Friend");
+        self.send(|| with_captcha(self.request(Method::POST, "/users/@me/relationships").header("X-Context-Properties", context.as_str()).json(&body), captcha.as_ref()))
+            .await
+            .map(|_| ())
+    }
+
+    /// Accepts someone's friend request, or sends one to them.
+    pub async fn befriend(&self, user: Id, captcha: Option<CaptchaAnswer>) -> Result<(), RestError> {
+        let path = format!("/users/@me/relationships/{user}");
+        let context = context_properties("ContextMenu");
+        self.send(|| with_captcha(self.request(Method::PUT, &path).header("X-Context-Properties", context.as_str()).json(&json!({})), captcha.as_ref()))
+            .await
+            .map(|_| ())
+    }
+
+    /// Removes a friend, declines or cancels a friend request, or unblocks.
+    pub async fn remove_relationship(&self, user: Id) -> Result<(), RestError> {
+        let path = format!("/users/@me/relationships/{user}");
+        let context = context_properties("ContextMenu");
+        self.send(|| self.request(Method::DELETE, &path).header("X-Context-Properties", context.as_str())).await.map(|_| ())
+    }
+
+    /// Adds a friend to a group.
+    pub async fn add_recipient(&self, channel: Id, user: Id) -> Result<(), RestError> {
+        let path = format!("/channels/{channel}/recipients/{user}");
+        self.send(|| self.request(Method::PUT, &path).json(&json!({}))).await.map(|_| ())
+    }
+
+    /// Removes someone from a group (only its owner can).
+    pub async fn remove_recipient(&self, channel: Id, user: Id) -> Result<(), RestError> {
+        let path = format!("/channels/{channel}/recipients/{user}");
+        self.send(|| self.request(Method::DELETE, &path)).await.map(|_| ())
+    }
+
     /// Trades a remote-auth ticket for the encrypted token (the QR login's last step).
     pub async fn remote_auth_login(&self, ticket: &str, captcha: Option<&CaptchaAnswer>) -> Result<String, RestError> {
         #[derive(Deserialize)]
@@ -318,21 +355,29 @@ impl Rest {
         }
         let body = json!({ "ticket": ticket });
         let response = self
-            .send(|| {
-                let mut request = self.request(Method::POST, "/users/@me/remote-auth/login").json(&body);
-                if let Some(answer) = captcha {
-                    request = request.header("X-Captcha-Key", answer.key.as_str());
-                    if let Some(rqtoken) = &answer.rqtoken {
-                        request = request.header("X-Captcha-Rqtoken", rqtoken.as_str());
-                    }
-                    if let Some(session_id) = &answer.session_id {
-                        request = request.header("X-Captcha-Session-Id", session_id.as_str());
-                    }
-                }
-                request
-            })
+            .send(|| with_captcha(self.request(Method::POST, "/users/@me/remote-auth/login").json(&body), captcha))
             .await?;
         let answer: Answer = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
         Ok(answer.encrypted_token)
     }
+}
+
+/// Where in the client an action started, as discord.com tells Discord with friend requests.
+fn context_properties(location: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(json!({ "location": location }).to_string())
+}
+
+/// Adds a solved captcha to a request being sent again.
+fn with_captcha(mut request: RequestBuilder, captcha: Option<&CaptchaAnswer>) -> RequestBuilder {
+    if let Some(answer) = captcha {
+        request = request.header("X-Captcha-Key", answer.key.as_str());
+        if let Some(rqtoken) = &answer.rqtoken {
+            request = request.header("X-Captcha-Rqtoken", rqtoken.as_str());
+        }
+        if let Some(session_id) = &answer.session_id {
+            request = request.header("X-Captcha-Session-Id", session_id.as_str());
+        }
+    }
+    request
 }

@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "chigocord"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -582,6 +582,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rfd",
  "rsa",
+ "rubato",
  "rustls 0.23.48",
  "serde",
  "serde_json",

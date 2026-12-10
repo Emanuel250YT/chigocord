@@ -54,6 +54,12 @@ pub enum GatewayEvent {
     StreamServer(StreamServer),
     StreamDelete(StreamDelete),
     MembersChunk(Box<MembersChunk>),
+    RelationshipAdd(Box<Relationship>),
+    /// Also an update (a nickname, or a request becoming a friendship).
+    RelationshipUpdate(Box<Relationship>),
+    RelationshipRemove(Relationship),
+    RecipientAdd(Box<RecipientEvent>),
+    RecipientRemove(Box<RecipientEvent>),
 }
 
 /// Commands from the session to the open connection.
@@ -112,7 +118,13 @@ impl Inflater {
                 break;
             }
         }
-        self.buffer.clear();
+        if self.buffer.capacity() > 256 * 1024 {
+            // READY arrives as megabytes at once; do not keep that much for the small events after it.
+            self.buffer = Vec::new();
+        } else {
+            self.buffer.clear();
+        }
+        out.shrink_to_fit();
         Ok(Some(String::from_utf8(out)?))
     }
 }
@@ -182,6 +194,8 @@ async fn connection(
     let (mut ws, _) = tokio_tungstenite::connect_async(request).await.context("could not connect")?;
 
     let mut inflater = Inflater::new();
+    // The guild whose member list and typing are subscribed to in this connection.
+    let mut subscribed: Option<Id> = None;
     let mut heartbeat: Option<tokio::time::Interval> = None;
     let mut acked = true;
 
@@ -285,15 +299,25 @@ async fn connection(
             command = commands.recv() => {
                 match command {
                     Some(GatewayCommand::Subscribe { guild, channel, ranges }) => {
-                        let payload = json!({
-                            "op": 37,
-                            "d": { "subscriptions": { guild.to_string(): {
-                                "typing": true,
-                                "activities": true,
-                                "threads": true,
-                                "channels": { channel.to_string(): ranges },
-                            } } }
-                        });
+                        let mut subscriptions = serde_json::Map::new();
+                        if let Some(left) = subscribed.filter(|left| *left != guild) {
+                            // Otherwise Discord keeps sending the member list, typing and activity
+                            // of every guild opened in this run.
+                            subscriptions.insert(left.to_string(), json!({
+                                "typing": false,
+                                "activities": false,
+                                "threads": false,
+                                "channels": {},
+                            }));
+                        }
+                        subscriptions.insert(guild.to_string(), json!({
+                            "typing": true,
+                            "activities": true,
+                            "threads": true,
+                            "channels": { channel.to_string(): ranges },
+                        }));
+                        subscribed = Some(guild);
+                        let payload = json!({ "op": 37, "d": { "subscriptions": subscriptions } });
                         ws.send(WsMessage::text(payload.to_string())).await?;
                     }
                     Some(GatewayCommand::RequestMembers { guild, users }) => {
@@ -380,6 +404,8 @@ fn parse_ready(text: &str) -> anyhow::Result<Ready> {
     match serde_json::from_str::<Ready>(text) {
         Ok(ready) => Ok(ready),
         Err(fast_error) => {
+            // The slow way holds the whole READY as a tree, many times its size: worth knowing.
+            crate::cache::debug_log(&format!("READY needed the lenient parse: {fast_error}"));
             let mut value: Value = serde_json::from_str(text)?;
             let object = value.as_object_mut().ok_or_else(|| anyhow!("READY is not an object"))?;
             let guilds = take_list::<RawGuild>(object.remove("guilds"));
@@ -432,6 +458,11 @@ fn dispatch(kind: &str, data: &str) -> Option<GatewayEvent> {
         "STREAM_SERVER_UPDATE" => GatewayEvent::StreamServer(parse(data)?),
         "STREAM_DELETE" => GatewayEvent::StreamDelete(parse(data)?),
         "GUILD_MEMBERS_CHUNK" => GatewayEvent::MembersChunk(Box::new(parse(data)?)),
+        "RELATIONSHIP_ADD" => GatewayEvent::RelationshipAdd(Box::new(parse(data)?)),
+        "RELATIONSHIP_UPDATE" => GatewayEvent::RelationshipUpdate(Box::new(parse(data)?)),
+        "RELATIONSHIP_REMOVE" => GatewayEvent::RelationshipRemove(parse(data)?),
+        "CHANNEL_RECIPIENT_ADD" => GatewayEvent::RecipientAdd(Box::new(parse(data)?)),
+        "CHANNEL_RECIPIENT_REMOVE" => GatewayEvent::RecipientRemove(Box::new(parse(data)?)),
         _ => return None,
     })
 }

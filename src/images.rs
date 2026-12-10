@@ -94,8 +94,9 @@ impl Sweep {
 
 /// Pictures bigger than this are not drawn inline (a link stays).
 const MAX_DOWNLOAD: usize = 40 << 20;
-/// Each decoded frame is at most this wide and tall.
-const MAX_SIDE: u32 = 4096;
+/// Each decoded frame is at most this wide and tall; the same as the textures' limit
+/// (`MAX_TEXTURE_SIDE`).
+const MAX_SIDE: u32 = crate::ui::MAX_TEXTURE_SIDE as u32;
 /// Decoded frames of one animation stop here; the rest is dropped and it loops early.
 const MAX_ANIMATION_BYTES: usize = 64 << 20;
 
