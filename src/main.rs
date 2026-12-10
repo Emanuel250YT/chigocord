@@ -150,6 +150,11 @@ fn main() -> eframe::Result {
             let mut app = App::new(started, bench, commands, events, snapshot, settings);
             if demo {
                 app.enter_demo();
+                // The demo rings with a call from Leo; the other screens and `--demo-quiet`
+                // (for screenshots) start with it declined.
+                if demo_screen.is_some() || args.iter().any(|a| a == "--demo-quiet") {
+                    app.declined.extend(app.store.incoming_call());
+                }
                 match demo_screen {
                     Some("--demo-share") => app.share = Some(ui::share::Picker::demo()),
                     Some("--demo-live") => {

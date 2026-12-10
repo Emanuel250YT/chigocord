@@ -1,0 +1,48 @@
+name: Bug report
+description: Something does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Never paste a token, a password or anything that identifies your account.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Join a voice channel
+        2. Go Live with two screens
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: Chigocord version
+      description: The release you downloaded, or the commit you built.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+      description: Matters for screen sharing and rendering problems.
+      placeholder: NVIDIA GeForce RTX 3060
+  - type: textarea
+    id: log
+    attributes:
+      label: debug.log
+      description: For voice and screen sharing problems, the relevant lines of `%LOCALAPPDATA%\Chigocord\debug.log`. It never holds tokens or keys.
+      render: text
