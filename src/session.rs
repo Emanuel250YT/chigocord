@@ -8,7 +8,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
-use crate::discord::model::{Channel, Id, Message};
+use crate::discord::model::{Channel, Emoji, Id, Invite, Message, UserProfile};
 use crate::discord::props::{ClientProps, fetch_build_number};
 use crate::discord::remote_auth::{self, QrEvent};
 use crate::discord::rest::{CaptchaAnswer, Rest, RestError};
@@ -38,6 +38,18 @@ pub enum Command {
     Unfriend(Id),
     AddToGroup { channel: Id, user: Id },
     RemoveFromGroup { channel: Id, user: Id },
+    Block(Id),
+    /// Adds or takes back the account's reaction.
+    React { channel: Id, message: Id, emoji: Emoji, add: bool },
+    /// Someone's full profile; it comes back as `Event::Profile`.
+    FetchProfile { user: Id, guild: Option<Id> },
+    /// Mutes or unmutes a server, a channel, or (`guild: None`) a direct message.
+    SetMuted { guild: Option<Id>, channel: Option<Id>, muted: bool },
+    /// What an invite leads to; it comes back as `Event::Invite`.
+    PreviewInvite(String),
+    /// Joins the server of an invite already previewed.
+    JoinGuild(Box<Invite>),
+    LeaveGuild(Id),
     LoadMessages { channel: Id, before: Option<Id> },
     Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, progress: Arc<Progress> },
     /// Opens the system file picker; the choice comes back as `Event::FilesPicked`.
@@ -76,6 +88,10 @@ pub enum Event {
     Voice(VoiceEvent),
     Stream(StreamEvent),
     DmOpened(Box<Channel>),
+    Profile { user: Id, result: Result<Box<UserProfile>, String> },
+    Invite { code: String, result: Result<Box<Invite>, String> },
+    /// The server just joined, to open once it arrives.
+    Joined(Id),
 }
 
 pub const PAGE: u8 = 50;
@@ -343,6 +359,83 @@ async fn run(
                 tokio::spawn(async move {
                     if let Err(error) = rest.add_recipient(channel, user).await {
                         sink.send(Event::Notice(format!("Could not add them to the group: {error}")));
+                    }
+                });
+            }
+            Command::Block(user) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.block(user).await {
+                        sink.send(Event::Notice(format!("Could not block them: {error}")));
+                    }
+                });
+            }
+            Command::React { channel, message, emoji, add } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.react(channel, message, &emoji, add).await {
+                        let text = match error {
+                            RestError::Forbidden => "You can't add reactions here.".to_owned(),
+                            RestError::Api(message) if message.contains("Unknown Emoji") => "That emoji can't be used here.".to_owned(),
+                            error => format!("Could not react: {error}"),
+                        };
+                        sink.send(Event::Notice(text));
+                    }
+                });
+            }
+            Command::FetchProfile { user, guild } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let result = rest.profile(user, guild).await.map(Box::new).map_err(|e| e.to_string());
+                    sink.send(Event::Profile { user, result });
+                });
+            }
+            Command::SetMuted { guild, channel, muted } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.set_muted(guild, channel, muted).await {
+                        sink.send(Event::Notice(format!("Could not change the notification settings: {error}")));
+                    }
+                });
+            }
+            Command::PreviewInvite(code) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let result = rest.invite(&code).await.map(Box::new).map_err(|error| match error {
+                        RestError::Api(message) if message.contains("Unknown Invite") => "This invite is invalid or has expired.".to_owned(),
+                        error => error.to_string(),
+                    });
+                    sink.send(Event::Invite { code, result });
+                });
+            }
+            Command::JoinGuild(invite) => {
+                let Some(session_id) = link.session_id() else {
+                    sink.send(Event::Notice("Not connected yet. Try again in a moment.".into()));
+                    continue;
+                };
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let guild = invite.guild.as_ref().map(|g| (g.id, g.name.clone()));
+                    let result = solving_captcha(move |answer| {
+                        let (rest, invite, session_id) = (rest.clone(), invite.clone(), session_id.clone());
+                        async move { rest.join(&invite, &session_id, answer).await }
+                    })
+                    .await;
+                    match (result, guild) {
+                        (Ok(()), Some((id, _))) => sink.send(Event::Joined(id)),
+                        (Ok(()), None) => {}
+                        (Err(error), name) => {
+                            let name = name.map(|(_, name)| name).unwrap_or_else(|| "the server".into());
+                            sink.send(Event::Notice(format!("Could not join {name}: {error}")));
+                        }
+                    }
+                });
+            }
+            Command::LeaveGuild(guild) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.leave_guild(guild).await {
+                        sink.send(Event::Notice(format!("Could not leave the server: {error}")));
                     }
                 });
             }

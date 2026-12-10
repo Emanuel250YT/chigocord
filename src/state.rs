@@ -28,6 +28,9 @@ pub struct Guild {
     pub muted: bool,
     #[serde(skip)]
     pub tree: Vec<TreeItem>,
+    /// The server's own emojis, for reactions; not in the startup snapshot.
+    #[serde(skip)]
+    pub emojis: Vec<Emoji>,
 }
 
 impl Guild {
@@ -844,6 +847,11 @@ impl Store {
         match message.reactions.iter().position(|r| r.emoji.id == event.emoji.id && r.emoji.name == event.emoji.name) {
             Some(i) => {
                 let reaction = &mut message.reactions[i];
+                // The account's own reactions are shown before Discord echoes them; the echo
+                // must not count them twice.
+                if by_me && reaction.me == added {
+                    return;
+                }
                 if added {
                     reaction.count += 1;
                     reaction.me |= by_me;
@@ -859,6 +867,37 @@ impl Store {
             }
             None if added => message.reactions.push(Reaction { emoji: event.emoji, count: 1, me: by_me }),
             None => {}
+        }
+    }
+
+    /// A loaded message.
+    pub fn message(&self, channel: Id, id: Id) -> Option<&Message> {
+        self.logs.get(&channel)?.messages.get(&id)
+    }
+
+    /// Mutes or unmutes a server here, before Discord confirms it.
+    pub fn set_guild_muted(&mut self, guild: Id, muted: bool) {
+        if let Some(guild) = self.guilds.iter_mut().find(|g| g.id == guild) {
+            guild.muted = muted;
+        }
+    }
+
+    /// Mutes or unmutes a channel or direct message here, before Discord confirms it.
+    pub fn set_channel_muted(&mut self, channel: Id, muted: bool) {
+        if muted {
+            self.muted_channels.insert(channel);
+        } else {
+            self.muted_channels.remove(&channel);
+        }
+    }
+
+    /// `USER_GUILD_SETTINGS_UPDATE`: a server's (or the direct messages') mute settings changed.
+    pub fn guild_settings_update(&mut self, settings: GuildSettings) {
+        if let Some(guild) = settings.guild_id {
+            self.set_guild_muted(guild, settings.muted);
+        }
+        for channel in &settings.channel_overrides {
+            self.set_channel_muted(channel.channel_id, channel.muted);
         }
     }
 
@@ -998,6 +1037,7 @@ fn normalize_guild(raw: RawGuild, me: Id, merged: &[Member]) -> Guild {
             .collect(),
         muted: false,
         tree: Vec::new(),
+        emojis: raw.emojis,
     }
 }
 

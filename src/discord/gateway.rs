@@ -60,6 +60,7 @@ pub enum GatewayEvent {
     RelationshipRemove(Relationship),
     RecipientAdd(Box<RecipientEvent>),
     RecipientRemove(Box<RecipientEvent>),
+    GuildSettingsUpdate(Box<GuildSettings>),
 }
 
 /// Commands from the session to the open connection.
@@ -463,6 +464,7 @@ fn dispatch(kind: &str, data: &str) -> Option<GatewayEvent> {
         "RELATIONSHIP_REMOVE" => GatewayEvent::RelationshipRemove(parse(data)?),
         "CHANNEL_RECIPIENT_ADD" => GatewayEvent::RecipientAdd(Box::new(parse(data)?)),
         "CHANNEL_RECIPIENT_REMOVE" => GatewayEvent::RecipientRemove(Box::new(parse(data)?)),
+        "USER_GUILD_SETTINGS_UPDATE" => GatewayEvent::GuildSettingsUpdate(Box::new(parse(data)?)),
         _ => return None,
     })
 }

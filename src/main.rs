@@ -145,6 +145,9 @@ fn main() -> eframe::Result {
         "--demo-pending",
         "--demo-add-friend",
         "--demo-group",
+        "--demo-full-profile",
+        "--demo-picker",
+        "--demo-join",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -208,6 +211,7 @@ fn main() -> eframe::Result {
                     }
                     Some("--demo-profile") => {
                         if let Some(user) = app.store.people.values().find(|u| u.username == "ana").cloned() {
+                            app.profiles.insert(user.id, Some(Box::new(demo::profile(&app.store, user.id))));
                             let anchor = egui::Rect::from_min_size(egui::pos2(330.0, 170.0), egui::vec2(40.0, 20.0));
                             let guild = Some(discord::model::Id(10));
                             app.profile = Some(ui::profile::Card::demo(user, guild, anchor));
@@ -222,6 +226,28 @@ fn main() -> eframe::Result {
                         app.view = state::View::Home { dm: None };
                         app.friends.tab = ui::friends::Tab::Add;
                         app.friends.username = "@ana_codes".into();
+                    }
+                    Some("--demo-full-profile") => {
+                        if let Some(user) = app.store.people.values().find(|u| u.username == "ana").cloned() {
+                            app.profiles.insert(user.id, Some(Box::new(demo::profile(&app.store, user.id))));
+                            app.full_profile = Some(ui::profile::FullProfile { user, guild: Some(discord::model::Id(10)), tab: ui::profile::Tab::About });
+                        }
+                    }
+                    Some("--demo-picker") => {
+                        let channel = discord::model::Id(101);
+                        if let Some(message) = app.store.log(channel).messages.keys().next_back().copied() {
+                            let at = egui::pos2(900.0, 260.0);
+                            ui::reactions::request(&cc.egui_ctx, ui::reactions::Request::Pick { channel, message, at });
+                        }
+                    }
+                    Some("--demo-join") => {
+                        let invite = demo::invite(&app.store);
+                        app.join = Some(ui::servers::JoinDialog {
+                            text: "https://discord.gg/night-shift".into(),
+                            asked: Some(invite.code.clone()),
+                            preview: Some(Ok(Box::new(invite))),
+                            joining: false,
+                        });
                     }
                     Some("--demo-group") => {
                         let group = discord::model::Id(502);
