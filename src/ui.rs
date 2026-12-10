@@ -17,6 +17,7 @@ use crate::state::{Guild, Store, TreeItem, View};
 use crate::theme;
 
 mod call;
+pub mod friends;
 mod members;
 mod menus;
 pub mod profile;
@@ -24,10 +25,20 @@ mod settings;
 pub mod share;
 mod viewer;
 
+/// The widest and tallest texture. egui's text atlas is as wide as the graphics card allows
+/// (16,384 px on most), grows in height as new letters, sizes and emoji are drawn, and starts
+/// over only when 80% of that side is full, so with many servers and emoji in their names it
+/// could reach hundreds of megabytes. At this side it starts over at about 13 MB.
+pub const MAX_TEXTURE_SIDE: usize = 2048;
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
         self.window(ctx);
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(MAX_TEXTURE_SIDE, |side| side.min(MAX_TEXTURE_SIDE)));
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -36,8 +47,11 @@ impl eframe::App for App {
         self.finish_bench_if_done(&ui.ctx().clone());
         let has_content = self.store.me.is_some() && self.auth != Auth::LoggedOut;
         if has_content {
+            profile::publish(self, &ui.ctx().clone());
             main_view(self, ui);
             let ctx = ui.ctx().clone();
+            friends::confirm_dialog(self, &ctx);
+            friends::group_picker(self, &ctx);
             call::incoming_call(self, &ctx);
             profile::apply(self, &ctx);
             profile::card(self, &ctx);
@@ -394,6 +408,18 @@ fn rail_button(ui: &mut Ui, icon: RailIcon, selected: bool, unread: bool, mentio
     response.on_hover_text(tooltip)
 }
 
+/// A green download mark under the logo once an update is installed, as Discord shows one.
+fn update_button(ui: &mut Ui, version: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(72.0, 48.0), Sense::click());
+    let response = response.on_hover_text(format!("Chigocord {version} is installed. Restart to use it.")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let circle = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let fill = if response.hovered() { theme::GREEN } else { theme::SIDEBAR };
+    ui.painter().rect_filled(circle, if response.hovered() { 16.0 } else { 24.0 }, fill);
+    let color = if response.hovered() { Color32::WHITE } else { theme::GREEN };
+    ui.painter().text(circle.center(), Align2::CENTER_CENTER, theme::glyph::DOWNLOAD, theme::icon(20.0), color);
+    response
+}
+
 fn rail(app: &mut App, ui: &mut Ui) {
     let mut actions: Vec<RailAction> = Vec::new();
     egui::ScrollArea::vertical()
@@ -404,6 +430,12 @@ fn rail(app: &mut App, ui: &mut Ui) {
             let home = matches!(app.view, View::Home { .. });
             if rail_button(ui, RailIcon::Logo, home, false, app.store.dm_mentions(), "Direct Messages").clicked() {
                 actions.push(RailAction::Open(None));
+            }
+            if let Some(version) = app.update_ready() {
+                ui.add_space(8.0);
+                if update_button(ui, &version).clicked() {
+                    actions.push(RailAction::Restart);
+                }
             }
             let (line, _) = ui.allocate_exact_size(vec2(72.0, 10.0), Sense::hover());
             ui.painter().rect_filled(Rect::from_center_size(line.center(), vec2(32.0, 2.0)), 1.0, theme::SELECTED);
@@ -424,6 +456,7 @@ fn rail(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     for action in actions {
         match action {
+            RailAction::Restart => app.restart_for_update(ui.ctx()),
             RailAction::Open(None) => app.open_home(),
             RailAction::Open(Some(guild)) => app.open_guild(guild),
             RailAction::Toggle(folder) => {
@@ -470,6 +503,7 @@ fn rail(app: &mut App, ui: &mut Ui) {
 
 enum RailAction {
     Open(Option<Id>),
+    Restart,
     Toggle(u64),
     Drop(Drag, Spot, Place),
     NewFolder(Id),
@@ -891,6 +925,8 @@ fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel,
 }
 
 fn dm_list(app: &mut App, ui: &mut Ui) {
+    friends_row(app, ui);
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
         ui.label(RichText::new("DIRECT MESSAGES").font(theme::bold(12.0)).color(theme::MUTED));
@@ -944,6 +980,29 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// The Friends row above the direct messages, with the friend requests waiting.
+fn friends_row(app: &mut App, ui: &mut Ui) {
+    ui.add_space(8.0);
+    let selected = app.view == (View::Home { dm: None });
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+    let row = rect.shrink2(vec2(8.0, 1.0));
+    if selected {
+        ui.painter().rect_filled(row, 4.0, theme::SELECTED);
+    } else if response.hovered() {
+        ui.painter().rect_filled(row, 4.0, theme::HOVER);
+    }
+    let color = if selected || response.hovered() { theme::BRIGHT } else { theme::MUTED };
+    ui.painter().text(pos2(row.left() + 24.0, row.center().y), Align2::CENTER_CENTER, theme::glyph::PEOPLE, theme::icon(20.0), color);
+    paint_text(ui, pos2(row.left() + 50.0, row.center().y), "Friends", theme::bold(15.0), color, row.width() - 90.0);
+    let requests = app.store.relations(&[crate::discord::model::relationship_kind::INCOMING]).len();
+    if requests > 0 {
+        badge(ui, pos2(row.right() - 16.0, row.center().y), requests as u32);
+    }
+    if response.clicked() {
+        app.view = View::Home { dm: None };
+    }
+}
+
 fn user_panel(app: &mut App, ui: &mut Ui) {
     let Some(me) = app.store.me.clone() else { return };
     let rect = ui.max_rect();
@@ -970,6 +1029,10 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
 // ---- Chat ------------------------------------------------------------------------------------
 
 fn chat(app: &mut App, ui: &mut Ui) {
+    if app.view == (View::Home { dm: None }) {
+        friends::page(app, ui);
+        return;
+    }
     let Some(channel_id) = app.view.channel() else {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new("Pick a conversation").size(16.0).color(theme::MUTED));
@@ -1001,12 +1064,16 @@ fn chat(app: &mut App, ui: &mut Ui) {
         .show_separator_line(false)
         .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
-            let buttons = usize::from(is_dm) + usize::from(has_members);
+            let buttons = usize::from(is_dm) + usize::from(has_members) + usize::from(is_group);
             chat_header(app, ui, icon, &title, topic.as_deref(), 40.0 * buttons as f32);
             let rect = ui.max_rect();
             let mut x = rect.right() - 16.0;
             if has_members {
                 members::toggle(app, ui, pos2(x, rect.center().y));
+                x -= 40.0;
+            }
+            if is_group {
+                friends::add_members_button(app, ui, pos2(x, rect.center().y), channel_id);
                 x -= 40.0;
             }
             if is_dm {

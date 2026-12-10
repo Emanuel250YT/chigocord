@@ -1,10 +1,14 @@
 //! People: the profile card that opens when a name or picture is clicked, and the menu of a person
 //! (right-click) in the chat, the member list and voice channels.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
 use egui::{Color32, FontId, Rect, Response, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::app::App;
-use crate::discord::model::{Id, User, channel_kind};
+use crate::discord::model::{Id, User, channel_kind, relationship_kind};
+use crate::ui::friends::Confirm;
 use crate::session::Command;
 use crate::theme;
 use crate::ui::members::status_mark;
@@ -21,6 +25,65 @@ pub enum Action {
     Mention(Id),
     /// Opens the direct message with the person, creating it when there is none.
     Message(Id),
+    /// How loud the person plays in calls (1.0 as they send it).
+    Volume { user: Id, volume: f32 },
+    /// Sends a friend request, or accepts theirs.
+    Befriend(Id),
+    /// Declines or cancels a friend request, or unblocks.
+    Unfriend(Id),
+    /// Asks before removing a friend.
+    AskRemoveFriend { user: Id, name: String },
+    /// Asks before removing someone from the group on screen.
+    AskRemoveFromGroup { channel: Id, user: Id, name: String },
+}
+
+/// What the person menu needs from the app. The menu is drawn where only the person is at hand,
+/// so the app leaves this in egui's memory every frame.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    /// The others in the account's call.
+    pub in_call: HashSet<Id>,
+    pub volumes: BTreeMap<u64, f32>,
+    /// What each person is to the account (`relationship_kind`).
+    pub relationships: HashMap<Id, u8>,
+    /// The group on screen when the account made it, with who is in it.
+    pub own_group: Option<(Id, Vec<Id>)>,
+}
+
+fn facts_id() -> egui::Id {
+    egui::Id::unique("person-facts")
+}
+
+/// Leaves this frame's `Facts` for the person menus.
+pub fn publish(app: &App, ctx: &egui::Context) {
+    let me = app.store.me_id();
+    let in_call = match &app.call {
+        Some(call) => app
+            .store
+            .voice
+            .values()
+            .filter(|state| state.channel_id == Some(call.channel) && Some(state.user_id) != me)
+            .map(|state| state.user_id)
+            .collect(),
+        None => HashSet::new(),
+    };
+    let own_group = app
+        .view
+        .channel()
+        .and_then(|channel| app.store.dm(channel))
+        .filter(|group| group.kind == channel_kind::GROUP_DM && group.owner_id.is_some() && group.owner_id == me)
+        .map(|group| (group.id, group.recipients.iter().map(|u| u.id).collect()));
+    let facts = Facts {
+        in_call,
+        volumes: app.settings.user_volumes.clone(),
+        relationships: app.store.relationships.iter().map(|(id, r)| (*id, r.kind)).collect(),
+        own_group,
+    };
+    ctx.data_mut(|data| data.insert_temp(facts_id(), Arc::new(facts)));
+}
+
+fn facts(ctx: &egui::Context) -> Arc<Facts> {
+    ctx.data(|data| data.get_temp::<Arc<Facts>>(facts_id())).unwrap_or_default()
 }
 
 /// An open profile card.
@@ -68,6 +131,57 @@ pub fn items(ui: &mut Ui, user: &User, guild: Option<Id>, me: Option<Id>, anchor
     }
     if Some(user.id) != me && ui.button("Message").clicked() {
         request(ui.ctx(), Action::Message(user.id));
+    }
+    let facts = facts(ui.ctx());
+    if facts.in_call.contains(&user.id) {
+        ui.separator();
+        ui.label(RichText::new("User Volume").size(13.0).color(theme::MUTED));
+        let mut percent = facts.volumes.get(&user.id.0).copied().unwrap_or(1.0) * 100.0;
+        let slider = egui::Slider::new(&mut percent, 0.0..=crate::audio::MOST_VOLUME * 100.0).suffix("%").fixed_decimals(0);
+        if ui.add(slider).changed() {
+            request(ui.ctx(), Action::Volume { user: user.id, volume: percent / 100.0 });
+        }
+    }
+    if Some(user.id) != me && !user.bot {
+        ui.separator();
+        let name = user.display_name().to_owned();
+        match facts.relationships.get(&user.id).copied() {
+            Some(relationship_kind::FRIEND) => {
+                if ui.button("Remove Friend").clicked() {
+                    request(ui.ctx(), Action::AskRemoveFriend { user: user.id, name });
+                }
+            }
+            Some(relationship_kind::INCOMING) => {
+                if ui.button("Accept Friend Request").clicked() {
+                    request(ui.ctx(), Action::Befriend(user.id));
+                }
+                if ui.button("Ignore Friend Request").clicked() {
+                    request(ui.ctx(), Action::Unfriend(user.id));
+                }
+            }
+            Some(relationship_kind::OUTGOING) => {
+                if ui.button("Cancel Friend Request").clicked() {
+                    request(ui.ctx(), Action::Unfriend(user.id));
+                }
+            }
+            Some(relationship_kind::BLOCKED) => {
+                if ui.button("Unblock").clicked() {
+                    request(ui.ctx(), Action::Unfriend(user.id));
+                }
+            }
+            _ => {
+                if ui.button("Add Friend").clicked() {
+                    request(ui.ctx(), Action::Befriend(user.id));
+                }
+            }
+        }
+    }
+    if let Some((channel, members)) = &facts.own_group
+        && members.contains(&user.id)
+        && Some(user.id) != me
+        && ui.button("Remove From Group").clicked()
+    {
+        request(ui.ctx(), Action::AskRemoveFromGroup { channel: *channel, user: user.id, name: user.display_name().to_owned() });
     }
     ui.separator();
     if ui.button("Copy Username").clicked() {
@@ -119,6 +233,12 @@ pub fn apply(app: &mut App, ctx: &egui::Context) {
                 None => {}
             }
         }
+        Action::Volume { user, volume } => app.set_volume(user, volume),
+        Action::Befriend(user) if !app.demo => app.send(Command::Befriend(user)),
+        Action::Unfriend(user) if !app.demo => app.send(Command::Unfriend(user)),
+        Action::Befriend(_) | Action::Unfriend(_) => {}
+        Action::AskRemoveFriend { user, name } => app.confirm = Some(Confirm::RemoveFriend { user, name }),
+        Action::AskRemoveFromGroup { channel, user, name } => app.confirm = Some(Confirm::RemoveFromGroup { channel, user, name }),
     }
 }
 

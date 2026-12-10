@@ -25,6 +25,7 @@ mod tray;
 mod uploads;
 mod voice;
 mod ui;
+mod update;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -82,6 +83,19 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // `--probe-update <version>`: updates this executable as if it were <version>.
+    if let Some(pretend) = args.iter().position(|a| a == "--probe-update").and_then(|i| args.get(i + 1)) {
+        let exe = std::env::current_exe().expect("current executable");
+        match runtime.block_on(update::update(pretend, &exe, |version| println!("downloading {version}"))) {
+            Ok(Some(version)) => println!("update ok: installed {version} at {}", exe.display()),
+            Ok(None) => println!("update ok: {pretend} is the latest"),
+            Err(error) => {
+                eprintln!("update failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // `--probe-stream <file.h264> [seconds] [--all-screens] [--encoder nvidia|amd|intel|software]`
     if let Some(i) = args.iter().position(|a| a == "--probe-stream") {
         let path = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("probe.h264"));
@@ -107,8 +121,19 @@ fn main() -> eframe::Result {
 
     let demo = args.iter().any(|a| a == "--demo");
     // Demo screens for screenshots: the screen picker, a live stream, the settings, a voice
-    // channel's view while streaming, a profile card.
-    let demo_screen = ["--demo-share", "--demo-live", "--demo-settings", "--demo-stage", "--demo-profile"]
+    // channel's view while streaming, a profile card, the friends page (`--demo-pending` on its
+    // requests tab, `--demo-add-friend` on Add Friend), a group with its Add Friends picker open.
+    let demo_screen = [
+        "--demo-share",
+        "--demo-live",
+        "--demo-settings",
+        "--demo-stage",
+        "--demo-profile",
+        "--demo-friends",
+        "--demo-pending",
+        "--demo-add-friend",
+        "--demo-group",
+    ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
     let settings = settings::load();
@@ -116,6 +141,8 @@ fn main() -> eframe::Result {
     let start_hidden = !demo && settings.start_minimized && args.iter().any(|a| a == settings::AUTOSTART_FLAG);
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
     let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    // Development builds never replace themselves.
+    let updater = (!demo && !bench && !cfg!(debug_assertions)).then(|| update::Updater::start(runtime.handle(), settings.check_updates, ctx_slot.clone()));
     let (snapshot, commands, events) = if demo {
         let (_, snapshot) = std::sync::mpsc::channel();
         let (commands, _) = tokio::sync::mpsc::unbounded_channel();
@@ -174,17 +201,35 @@ fn main() -> eframe::Result {
                             app.profile = Some(ui::profile::Card::demo(user, guild, anchor));
                         }
                     }
+                    Some("--demo-friends") => app.view = state::View::Home { dm: None },
+                    Some("--demo-pending") => {
+                        app.view = state::View::Home { dm: None };
+                        app.friends.tab = ui::friends::Tab::Pending;
+                    }
+                    Some("--demo-add-friend") => {
+                        app.view = state::View::Home { dm: None };
+                        app.friends.tab = ui::friends::Tab::Add;
+                        app.friends.username = "@ana_codes".into();
+                    }
+                    Some("--demo-group") => {
+                        let group = discord::model::Id(502);
+                        app.open_dm(group);
+                        let mia = app.store.people.values().filter(|u| u.username == "mia").map(|u| u.id).collect();
+                        app.group_picker = Some(ui::friends::GroupPicker { channel: group, search: String::new(), picked: mia });
+                    }
                     _ => {}
                 }
             } else {
                 app.tray = tray::Tray::new(&cc.egui_ctx);
             }
+            app.updater = updater;
             app.start_hidden = start_hidden && app.tray.is_some();
             app.screenshot = screenshot;
             Ok(Box::new(app))
         }),
     );
     runtime.shutdown_background();
+    update::restart_if_requested();
     result
 }
 

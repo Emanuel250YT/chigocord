@@ -83,6 +83,12 @@ Needs 64-bit Windows 10 or 11. The Visual C++ runtime is in the zip, so nothing 
 installed. Your login is kept in Windows Credential Manager and the cache in
 `%LOCALAPPDATA%\Chigocord`; closing the window keeps Chigocord in the notification area.
 
+From 0.2.0 on, Chigocord updates itself: it checks the GitHub releases, downloads a newer zip,
+checks its SHA-256 against the one published with it and puts the new `chigocord.exe` in place
+for the next start (a green download mark in the server rail restarts into it now). It can be
+turned off in **Settings > Updates**. The folder has to be writable, so keep it out of
+`Program Files`.
+
 ## Features
 
 ### Chat
@@ -109,7 +115,10 @@ installed. Your login is kept in Windows Credential Manager and the cache in
   of authors seen only in history are asked for over the gateway.
 - Clicking a name or picture (in the chat, the member list or a call) opens the person's profile
   card: names, status, activity, roles and a Message button. Right-clicking opens their menu
-  (Message, Mention, Copy ID).
+  (Message, Mention, add or remove as a friend, their volume in a call, Copy ID).
+- Friends: the home screen lists friends online or all of them, pending requests (accept,
+  ignore, cancel) and blocked people, and adds friends by username.
+- Group DMs: add friends to a group from its header; the owner removes people from their menu.
 - Sending images and any file: the `+` button, drag and drop onto the window, or paste an image
   with Ctrl+V. Up to 10 files per message, uploaded straight to Discord's storage with a
   progress bar.
@@ -126,6 +135,11 @@ installed. Your login is kept in Windows Credential Manager and the cache in
   speakers and set the input sensitivity against a live meter of your voice.
 - Noise suppression (on by default): RNNoise, through the pure Rust `nnnoiseless`, takes steady
   noise such as a fan out of the microphone, and with it on the voice gate opens only for speech.
+  Automatic gain control (on by default) evens out quiet and loud microphones.
+- Each person in a call has their own volume, 0 to 200%, from their right-click menu.
+- The microphone never holds up the voice sender: a small jitter buffer absorbs devices that
+  deliver audio unevenly, rates are converted with `rubato`, and the voice thread runs at high
+  priority. `debug.log` notes the microphone's format and any gaps.
 - Clicking a voice channel joins it and shows its view: a tile for everyone in it (talking, muted,
   deafened, live) and the call's buttons.
 - Screen sharing (Go Live) in voice channels and calls, of one screen or several at once: the
@@ -215,14 +229,15 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   `connection.rs` (the stream's voice gateway, UDP and DAVE transitions), `mod.rs` (Go Live
   signalling, the capture thread and the preview).
 - `src/settings.rs`, `src/tray.rs`: options, start with Windows, the notification-area icon.
+- `src/update.rs`: automatic updates from the GitHub releases (SHA-256 check, executable swap).
 - `src/uploads.rs`, `src/media.rs`, `src/folders.rs`: file uploads, GIF and sticker URLs, and
   the server folder layout.
 - `src/captcha.rs`: the hCaptcha window Discord asks for at some logins, in a WebView2 child
   process.
 - `src/state.rs`: servers, channels, read marks and messages; permission checks and sidebar order.
 - `src/app.rs`, `src/ui.rs`, `src/markup.rs`, `src/theme.rs`: the interface; `src/ui/` holds
-  calls and voice channel views, the member list, profile cards, menus, the picture viewer,
-  settings and the screen picker.
+  calls and voice channel views, the member list, friends, profile cards, menus, the picture
+  viewer, settings and the screen picker.
 - `src/cache.rs`, `src/images.rs`, `src/secrets.rs`: the startup snapshot, pictures (disk cache,
   texture cache, GIF player) and the token in Credential Manager.
 

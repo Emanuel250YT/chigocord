@@ -11,7 +11,7 @@ use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
 use crate::discord::model::{Channel, Id, Message};
 use crate::discord::props::{ClientProps, fetch_build_number};
 use crate::discord::remote_auth::{self, QrEvent};
-use crate::discord::rest::Rest;
+use crate::discord::rest::{CaptchaAnswer, Rest, RestError};
 use crate::secrets;
 use crate::stream::{self, StreamEvent};
 use crate::uploads::{self, OutgoingFile, Progress};
@@ -30,6 +30,14 @@ pub enum Command {
     RequestMembers { guild: Id, users: Vec<Id> },
     /// Opens the direct message with someone; the channel comes back as `Event::DmOpened`.
     OpenDm(Id),
+    /// Sends a friend request to a username.
+    AddFriend(String),
+    /// Accepts someone's friend request, or sends them one.
+    Befriend(Id),
+    /// Removes a friend, declines or cancels a request, or unblocks.
+    Unfriend(Id),
+    AddToGroup { channel: Id, user: Id },
+    RemoveFromGroup { channel: Id, user: Id },
     LoadMessages { channel: Id, before: Option<Id> },
     Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, progress: Arc<Progress> },
     /// Opens the system file picker; the choice comes back as `Event::FilesPicked`.
@@ -291,6 +299,61 @@ async fn run(
                     }
                 });
             }
+            Command::AddFriend(username) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let name = username.clone();
+                    let result = solving_captcha(move |answer| {
+                        let (rest, username) = (rest.clone(), username.clone());
+                        async move { rest.send_friend_request(&username, answer).await }
+                    })
+                    .await;
+                    sink.send(Event::Notice(match result {
+                        Ok(()) => format!("Friend request sent to {name}."),
+                        Err(RestError::Api(message)) if message.contains("DiscordTag") || message.contains("Unknown User") => {
+                            format!("No one is called {name}. Check the username (not the display name).")
+                        }
+                        Err(error) => format!("Could not send the friend request: {error}"),
+                    }));
+                });
+            }
+            Command::Befriend(user) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let result = solving_captcha(move |answer| {
+                        let rest = rest.clone();
+                        async move { rest.befriend(user, answer).await }
+                    })
+                    .await;
+                    if let Err(error) = result {
+                        sink.send(Event::Notice(format!("Could not do that: {error}")));
+                    }
+                });
+            }
+            Command::Unfriend(user) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.remove_relationship(user).await {
+                        sink.send(Event::Notice(format!("Could not do that: {error}")));
+                    }
+                });
+            }
+            Command::AddToGroup { channel, user } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.add_recipient(channel, user).await {
+                        sink.send(Event::Notice(format!("Could not add them to the group: {error}")));
+                    }
+                });
+            }
+            Command::RemoveFromGroup { channel, user } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.remove_recipient(channel, user).await {
+                        sink.send(Event::Notice(format!("Could not remove them from the group: {error}")));
+                    }
+                });
+            }
             Command::Typing(channel) => {
                 let rest = rest.clone();
                 tokio::spawn(async move {
@@ -407,4 +470,23 @@ fn connect(token: String, props: Arc<ClientProps>, sink: Sink, loopback: Unbound
         }
     });
     Connection { gateway, forward, commands: command_tx }
+}
+
+/// Runs a request; if Discord wants a captcha first, the person solves it in a small window and
+/// the request goes again with the answer, as on discord.com.
+async fn solving_captcha<F, Fut>(run: F) -> Result<(), RestError>
+where
+    F: Fn(Option<CaptchaAnswer>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), RestError>>,
+{
+    match run(None).await {
+        Err(RestError::Captcha(challenge)) if !challenge.captcha_sitekey.is_empty() => {
+            let Some(key) = crate::captcha::solve(&challenge).await else {
+                return Err(RestError::Api("the captcha window closed before it was solved".into()));
+            };
+            let answer = CaptchaAnswer { key, rqtoken: challenge.captcha_rqtoken.clone(), session_id: challenge.captcha_session_id.clone() };
+            run(Some(answer)).await
+        }
+        other => other,
+    }
 }

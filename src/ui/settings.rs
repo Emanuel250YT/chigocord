@@ -12,6 +12,7 @@ use crate::settings::autostart;
 use crate::stream::encoder::{self, Choice};
 use crate::theme;
 use crate::ui::paint_text;
+use crate::update::Status;
 
 /// The gear in the user panel.
 pub fn button(app: &mut App, ui: &mut Ui, rect: Rect) {
@@ -61,6 +62,47 @@ fn row(ui: &mut Ui, title: &str, help: &str, on: &mut bool, enabled: bool) -> bo
     ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::SELECTED));
     ui.add_space(14.0);
     changed
+}
+
+/// The version, what the updater is doing, and a button to check now or restart into an update.
+fn updates(app: &mut App, ui: &mut Ui) {
+    let version = concat!("Chigocord ", env!("CARGO_PKG_VERSION"));
+    let Some(updater) = app.updater.as_ref() else {
+        let note = if app.demo { "Updates are off in the demo." } else { "Updates are off in development builds." };
+        ui.label(RichText::new(format!("{version}. {note}")).size(13.0).color(theme::MUTED));
+        return;
+    };
+    let status = updater.status();
+    let mut restart = false;
+    let mut check = false;
+    let text = match &status {
+        Status::Idle => format!("{version}."),
+        Status::Checking => format!("{version}. Checking for updates…"),
+        Status::UpToDate => format!("{version} is the latest version."),
+        Status::Downloading(next) => format!("{version}. Downloading {next}…"),
+        Status::Ready(next) => format!("Chigocord {next} is installed. Restart to use it."),
+        Status::Failed(_) => format!("{version}. The last check for updates failed; details are in debug.log."),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).size(13.0).color(theme::MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match status {
+            Status::Ready(_) => {
+                let button = egui::Button::new(RichText::new("Restart").color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(90.0, 28.0));
+                restart = ui.add(button).clicked();
+            }
+            Status::Checking | Status::Downloading(_) => {}
+            _ => {
+                check = ui.add(egui::Button::new("Check for updates").min_size(vec2(0.0, 28.0))).clicked();
+            }
+        });
+    });
+    ui.add_space(10.0);
+    if check {
+        updater.check_now();
+    }
+    if restart {
+        app.restart_for_update(ui.ctx());
+    }
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -300,11 +342,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 &mut settings.noise_suppression,
                 true,
             );
+            row(
+                ui,
+                "Automatic gain control",
+                "Evens out your microphone's level, so a quiet or loud microphone reaches others at a steady volume.",
+                &mut settings.auto_gain,
+                true,
+            );
             ui.add_space(6.0);
             sensitivity(ui, &mut settings.input_sensitivity, level, problem);
 
             section(ui, "SCREEN SHARING");
             encoder_choice(ui, &mut settings.stream_encoder);
+
+            section(ui, "UPDATES");
+            row(
+                ui,
+                "Update automatically",
+                "Downloads new versions of Chigocord from its GitHub releases, checks them and installs them for the next start.",
+                &mut settings.check_updates,
+                app.updater.is_some(),
+            );
+            updates(app, ui);
         });
 
         ui.add_space(10.0);

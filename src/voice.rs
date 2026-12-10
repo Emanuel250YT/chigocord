@@ -15,7 +15,7 @@ use songbird::input::RawAdapter;
 use songbird::{Config, ConnectionInfo, Driver};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::audio::{self, Buffer, Controls, MicSource, Resampler, Signal};
+use crate::audio::{self, Buffer, Controls, MicQueue, MicSource, Resampler, Signal};
 use crate::discord::gateway::GatewayCommand;
 use crate::discord::model::{Id, VoiceServer, VoiceState};
 
@@ -308,7 +308,7 @@ async fn run(
     let _ = events.send(VoiceEvent::State(CallState::Connecting));
     let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
     let mut driver = Driver::new(config);
-    let mic = Buffer::new(2, audio::RATE);
+    let mic = MicQueue::new();
     let speaker = Buffer::new(2, audio::RATE);
     let receiver = Arc::new(Receiver::new(target.me, speaker.clone(), controls.clone(), events.clone()));
     for event in [
@@ -455,24 +455,27 @@ impl Receiver {
             if mixed.len() < pcm.len() {
                 mixed.resize(pcm.len(), 0.0);
             }
+            let user = ssrcs.get(ssrc).copied();
+            // The volume the person set for them (the speaking ring ignores it, as in Discord).
+            let volume = user.map_or(1.0, |user| self.controls.volume(user.0));
             let mut energy = 0.0f32;
             for (out, sample) in mixed.iter_mut().zip(pcm) {
                 let value = *sample as f32 / 32_768.0;
-                *out += value;
+                *out += value * volume;
                 energy += value * value;
             }
             let rms = (energy / pcm.len().max(1) as f32).sqrt();
             if rms > 0.003
-                && let Some(user) = ssrcs.get(ssrc)
+                && let Some(user) = user
             {
-                speaking.insert(*user);
+                speaking.insert(user);
             }
         }
         drop(ssrcs);
 
         if !mixed.is_empty() && !self.controls.deafened.load(Ordering::Relaxed) {
             for sample in &mut mixed {
-                *sample = sample.clamp(-1.0, 1.0);
+                *sample = audio::soft_clip(*sample);
             }
             let rate = self.speaker.rate();
             let mut resampler = self.resampler.lock().expect("resampler lock");
@@ -578,9 +581,9 @@ mod tests {
         use songbird::input::codecs::{get_codec_registry, get_probe};
         use songbird::input::{Input, LiveInput};
 
-        let buffer = audio::Buffer::new(2, audio::RATE);
-        buffer.push(&vec![0.25; 960 * 2]);
-        let input: Input = RawAdapter::new(audio::MicSource::new(buffer), audio::RATE, 2).into();
+        let queue = audio::MicQueue::new();
+        queue.push(&[0.25; 960 * 3]);
+        let input: Input = RawAdapter::new(audio::MicSource::new(queue), audio::RATE, 2).into();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let playable = input.make_playable(get_codec_registry(), get_probe(), runtime.handle());
         let Ok(Input::Live(LiveInput::Parsed(mut parsed), _)) = playable else {

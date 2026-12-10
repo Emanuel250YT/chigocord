@@ -159,6 +159,14 @@ pub struct App {
     pub viewer: Option<Viewer>,
     /// The profile card someone's name or picture opened.
     pub profile: Option<crate::ui::profile::Card>,
+    /// The friends page (the home with no conversation open).
+    pub friends: crate::ui::friends::Page,
+    /// A removal waiting for a yes.
+    pub confirm: Option<crate::ui::friends::Confirm>,
+    /// Adding friends to a group, while its picker is open.
+    pub group_picker: Option<crate::ui::friends::GroupPicker>,
+    /// Checks GitHub for new versions; `None` in the demo and development builds.
+    pub updater: Option<std::sync::Arc<crate::update::Updater>>,
     /// The screen picker, while open.
     pub share: Option<crate::ui::share::Picker>,
     pub streaming: Option<Streaming>,
@@ -166,6 +174,8 @@ pub struct App {
     pub preview_texture: Option<(u64, egui::TextureHandle)>,
     /// The member-list rows last asked for: (guild, channel, windows).
     pub watched_members: Option<(Id, Id, Vec<[u32; 2]>)>,
+    /// The guild whose member list is kept and subscribed to (`Store::show_member_list`).
+    listed_guild: Option<Id>,
     /// `--bench`: the measured moment happened; close after the next frame is on screen.
     bench_done: bool,
     last_typing: Option<(Id, Instant)>,
@@ -200,10 +210,15 @@ impl App {
             quitting: false,
             viewer: None,
             profile: None,
+            friends: Default::default(),
+            confirm: None,
+            group_picker: None,
+            updater: None,
             share: None,
             streaming: None,
             preview_texture: None,
             watched_members: None,
+            listed_guild: None,
             folders_saved: saved_folders.is_some(),
             folders: saved_folders.unwrap_or_default(),
             folder_rename: None,
@@ -552,6 +567,7 @@ impl App {
                 self.store.apply_ready(*ready);
                 // A new session has no member-list subscriptions yet.
                 self.watched_members = None;
+                self.listed_guild = None;
                 self.sync_folders(true);
                 self.connection = Connection::Online;
                 self.timings.gateway.get_or_insert(connect_time);
@@ -612,6 +628,15 @@ impl App {
             GatewayEvent::Presence(presence) => self.store.presence_update(&presence),
             GatewayEvent::MemberList(update) => self.store.member_list_update(*update),
             GatewayEvent::MembersChunk(chunk) => self.store.members_chunk(*chunk),
+            GatewayEvent::RelationshipAdd(relationship) | GatewayEvent::RelationshipUpdate(relationship) => {
+                self.store.relationship_upsert(*relationship);
+            }
+            GatewayEvent::RelationshipRemove(relationship) => self.store.relationship_remove(relationship.id),
+            GatewayEvent::RecipientAdd(event) => self.store.recipient_add(*event),
+            GatewayEvent::RecipientRemove(event) => {
+                self.store.recipient_remove(*event);
+                self.fix_view();
+            }
             GatewayEvent::Stream(info) => self.stream_info(&info),
             // Taken by the session for the stream connection.
             GatewayEvent::StreamServer(_) | GatewayEvent::StreamDelete(_) => {}
@@ -704,10 +729,39 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    /// Quits, and starts the update just installed once everything is saved.
+    pub fn restart_for_update(&mut self, ctx: &egui::Context) {
+        crate::update::request_restart();
+        self.quit(ctx);
+    }
+
+    /// The version an update installed, waiting for a restart.
+    pub fn update_ready(&self) -> Option<String> {
+        match self.updater.as_ref()?.status() {
+            crate::update::Status::Ready(version) => Some(version),
+            _ => None,
+        }
+    }
+
+    /// How loud someone plays in calls; 100% is not stored.
+    pub fn set_volume(&mut self, user: Id, volume: f32) {
+        let mut settings = self.settings.clone();
+        let volume = volume.clamp(0.0, crate::audio::MOST_VOLUME);
+        if (volume - 1.0).abs() < 0.005 {
+            settings.user_volumes.remove(&user.0);
+        } else {
+            settings.user_volumes.insert(user.0, volume);
+        }
+        self.set_settings(settings);
+    }
+
     pub fn set_settings(&mut self, settings: Settings) {
         if settings != self.settings {
             if settings.audio() != self.settings.audio() {
                 self.send(Command::Audio(settings.audio()));
+            }
+            if let Some(updater) = &self.updater {
+                updater.set_enabled(settings.check_updates);
             }
             self.settings = settings;
             if !self.demo {
@@ -792,6 +846,18 @@ impl App {
         self.focus_composer = true;
         if self.auth != Auth::LoggedIn || self.connection != Connection::Online {
             return;
+        }
+        let guild = self.view.guild();
+        if self.listed_guild != guild {
+            // Another guild: only its member list stays in memory, and it is subscribed to again
+            // (the gateway unsubscribes the one left).
+            self.listed_guild = guild;
+            self.store.show_member_list(guild);
+            self.watched_members = None;
+            if let Some(guild) = guild.filter(|_| self.opened.contains(&channel)) {
+                // `OpenChannel` below, which subscribes, runs only for channels not opened yet.
+                self.send(Command::WatchMembers { guild, channel, ranges: vec![[0, 99]] });
+            }
         }
         if self.opened.insert(channel) {
             self.store.log(channel).loading = true;

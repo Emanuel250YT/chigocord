@@ -46,6 +46,12 @@ pub mod glyph {
     pub const SETTINGS: &str = "\u{E713}";
     pub const SCREEN: &str = "\u{E7F4}";
     pub const SCREEN_STOP: &str = "\u{E711}";
+    pub const MESSAGE: &str = "\u{E8BD}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const CLOSE: &str = "\u{E711}";
+    pub const MORE: &str = "\u{E712}";
+    pub const ADD_FRIEND: &str = "\u{E8FA}";
+    pub const DOWNLOAD: &str = "\u{E896}";
 }
 
 pub fn icon(size: f32) -> FontId {

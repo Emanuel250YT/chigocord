@@ -6,6 +6,32 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- Friends: a Friends page on the home screen with Online, All, Pending and Blocked tabs, friend
+  requests to accept, ignore or cancel, removing friends, unblocking, and Add Friend by username.
+  The person menu adds, accepts and removes friends too.
+- Per-person volume in calls, from 0 to 200%, in the person's right-click menu; kept in
+  `settings.json`.
+- Group DMs: add friends to a group from its header (up to 10 people), and the group's owner can
+  remove people from the person menu.
+- Automatic updates: Chigocord checks its GitHub releases, downloads a newer version, checks its
+  SHA-256 and installs it for the next start, with a button to restart now. It can be turned off
+  in the settings. Versions before 0.2.0 have to be updated by hand once.
+- Automatic gain control for the microphone (on by default).
+
+### Fixed
+
+- Microphone audio that came out choppy or robotic for others: the sender no longer waits on the
+  microphone, a small jitter buffer absorbs uneven devices, sample rates are converted with a
+  proper resampler, stereo microphones with one dead channel are handled, and the voice thread
+  runs at high priority. The start of words is kept when the voice gate opens.
+- Memory with many servers: text and picture textures are capped at 2048 pixels, only the open
+  server's member list is kept and the server left is unsubscribed, the gateway's buffers shrink
+  after big payloads, and messages arriving in channels in the background are trimmed sooner.
+
 ## [0.1.0] - 2026-12-10
 
 The first release.
@@ -28,5 +54,6 @@ The first release.
 - Notification-area icon, start with Windows, and memory handed back to Windows when hidden or
   in the background.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Emanuel250YT/chigocord/releases/tag/v0.1.0

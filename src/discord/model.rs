@@ -218,6 +218,9 @@ pub struct Channel {
     pub recipient_ids: Vec<Id>,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Who made a group (only they can remove people from it).
+    #[serde(default)]
+    pub owner_id: Option<Id>,
 }
 
 impl Channel {
@@ -455,6 +458,39 @@ pub struct Ready {
     /// Sent to clients that do not ask for protobuf settings; only the folders are read.
     #[serde(default)]
     pub user_settings: Option<LegacyUserSettings>,
+    #[serde(default, deserialize_with = "nd")]
+    pub relationships: Vec<Relationship>,
+}
+
+/// A friend, a friend request either way, or a blocked person (READY and `RELATIONSHIP_*`).
+/// `id` is the other person's user id.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Relationship {
+    pub id: Id,
+    #[serde(rename = "type", default, deserialize_with = "nd")]
+    pub kind: u8,
+    /// Missing in `RELATIONSHIP_REMOVE` and `RELATIONSHIP_UPDATE`.
+    #[serde(default)]
+    pub user: Option<User>,
+    /// The name the account gave the friend.
+    #[serde(default)]
+    pub nickname: Option<String>,
+}
+
+pub mod relationship_kind {
+    pub const FRIEND: u8 = 1;
+    pub const BLOCKED: u8 = 2;
+    /// A friend request the account received.
+    pub const INCOMING: u8 = 3;
+    /// A friend request the account sent.
+    pub const OUTGOING: u8 = 4;
+}
+
+/// `CHANNEL_RECIPIENT_ADD` and `_REMOVE`: someone was added to or left a group.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RecipientEvent {
+    pub channel_id: Id,
+    pub user: User,
 }
 
 #[derive(Debug, Default, Deserialize)]

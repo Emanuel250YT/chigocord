@@ -1,6 +1,6 @@
 [package]
 name = "chigocord"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A native Discord client for Windows, written in Rust: no Electron, opens in milliseconds"
@@ -41,6 +41,8 @@ rand = "0.10.5"
 reqwest = { version = "0.13", default-features = false, features = ["cookies", "json", "rustls", "stream"] }
 rfd = "0.18"
 rsa = "0.10"
+# Already under songbird; converts microphone and speaker sample rates cleanly.
+rubato = "0.16"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
