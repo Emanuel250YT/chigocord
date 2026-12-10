@@ -36,6 +36,12 @@ jobs:
           "Using $generator"
           "CMAKE_GENERATOR=$generator" >> $env:GITHUB_ENV
 
+      # The update signature covers the version built in, and clients compare it with the tag.
+      - name: Check the tag matches the version
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version." }
+
       - name: Tests
         run: cargo test --locked
 
@@ -67,9 +73,10 @@ jobs:
           "name=$name" >> $env:GITHUB_OUTPUT
           "hash=$hash" >> $env:GITHUB_OUTPUT
 
-      # Chigocord installs an update only when its zip carries a signature by the release key
-      # built into it (src/update.rs). The key's private half is the UPDATE_SIGNING_KEY secret
-      # (base64 32-byte ed25519 seed); signing also checks it against the key built in.
+      # Chigocord installs an update only when it carries a signature, by the release key built
+      # into it (src/update.rs), of its version and its zip's SHA-256. The key's private half is
+      # the UPDATE_SIGNING_KEY secret (base64 32-byte ed25519 seed); signing also checks it
+      # against the key built in.
       - name: Sign
         env:
           CHIGOCORD_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
