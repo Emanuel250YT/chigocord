@@ -7,7 +7,7 @@ use egui::{
     Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::app::{App, Auth, Connection, QrState};
+use crate::app::{App, Auth, Connection, QrState, Viewer};
 use crate::discord::model::*;
 use crate::folders::{Drag, Entry, Folder, Place, Spot};
 use crate::markup::{self, Ref};
@@ -15,10 +15,17 @@ use crate::state::{Guild, Store, TreeItem, View};
 use crate::theme;
 
 mod call;
+mod members;
+mod menus;
+pub mod profile;
+mod settings;
+pub mod share;
+mod viewer;
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
+        self.window(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -28,7 +35,13 @@ impl eframe::App for App {
         let has_content = self.store.me.is_some() && self.auth != Auth::LoggedOut;
         if has_content {
             main_view(self, ui);
-            call::incoming_call(self, &ui.ctx().clone());
+            let ctx = ui.ctx().clone();
+            call::incoming_call(self, &ctx);
+            profile::apply(self, &ctx);
+            profile::card(self, &ctx);
+            viewer::show(self, &ctx);
+            settings::show(self, &ctx);
+            share::picker(self, &ctx);
         } else if self.auth == Auth::LoggedOut {
             login_view(self, ui);
         } else {
@@ -74,7 +87,6 @@ fn badge(ui: &Ui, center: Pos2, count: u32) {
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(11.0), Color32::WHITE);
 }
 
-/// The app mark: the animated logo, clipped to a rounded tile.
 /// The app mark. Animating keeps the window repainting at the GIF's frame rate, so the rail shows
 /// the still first frame and plays it only on hover.
 fn logo(ui: &Ui, rect: Rect, radius: f32, animate: bool) {
@@ -196,6 +208,7 @@ fn login_view(app: &mut App, ui: &mut Ui) {
                                     .margin(Margin::symmetric(10, 8))
                                     .hint_text("Paste a token"),
                             );
+                            menus::text_box(&response, &mut app.token_input);
                             let submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                             ui.add_space(6.0);
                             let clicked = ui
@@ -503,6 +516,10 @@ fn guild_item(
             actions.push(RailAction::RemoveFromFolder(guild.id));
             ui.close();
         }
+        ui.separator();
+        if ui.button("Copy Server ID").clicked() {
+            ui.ctx().copy_text(guild.id.to_string());
+        }
     });
 }
 
@@ -681,6 +698,13 @@ fn sidebar(app: &mut App, ui: &mut Ui) {
             .frame(fill(theme::PANEL).inner_margin(Margin::symmetric(8, 0)))
             .show(ui, |ui| call::voice_panel(app, ui));
     }
+    if app.streaming.is_some() {
+        egui::Panel::bottom("stream")
+            .exact_size(48.0)
+            .show_separator_line(false)
+            .frame(fill(theme::PANEL).inner_margin(Margin::symmetric(8, 0)))
+            .show(ui, |ui| share::stream_panel(app, ui));
+    }
 
     let title = match app.view.guild().and_then(|g| app.store.guild(g)) {
         Some(guild) => guild.name.clone(),
@@ -758,6 +782,7 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
     let mut open = None;
     let mut join = None;
     let mut toggle = None;
+    let mut mark_read = None;
     let mut collapsed_category = false;
     let in_call = app.call.as_ref().map(|c| c.channel);
     for item in &guild.tree {
@@ -796,14 +821,17 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
                 } else {
                     response.on_hover_text("Forums are not supported yet")
                 };
+                channel_menu(&response, Some(guild_id), channel, unread, &mut mark_read);
                 if response.clicked() && readable {
                     open = Some(*id);
                 }
                 if response.clicked() && voice {
+                    // As in Discord: join it (if not in it already) and show its view.
                     join = Some(*id);
+                    open = Some(*id);
                 }
                 if voice {
-                    call::voice_members(app, ui, *id);
+                    call::voice_members(app, ui, Some(guild_id), *id);
                 }
             }
         }
@@ -822,6 +850,27 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
     if let Some(channel) = join {
         app.join_voice(Some(guild_id), channel);
     }
+    if let Some(channel) = mark_read {
+        app.mark_read(channel);
+    }
+}
+
+/// Mark As Read, Copy Channel Link and Copy Channel ID.
+fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel, unread: bool, mark_read: &mut Option<Id>) {
+    response.context_menu(|ui| {
+        ui.set_min_width(180.0);
+        if ui.add_enabled(unread, egui::Button::new("Mark As Read")).clicked() {
+            *mark_read = Some(channel.id);
+        }
+        ui.separator();
+        let place = guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into());
+        if ui.button("Copy Channel Link").clicked() {
+            ui.ctx().copy_text(format!("https://discord.com/channels/{place}/{}", channel.id));
+        }
+        if ui.button("Copy Channel ID").clicked() {
+            ui.ctx().copy_text(channel.id.to_string());
+        }
+    });
 }
 
 fn dm_list(app: &mut App, ui: &mut Ui) {
@@ -832,6 +881,7 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     ui.add_space(4.0);
     let selected = app.view.channel();
     let mut open = None;
+    let mut mark_read = None;
     for channel in &app.store.dms {
         let name = app.store.dm_name(channel);
         let is_selected = selected == Some(channel.id);
@@ -851,6 +901,14 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
                 ui.painter().text(face.center(), Align2::CENTER_CENTER, "#", theme::bold(14.0), Color32::WHITE);
             }
         }
+        if let [person] = channel.recipients.as_slice() {
+            let status = app.store.status(person.id);
+            if status != Status::Offline {
+                let background = if is_selected { theme::SELECTED } else if response.hovered() { theme::HOVER } else { theme::SIDEBAR };
+                members::status_mark(ui, face.right_bottom() - vec2(4.0, 4.0), 5.0, status, background);
+            }
+        }
+        channel_menu(&response, None, channel, unread, &mut mark_read);
         let color = if is_selected || unread || response.hovered() { theme::BRIGHT } else { theme::MUTED };
         let font = if unread { theme::bold(15.0) } else { FontId::proportional(15.0) };
         paint_text(ui, pos2(row.left() + 50.0, row.center().y), &name, font, color, row.width() - 60.0);
@@ -863,6 +921,9 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     }
     if let Some(channel) = open {
         app.open_channel(channel);
+    }
+    if let Some(channel) = mark_read {
+        app.mark_read(channel);
     }
 }
 
@@ -886,14 +947,7 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
     paint_text(ui, pos2(face.right() + 10.0, rect.center().y - 8.0), me.display_name(), theme::bold(14.0), theme::BRIGHT, width);
     paint_text(ui, pos2(face.right() + 10.0, rect.center().y + 9.0), &status, FontId::proportional(12.0), theme::MUTED, width);
 
-    let response = ui.interact(button, egui::Id::unique("logout"), Sense::click()).on_hover_text("Log out");
-    if response.hovered() {
-        ui.painter().rect_filled(button, 4.0, theme::SELECTED);
-    }
-    ui.painter().text(button.center(), Align2::CENTER_CENTER, "⏻", FontId::proportional(16.0), theme::MUTED);
-    if response.clicked() {
-        app.logout();
-    }
+    settings::button(app, ui, button);
 }
 
 // ---- Chat ------------------------------------------------------------------------------------
@@ -911,17 +965,35 @@ fn chat(app: &mut App, ui: &mut Ui) {
         None => ("unknown".to_owned(), "#", None),
     };
     let is_dm = icon == "@";
+    let guild = app.view.guild();
+    if app.store.channel(channel_id).is_some_and(Channel::is_voice) {
+        egui::Panel::top("chat-header")
+            .exact_size(48.0)
+            .show_separator_line(false)
+            .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0)))
+            .show(ui, |ui| chat_header(app, ui, icon, &title, None, 0.0));
+        egui::CentralPanel::no_frame().show(ui, |ui| call::stage(app, ui, guild, channel_id));
+        return;
+    }
+    let is_group = app.store.dm(channel_id).is_some_and(|c| c.kind == channel_kind::GROUP_DM);
+    // Server text channels and groups have people to list; a one-to-one chat doesn't.
+    let has_members = (guild.is_some() && app.store.channel(channel_id).is_some_and(Channel::is_text)) || is_group;
 
     egui::Panel::top("chat-header")
         .exact_size(48.0)
         .show_separator_line(false)
         .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
-            let call_room = if is_dm { 40.0 } else { 0.0 };
-            chat_header(app, ui, icon, &title, topic.as_deref(), call_room);
+            let buttons = usize::from(is_dm) + usize::from(has_members);
+            chat_header(app, ui, icon, &title, topic.as_deref(), 40.0 * buttons as f32);
+            let rect = ui.max_rect();
+            let mut x = rect.right() - 16.0;
+            if has_members {
+                members::toggle(app, ui, pos2(x, rect.center().y));
+                x -= 40.0;
+            }
             if is_dm {
-                let rect = ui.max_rect();
-                call::call_button(app, ui, pos2(rect.right() - 16.0, rect.center().y), channel_id);
+                call::call_button(app, ui, pos2(x, rect.center().y), channel_id);
             }
         });
     if is_dm && call::has_call(app, channel_id) {
@@ -930,6 +1002,15 @@ fn chat(app: &mut App, ui: &mut Ui) {
             .show_separator_line(false)
             .frame(fill(theme::RAIL))
             .show(ui, |ui| call::call_area(app, ui, channel_id));
+    }
+
+    if has_members && app.settings.show_members {
+        egui::Panel::right("members")
+            .exact_size(240.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(fill(theme::SIDEBAR).inner_margin(Margin { left: 0, right: 0, top: 8, bottom: 0 }))
+            .show(ui, |ui| members::panel(app, ui, guild, channel_id));
     }
 
     egui::Panel::bottom("composer")
@@ -966,20 +1047,11 @@ fn chat_header(app: &App, ui: &mut Ui, icon: &str, title: &str, topic: Option<&s
     ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, icon, theme::bold(20.0), theme::FAINT);
     let name_rect = paint_text(ui, pos2(rect.left() + 24.0, y), title, theme::bold(16.0), theme::BRIGHT, 300.0);
 
-    let timing = timing_text(app);
-    let timing_width = if timing.is_empty() { 0.0 } else { 300.0 };
     if let Some(topic) = topic.filter(|t| !t.is_empty()) {
         let x = name_rect.right() + 12.0;
         ui.painter().vline(x, (y - 10.0)..=(y + 10.0), Stroke::new(1.0, theme::SELECTED));
         let first_line = topic.lines().next().unwrap_or_default();
-        paint_text(ui, pos2(x + 12.0, y), first_line, FontId::proportional(14.0), theme::MUTED, rect.right() - x - 24.0 - timing_width);
-    }
-    if !timing.is_empty() {
-        let galley = ui.painter().layout_no_wrap(timing.clone(), FontId::proportional(12.5), theme::ACCENT);
-        let pill = Rect::from_center_size(pos2(rect.right() - galley.size().x / 2.0 - 10.0, y), galley.size() + vec2(20.0, 10.0));
-        ui.painter().rect_filled(pill, 12.0, theme::ACCENT.gamma_multiply(0.14));
-        ui.painter().galley(pill.center() - galley.size() / 2.0, galley, theme::ACCENT);
-        ui.interact(pill, egui::Id::unique("timing"), Sense::hover()).on_hover_text(timing_details(app));
+        paint_text(ui, pos2(x + 12.0, y), first_line, FontId::proportional(14.0), theme::MUTED, rect.right() - x - 24.0);
     }
     ui.painter().hline(full.x_range().expand(16.0), full.bottom(), Stroke::new(1.0, theme::RAIL));
     match &app.connection {
@@ -991,25 +1063,6 @@ fn chat_header(app: &App, ui: &mut Ui, icon: &str, title: &str, topic: Option<&s
         }
         _ => {}
     }
-}
-
-fn timing_text(app: &App) -> String {
-    match (app.timings.first_frame, app.timings.ready) {
-        (Some(window), Some(ready)) => format!("⚡ open in {} ms · live in {} ms", window.as_millis(), ready.as_millis()),
-        (Some(window), None) => format!("⚡ open in {} ms", window.as_millis()),
-        _ => String::new(),
-    }
-}
-
-fn timing_details(app: &App) -> String {
-    let ms = |d: Option<std::time::Duration>| d.map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "-".into());
-    format!(
-        "Window on screen: {}\nContent shown: {}\nDiscord connected (READY): {}\nGateway handshake: {}",
-        ms(app.timings.first_frame),
-        ms(app.timings.content),
-        ms(app.timings.ready),
-        ms(app.timings.gateway)
-    )
 }
 
 fn is_paste(event: &egui::Event) -> bool {
@@ -1096,6 +1149,9 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
                     .font(FontId::proportional(15.0))
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
             );
+            if menus::text_box(&response, draft) {
+                pasted = true;
+            }
             if focus {
                 response.request_focus();
             }
@@ -1151,6 +1207,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
     let mut action = None;
     let guild = app.view.guild();
     let store = &app.store;
+    let viewer = &mut app.viewer;
     let log = store.logs.get(&channel);
     egui::ScrollArea::vertical()
         .id_salt(("messages", channel))
@@ -1202,7 +1259,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                         && is_regular(p)
                         && is_regular(message)
                 });
-                message_view(ui, store, guild, message, grouped);
+                message_view(ui, store, guild, message, grouped, viewer);
                 previous = Some(message);
             }
             for pending in &log.pending {
@@ -1210,7 +1267,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                 let fake = Message { author: me, content: pending.content.clone(), id: Id::now(), ..Default::default() };
                 let grouped = previous.is_some_and(|p| Some(p.author.id) == store.me_id());
                 let color = if pending.error.is_some() { theme::RED } else { theme::FAINT };
-                message_body(ui, store, guild, &fake, grouped, color);
+                message_body(ui, store, guild, &fake, grouped, color, viewer);
                 if let Some(progress) = pending.progress.as_ref().filter(|_| pending.error.is_none()) {
                     ui.horizontal(|ui| {
                         ui.add_space(72.0);
@@ -1311,22 +1368,63 @@ fn resolver<'a>(store: &'a Store, guild: Option<&'a Guild>, message: &'a Message
     }
 }
 
-fn author_color(guild: Option<&Guild>, message: &Message) -> Color32 {
-    let (Some(guild), Some(member)) = (guild, message.member.as_ref()) else { return theme::BRIGHT };
-    guild
-        .roles
-        .iter()
-        .filter(|r| member.roles.contains(&r.id) && r.color != 0)
-        .max_by_key(|r| r.position)
-        .and_then(|r| theme::role_color(r.color))
-        .unwrap_or(theme::BRIGHT)
+/// The color of the author's highest colored role. Live messages carry the author's roles;
+/// older ones need the roles asked for with op 8 (`App::ask_members`).
+fn author_color(store: &Store, guild: Option<&Guild>, message: &Message) -> Color32 {
+    let Some(guild) = guild else { return theme::BRIGHT };
+    let color = store.role_color(guild, message.author.id).or_else(|| {
+        let roles = &message.member.as_ref()?.roles;
+        guild.roles.iter().filter(|r| roles.contains(&r.id) && r.color != 0).max_by_key(|r| r.position).map(|r| r.color)
+    });
+    color.and_then(theme::role_color).unwrap_or(theme::BRIGHT)
 }
 
-fn message_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool) {
-    message_body(ui, store, guild, message, grouped, theme::TEXT);
+/// The author's nickname in the server when there is one, else their display name.
+fn author_name<'a>(store: &'a Store, guild: Option<&Guild>, message: &'a Message) -> &'a str {
+    message
+        .member
+        .as_ref()
+        .and_then(|m| m.nick.as_deref())
+        .or_else(|| guild.and_then(|g| store.member(g.id, message.author.id)).and_then(|m| m.nick.as_deref()))
+        .filter(|nick| !nick.is_empty())
+        .unwrap_or_else(|| message.author.display_name())
 }
 
-fn message_body(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool, text_color: Color32) {
+/// A click on a message's author (name or picture): left opens their profile, right shows their
+/// menu instead of the message's.
+fn author_click(ui: &Ui, response: &egui::Response, message: &Message, guild: Option<&Guild>) {
+    if response.clicked() {
+        let action = profile::Action::Profile { user: message.author.clone(), guild: guild.map(|g| g.id), anchor: response.rect };
+        profile::request(ui.ctx(), action);
+    }
+    if response.secondary_clicked() {
+        menus::set_target(ui, message.id, menus::Target::User(Box::new(message.author.clone()), response.rect));
+    }
+}
+
+fn message_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool, viewer: &mut Option<Viewer>) {
+    let response = message_body(ui, store, guild, message, grouped, theme::TEXT, viewer);
+    menus::message(&response, message, guild.map(|g| g.id), store.me_id(), viewer);
+}
+
+/// A message whose text is only the link of its GIF or picture shows just the picture, as in Discord.
+fn only_media_link(message: &Message) -> bool {
+    let content = message.content.trim();
+    !content.is_empty()
+        && !content.contains(char::is_whitespace)
+        && message.embeds.iter().any(|e| matches!(e.kind.as_deref(), Some("gifv" | "image")) && e.url.as_deref() == Some(content))
+}
+
+/// Returns the message's area, for its menu.
+fn message_body(
+    ui: &mut Ui,
+    store: &Store,
+    guild: Option<&Guild>,
+    message: &Message,
+    grouped: bool,
+    text_color: Color32,
+    viewer: &mut Option<Viewer>,
+) -> egui::Response {
     if !grouped {
         ui.add_space(14.0);
     }
@@ -1338,12 +1436,14 @@ fn message_body(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Mes
     let response = ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         if let Some(reply) = &message.referenced_message {
-            reply_line(ui, reply);
+            reply_line(ui, store, guild, reply);
         }
         if !grouped {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(message.author_name()).font(theme::bold(15.5)).color(author_color(guild, message)));
+                let name = RichText::new(author_name(store, guild, message)).font(theme::bold(15.5)).color(author_color(store, guild, message));
+                let response = ui.add(egui::Label::new(name).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                author_click(ui, &response, message, guild);
                 if message.author.bot {
                     ui.label(RichText::new(" APP ").font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
                 }
@@ -1352,19 +1452,21 @@ fn message_body(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Mes
         }
         if let Some(system) = system_text(message) {
             ui.label(RichText::new(system).italics().color(theme::MUTED));
-        } else if !message.content.is_empty() {
+        } else if !message.content.is_empty() && !only_media_link(message) {
             let resolve = resolver(store, guild, message);
             let blocks = markup::parse(&message.content, &resolve);
-            markup::show(ui, &blocks, text_color);
+            if let Some(link) = markup::show(ui, &blocks, text_color) {
+                menus::set_target(ui, message.id, menus::Target::Link(link));
+            }
             if message.edited_timestamp.is_some() {
                 ui.label(RichText::new("(edited)").size(11.0).color(theme::FAINT));
             }
         }
         for attachment in &message.attachments {
-            attachment_view(ui, attachment);
+            attachment_view(ui, message.id, attachment, viewer);
         }
         for embed in &message.embeds {
-            embed_view(ui, store, guild, message, embed);
+            embed_view(ui, store, guild, message, embed, viewer);
         }
         for sticker in &message.sticker_items {
             sticker_view(ui, sticker);
@@ -1382,6 +1484,8 @@ fn message_body(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Mes
     if !grouped {
         let face = Rect::from_min_size(pos2(top.x + 16.0, top.y + 2.0 + if message.referenced_message.is_some() { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
         egui::Image::from_uri(message.author.avatar_url(80)).corner_radius(20.0).show_loading_spinner(false).paint_at(ui, face);
+        let response = ui.interact(face, egui::Id::unique(("author-face", message.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        author_click(ui, &response, message, guild);
     } else if hovered
         && let Some(time) = Local.timestamp_millis_opt(message.id.timestamp_ms() as i64).single() {
             ui.painter().text(
@@ -1393,7 +1497,8 @@ fn message_body(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Mes
             );
         }
     // Reserve the height of the scoped content in the parent layout.
-    ui.allocate_rect(Rect::from_min_max(top, pos2(top.x + width, body.bottom().max(top.y + if grouped { 20.0 } else { 44.0 }))), Sense::hover());
+    let area = Rect::from_min_max(top, pos2(top.x + width, body.bottom().max(top.y + if grouped { 20.0 } else { 44.0 })));
+    ui.allocate_rect(area, Sense::hover())
 }
 
 fn system_text(message: &Message) -> Option<String> {
@@ -1414,7 +1519,7 @@ fn system_text(message: &Message) -> Option<String> {
     })
 }
 
-fn reply_line(ui: &mut Ui, reply: &Message) {
+fn reply_line(ui: &mut Ui, store: &Store, guild: Option<&Guild>, reply: &Message) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("↱").size(14.0).color(theme::FAINT));
@@ -1424,7 +1529,8 @@ fn reply_line(ui: &mut Ui, reply: &Message) {
                 .corner_radius(8.0)
                 .show_loading_spinner(false),
         );
-        ui.label(RichText::new(format!("@{}", reply.author_name())).font(theme::bold(13.0)).color(theme::MUTED));
+        let color = if guild.is_some() { author_color(store, guild, reply) } else { theme::MUTED };
+        ui.label(RichText::new(format!("@{}", author_name(store, guild, reply))).font(theme::bold(13.0)).color(color));
         let snippet: String = reply.content.lines().next().unwrap_or("Click to see attachment").chars().take(120).collect();
         ui.add(egui::Label::new(RichText::new(snippet).size(13.0).color(theme::MUTED)).truncate());
     });
@@ -1441,21 +1547,24 @@ fn resized(url: &str, size: Vec2) -> String {
     format!("{url}{joiner}width={}&height={}", size.x.round() as u32, size.y.round() as u32)
 }
 
-fn attachment_view(ui: &mut Ui, attachment: &Attachment) {
+/// A picture in a message: clicking opens it large, right-clicking offers to copy or save it.
+fn picture(ui: &mut Ui, message: Id, uri: String, size: Vec2, corner: f32, open: impl Fn() -> Viewer, viewer: &mut Option<Viewer>) {
+    let response = ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).corner_radius(corner).sense(Sense::click()));
+    if response.secondary_clicked() {
+        menus::set_target(ui, message, menus::Target::Picture(open()));
+    }
+    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *viewer = Some(open());
+    }
+}
+
+fn attachment_view(ui: &mut Ui, message: Id, attachment: &Attachment, viewer: &mut Option<Viewer>) {
     ui.add_space(4.0);
     if attachment.is_image() {
         let size = fit(attachment.width, attachment.height, vec2(400.0, 300.0));
         let source = attachment.proxy_url.as_deref().unwrap_or(&attachment.url);
         let uri = crate::media::attachment_animation(attachment).unwrap_or_else(|| resized(source, size));
-        let response = ui.add(
-            egui::Image::from_uri(uri)
-                .fit_to_exact_size(size)
-                .corner_radius(6.0)
-                .sense(Sense::click()),
-        );
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(&attachment.url));
-        }
+        picture(ui, message, uri, size, 6.0, || viewer::for_attachment(attachment), viewer);
     } else {
         fill(theme::EMBED).corner_radius(6.0).stroke(Stroke::new(1.0, theme::RAIL)).inner_margin(12.0).show(ui, |ui| {
             ui.set_max_width(420.0);
@@ -1470,19 +1579,20 @@ fn attachment_view(ui: &mut Ui, attachment: &Attachment) {
     }
 }
 
-fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, embed: &Embed) {
+fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, embed: &Embed, viewer: &mut Option<Viewer>) {
     let kind = embed.kind.as_deref().unwrap_or("rich");
     if matches!(kind, "image" | "gifv")
-        && let Some(media) = embed.thumbnail.as_ref().or(embed.image.as_ref()) {
-            let size = fit(media.width, media.height, vec2(400.0, 300.0));
-            let source = media.proxy_url.as_deref().unwrap_or(&media.url);
-            let uri = crate::media::gifv(embed)
-                .or_else(|| crate::media::embed_picture(&media.url, media.proxy_url.as_deref()))
-                .unwrap_or_else(|| resized(source, size));
-            ui.add_space(4.0);
-            ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).corner_radius(6.0));
-            return;
-        }
+        && let Some(media) = embed.thumbnail.as_ref().or(embed.image.as_ref())
+    {
+        let size = fit(media.width, media.height, vec2(400.0, 300.0));
+        let source = media.proxy_url.as_deref().unwrap_or(&media.url);
+        let animation = crate::media::gifv(embed).or_else(|| crate::media::embed_picture(media));
+        let uri = animation.clone().unwrap_or_else(|| resized(source, size));
+        ui.add_space(4.0);
+        let open = || viewer::for_media(media, animation.clone(), embed.url.as_deref());
+        picture(ui, message.id, uri, size, 6.0, open, viewer);
+        return;
+    }
     let accent = embed.color.and_then(theme::role_color).unwrap_or(theme::FAINT);
     ui.add_space(4.0);
     let response = fill(theme::EMBED)
@@ -1515,9 +1625,11 @@ fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Messa
             if let Some(media) = embed.image.as_ref().or(embed.thumbnail.as_ref()) {
                 let size = fit(media.width, media.height, vec2(440.0, 260.0));
                 let source = media.proxy_url.as_deref().unwrap_or(&media.url);
-                let uri = crate::media::embed_picture(&media.url, media.proxy_url.as_deref()).unwrap_or_else(|| resized(source, size));
+                let animation = crate::media::embed_picture(media);
+                let uri = animation.clone().unwrap_or_else(|| resized(source, size));
                 ui.add_space(4.0);
-                ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).corner_radius(4.0));
+                let open = || viewer::for_media(media, animation.clone(), None);
+                picture(ui, message.id, uri, size, 4.0, open, viewer);
             }
             if let Some(footer) = embed.footer.as_ref().filter(|f| !f.name.is_empty()) {
                 ui.label(RichText::new(&footer.name).size(12.0).color(theme::MUTED));

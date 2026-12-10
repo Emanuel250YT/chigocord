@@ -17,8 +17,11 @@ mod markup;
 mod media;
 mod secrets;
 mod session;
+mod settings;
 mod state;
+mod stream;
 mod theme;
+mod tray;
 mod uploads;
 mod voice;
 mod ui;
@@ -79,8 +82,38 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // `--probe-stream <file.h264> [seconds] [--all-screens] [--encoder nvidia|amd|intel|software]`
+    if let Some(i) = args.iter().position(|a| a == "--probe-stream") {
+        let path = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("probe.h264"));
+        let seconds = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(5);
+        let all = args.iter().any(|a| a == "--all-screens");
+        let choice = match args.iter().position(|a| a == "--encoder").and_then(|j| args.get(j + 1)).map(String::as_str) {
+            Some("nvidia") => stream::encoder::Choice::Nvidia,
+            Some("amd") => stream::encoder::Choice::Amd,
+            Some("intel") => stream::encoder::Choice::Intel,
+            Some("software") => stream::encoder::Choice::Software,
+            _ => stream::encoder::Choice::Automatic,
+        };
+        let quality = if all { stream::Quality::P1080 } else { stream::Quality::P720 };
+        match stream::probe(&path, seconds, all, quality, choice) {
+            Ok(report) => println!("stream probe ok: {report}"),
+            Err(error) => {
+                eprintln!("stream probe failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
 
     let demo = args.iter().any(|a| a == "--demo");
+    // Demo screens for screenshots: the screen picker, a live stream, the settings, a voice
+    // channel's view while streaming, a profile card.
+    let demo_screen = ["--demo-share", "--demo-live", "--demo-settings", "--demo-stage", "--demo-profile"]
+        .into_iter()
+        .find(|flag| args.iter().any(|a| a == flag));
+    let settings = settings::load();
+    // Started by Windows at sign-in: stay in the notification area if the person wants that.
+    let start_hidden = !demo && settings.start_minimized && args.iter().any(|a| a == settings::AUTOSTART_FLAG);
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
     let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let (snapshot, commands, events) = if demo {
@@ -114,10 +147,34 @@ fn main() -> eframe::Result {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::install(&cc.egui_ctx);
             images::install(&cc.egui_ctx, handle, http);
-            let mut app = App::new(started, bench, commands, events, snapshot);
+            let mut app = App::new(started, bench, commands, events, snapshot, settings);
             if demo {
                 app.enter_demo();
+                match demo_screen {
+                    Some("--demo-share") => app.share = Some(ui::share::Picker::demo()),
+                    Some("--demo-live") => {
+                        let monitors = ui::share::Picker::demo().monitors;
+                        app.go_live(monitors, stream::Quality::P1080Smooth);
+                    }
+                    Some("--demo-settings") => app.settings_open = true,
+                    Some("--demo-stage") => {
+                        let monitors = ui::share::Picker::demo().monitors;
+                        app.go_live(monitors, stream::Quality::P1080Smooth);
+                        app.open_call_view();
+                    }
+                    Some("--demo-profile") => {
+                        if let Some(user) = app.store.people.values().find(|u| u.username == "ana").cloned() {
+                            let anchor = egui::Rect::from_min_size(egui::pos2(330.0, 170.0), egui::vec2(40.0, 20.0));
+                            let guild = Some(discord::model::Id(10));
+                            app.profile = Some(ui::profile::Card::demo(user, guild, anchor));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                app.tray = tray::Tray::new(&cc.egui_ctx);
             }
+            app.start_hidden = start_hidden && app.tray.is_some();
             app.screenshot = screenshot;
             Ok(Box::new(app))
         }),

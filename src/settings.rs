@@ -1,0 +1,116 @@
+//! The app's own options, kept in `settings.json`, and starting with Windows.
+
+use serde::{Deserialize, Serialize};
+
+use crate::cache::data_dir;
+use crate::stream::Quality;
+use crate::stream::encoder::Choice;
+
+/// The flag the Windows startup entry passes, so a start with Windows can stay in the tray.
+pub const AUTOSTART_FLAG: &str = "--autostart";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Closing the window hides it to the notification area; the tray menu quits.
+    pub close_to_tray: bool,
+    /// When Windows starts Chigocord, stay in the notification area instead of opening a window.
+    pub start_minimized: bool,
+    /// The member list at the right of server channels and groups.
+    pub show_members: bool,
+    /// Which H.264 encoder screen sharing uses.
+    pub stream_encoder: Choice,
+    /// The quality last picked for screen sharing.
+    pub stream_quality: Quality,
+    /// The microphone for calls (a cpal device id); `None` follows Windows' default.
+    pub input_device: Option<String>,
+    /// The speakers for calls; `None` follows Windows' default.
+    pub output_device: Option<String>,
+    /// The microphone sends above this level, in dBFS.
+    pub input_sensitivity: f32,
+}
+
+impl Settings {
+    pub fn audio(&self) -> crate::audio::Prefs {
+        crate::audio::Prefs {
+            input: self.input_device.clone(),
+            output: self.output_device.clone(),
+            sensitivity: self.input_sensitivity,
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            start_minimized: true,
+            show_members: true,
+            stream_encoder: Choice::Automatic,
+            stream_quality: Quality::P720,
+            input_device: None,
+            output_device: None,
+            input_sensitivity: crate::audio::DEFAULT_SENSITIVITY,
+        }
+    }
+}
+
+fn file() -> std::path::PathBuf {
+    data_dir().join("settings.json")
+}
+
+pub fn load() -> Settings {
+    std::fs::read(file()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+pub fn save(settings: &Settings) {
+    if let Ok(json) = serde_json::to_vec_pretty(settings) {
+        let _ = std::fs::write(file(), json);
+    }
+}
+
+/// The per-user "Run" entry Windows reads at sign-in.
+pub mod autostart {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
+
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const NAME: &str = "Chigocord";
+
+    fn command() -> std::io::Result<String> {
+        let exe = std::env::current_exe()?;
+        Ok(format!("\"{}\" {}", exe.display(), crate::settings::AUTOSTART_FLAG))
+    }
+
+    /// On only if the entry starts this very executable (a moved or renamed copy doesn't count).
+    pub fn enabled() -> bool {
+        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_QUERY_VALUE) else { return false };
+        let value: Result<String, _> = key.get_value(NAME);
+        matches!((value, command()), (Ok(value), Ok(command)) if value.eq_ignore_ascii_case(&command))
+    }
+
+    pub fn set(on: bool) -> std::io::Result<()> {
+        let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN, KEY_SET_VALUE)?;
+        if on {
+            key.set_value(NAME, &command()?)
+        } else {
+            match key.delete_value(NAME) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::settings::Settings;
+
+    #[test]
+    fn missing_fields_take_their_defaults() {
+        let settings: Settings = serde_json::from_str(r#"{"close_to_tray": false}"#).unwrap();
+        assert!(!settings.close_to_tray);
+        assert!(settings.start_minimized);
+        assert!(settings.show_members);
+    }
+}

@@ -111,6 +111,41 @@ impl View {
     }
 }
 
+/// Someone's status and what they are doing.
+#[derive(Clone, Debug, Default)]
+pub struct UserStatus {
+    pub status: Status,
+    pub activity: Option<String>,
+}
+
+/// A person's roles and nickname in one guild.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemberInfo {
+    pub roles: Vec<Id>,
+    pub nick: Option<String>,
+}
+
+/// The rows of one guild's member list that Discord keeps live: headings and members, in order.
+/// `None` rows exist but are not loaded (outside the subscribed windows).
+#[derive(Clone, Debug, Default)]
+pub struct MemberList {
+    pub id: String,
+    pub rows: Vec<Option<ListItem>>,
+    pub member_count: u32,
+    pub online_count: u32,
+}
+
+impl MemberList {
+    /// Discord lists at most this many rows to a client; more would only cost memory.
+    const MAX_ROWS: usize = 250_000;
+
+    fn grow(&mut self, len: usize) {
+        if self.rows.len() < len {
+            self.rows.resize(len.min(Self::MAX_ROWS), None);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     pub me: Option<User>,
@@ -127,6 +162,15 @@ pub struct Store {
     pub calls: HashMap<Id, Call>,
     /// Names and avatars of everyone seen, for voice lists.
     pub people: HashMap<Id, User>,
+    /// Who is online, idle or busy, and doing what. Absent means offline.
+    pub presences: HashMap<Id, UserStatus>,
+    /// The live part of each guild's member list, for the channel on screen.
+    pub member_lists: HashMap<Id, MemberList>,
+    /// Roles and nicknames by guild and person, for names in the chat: messages loaded from
+    /// history do not carry them, only live ones do.
+    members: HashMap<Id, HashMap<Id, MemberInfo>>,
+    /// (guild, person) already asked for with op 8 in this run.
+    asked_members: HashSet<(Id, Id)>,
     /// Guild of every guild channel, for events that only carry a channel id.
     channel_guild: HashMap<Id, Id>,
 }
@@ -188,9 +232,16 @@ impl Store {
         self.people = users.clone();
         self.voice.clear();
         self.calls.clear();
+        self.presences.clear();
+        self.member_lists.clear();
+        self.asked_members.clear();
+        for presence in &ready.presences {
+            self.presence_update(presence);
+        }
 
         let mut merged = ready.merged_members.into_iter();
         let mut voice = Vec::new();
+        let mut presences = Vec::new();
         self.guilds = ready
             .guilds
             .into_iter()
@@ -200,6 +251,7 @@ impl Store {
                     state.guild_id = Some(raw.id);
                     voice.push(state);
                 }
+                presences.append(&mut raw.presences);
                 let mut guild = normalize_guild(raw, me, &members);
                 guild.muted = muted_guilds.contains(&guild.id);
                 guild
@@ -211,6 +263,9 @@ impl Store {
         }
         for state in voice {
             self.voice_state_update(state);
+        }
+        for presence in &presences {
+            self.presence_update(presence);
         }
 
         self.dms = ready
@@ -288,6 +343,9 @@ impl Store {
         for mut state in std::mem::take(&mut raw.voice_states) {
             state.guild_id = Some(guild_id);
             self.voice_state_update(state);
+        }
+        for presence in std::mem::take(&mut raw.presences) {
+            self.presence_update(&presence);
         }
         let mut guild = normalize_guild(raw, me, &[]);
         if let Some(old) = self.guild(guild.id) {
@@ -387,6 +445,10 @@ impl Store {
     }
 
     pub fn member_update(&mut self, event: MemberUpdate) {
+        if let Some(user) = event.user.as_ref() {
+            let info = MemberInfo { roles: event.roles.clone(), nick: event.nick.clone() };
+            self.members.entry(event.guild_id).or_default().insert(user.id, info);
+        }
         if event.user.as_ref().map(|u| u.id) != self.me_id() {
             return;
         }
@@ -454,6 +516,137 @@ impl Store {
         }
     }
 
+    // ---- Presence and member lists -----------------------------------------------------------
+
+    pub fn presence_update(&mut self, presence: &Presence) {
+        let Some(id) = presence.user_id() else { return };
+        match Status::parse(&presence.status) {
+            Status::Offline => {
+                self.presences.remove(&id);
+            }
+            status => {
+                self.presences.insert(id, UserStatus { status, activity: presence.activity_line() });
+            }
+        }
+    }
+
+    pub fn status(&self, user: Id) -> Status {
+        self.presences.get(&user).map(|p| p.status).unwrap_or_default()
+    }
+
+    pub fn ready_supplemental(&mut self, supplemental: ReadySupplemental) {
+        let Some(merged) = supplemental.merged_presences else { return };
+        for presence in merged.friends.iter().chain(merged.guilds.iter().flatten()) {
+            self.presence_update(presence);
+        }
+    }
+
+    pub fn member_list_update(&mut self, update: MemberListUpdate) {
+        let list = self.member_lists.entry(update.guild_id).or_default();
+        if list.id != update.id {
+            *list = MemberList { id: update.id.clone(), ..Default::default() };
+        }
+        list.member_count = update.member_count;
+        list.online_count = update.online_count;
+        let mut seen = Vec::new();
+        for op in update.ops {
+            match op {
+                ListOp::Sync { range, items } => {
+                    let start = range[0] as usize;
+                    list.grow(start + items.len());
+                    for (offset, item) in items.into_iter().enumerate() {
+                        seen.push(item.clone());
+                        if let Some(row) = list.rows.get_mut(start + offset) {
+                            *row = Some(item);
+                        }
+                    }
+                }
+                ListOp::Insert { index, item } => {
+                    list.grow(index as usize);
+                    seen.push(item.clone());
+                    if index as usize <= list.rows.len() {
+                        list.rows.insert(index as usize, Some(item));
+                    }
+                }
+                ListOp::Update { index, item } => {
+                    list.grow(index as usize + 1);
+                    seen.push(item.clone());
+                    if let Some(row) = list.rows.get_mut(index as usize) {
+                        *row = Some(item);
+                    }
+                }
+                ListOp::Delete { index } => {
+                    if (index as usize) < list.rows.len() {
+                        list.rows.remove(index as usize);
+                    }
+                }
+                ListOp::Invalidate { range } => {
+                    let end = (range[1] as usize + 1).min(list.rows.len());
+                    for row in list.rows.iter_mut().take(end).skip(range[0] as usize) {
+                        *row = None;
+                    }
+                }
+            }
+        }
+        // Every heading plus its members; rows past that are gone.
+        let total: usize = update.groups.iter().map(|g| g.count as usize + 1).sum();
+        list.rows.resize(total.min(MemberList::MAX_ROWS), None);
+        for item in seen {
+            let ListItem::Member(member) = item else { continue };
+            if let Some(user) = &member.user {
+                let info = MemberInfo { roles: member.roles.clone(), nick: member.nick.clone() };
+                self.members.entry(update.guild_id).or_default().insert(user.id, info);
+            }
+            if let Some(presence) = &member.presence {
+                let mut presence = presence.clone();
+                presence.user_id = presence.user_id.or(member.user.as_ref().map(|u| u.id));
+                self.presence_update(&presence);
+            }
+        }
+    }
+
+    /// A person's roles and nickname in a guild, when known.
+    pub fn member(&self, guild: Id, user: Id) -> Option<&MemberInfo> {
+        self.members.get(&guild).and_then(|m| m.get(&user))
+    }
+
+    /// The members op 8 answered.
+    pub fn members_chunk(&mut self, chunk: MembersChunk) {
+        let known = self.members.entry(chunk.guild_id).or_default();
+        for member in chunk.members {
+            if let Some(id) = member.id() {
+                known.insert(id, MemberInfo { roles: member.roles, nick: member.nick });
+            }
+        }
+    }
+
+    /// Those of `users` whose roles are unknown and were not asked for yet (they are marked as
+    /// asked now).
+    pub fn members_to_ask(&mut self, guild: Id, users: impl IntoIterator<Item = Id>) -> Vec<Id> {
+        let mut ask = Vec::new();
+        for user in users {
+            if self.member(guild, user).is_none() && self.asked_members.insert((guild, user)) {
+                ask.push(user);
+            }
+        }
+        ask
+    }
+
+    /// A person's roles in a guild: the account's own come with the guild.
+    pub fn roles_of<'a>(&'a self, guild: &'a Guild, user: Id) -> Option<&'a [Id]> {
+        match self.member(guild.id, user) {
+            Some(info) => Some(&info.roles),
+            None if Some(user) == self.me_id() => guild.my_roles.as_deref(),
+            None => None,
+        }
+    }
+
+    /// The color of a person's highest colored role, as Discord paints their name.
+    pub fn role_color(&self, guild: &Guild, user: Id) -> Option<u32> {
+        let roles = self.roles_of(guild, user)?;
+        guild.roles.iter().filter(|r| roles.contains(&r.id) && r.color != 0).max_by_key(|r| r.position).map(|r| r.color)
+    }
+
     pub fn person(&self, id: Id) -> Option<&User> {
         if let Some(me) = self.me.as_ref().filter(|me| me.id == id) {
             return Some(me);
@@ -470,6 +663,10 @@ impl Store {
         let mentions_me = self.mentions_me(&message);
         let author = message.author.id;
         let from_me = Some(author) == self.me_id();
+        if let (Some(guild), Some(member)) = (message.guild_id, message.member.as_ref()) {
+            let info = MemberInfo { roles: member.roles.clone(), nick: member.nick.clone() };
+            self.members.entry(guild).or_default().insert(author, info);
+        }
 
         self.set_last_message(channel_id, id);
         if let Some(log) = self.logs.get_mut(&channel_id) {
@@ -764,6 +961,95 @@ pub fn build_tree(guild: &Guild, me: Id) -> Vec<TreeItem> {
 mod tests {
     use crate::discord::model::*;
     use crate::state::*;
+
+    fn list_update(json: &str) -> MemberListUpdate {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn row_name(store: &Store, index: usize) -> String {
+        match &store.member_lists[&Id(1)].rows[index] {
+            Some(ListItem::Group(group)) => format!("[{}]", group.id),
+            Some(ListItem::Member(member)) => member.user.as_ref().map(|u| u.username.clone()).unwrap_or_default(),
+            None => "?".into(),
+        }
+    }
+
+    #[test]
+    fn authors_get_the_color_of_their_highest_colored_role() {
+        let mut store = Store::default();
+        let role = |id: u64, position: i32, color: u32| Role { id: Id(id), position, color, ..Default::default() };
+        let guild = Guild { id: Id(1), roles: vec![role(1, 0, 0), role(2, 1, 0xff0000), role(3, 5, 0x00ff00), role(4, 9, 0)], ..Default::default() };
+        // Unknown people are asked for once.
+        assert_eq!(store.members_to_ask(Id(1), [Id(7), Id(8), Id(7)]), vec![Id(7), Id(8)]);
+        assert!(store.members_to_ask(Id(1), [Id(7)]).is_empty());
+        let chunk: MembersChunk = serde_json::from_str(
+            r#"{"guild_id":"1","members":[{"user":{"id":"7","username":"ana"},"roles":["2","3","4"],"nick":"Ana"}]}"#,
+        )
+        .unwrap();
+        store.members_chunk(chunk);
+        assert_eq!(store.role_color(&guild, Id(7)), Some(0x00ff00), "the highest role with a color wins");
+        assert_eq!(store.member(Id(1), Id(7)).and_then(|m| m.nick.as_deref()), Some("Ana"));
+        assert_eq!(store.role_color(&guild, Id(8)), None);
+    }
+
+    #[test]
+    fn member_list_follows_sync_insert_and_delete() {
+        let mut store = Store::default();
+        store.member_list_update(list_update(
+            r#"{"guild_id":"1","id":"everyone","member_count":3,"online_count":2,
+                "groups":[{"id":"online","count":2},{"id":"offline","count":1}],
+                "ops":[{"op":"SYNC","range":[0,99],"items":[
+                    {"group":{"id":"online","count":2}},
+                    {"member":{"user":{"id":"10","username":"ana"},"roles":[],"presence":{"status":"online","activities":[{"type":0,"name":"Factorio"}]}}},
+                    {"member":{"user":{"id":"11","username":"leo"},"roles":[],"presence":{"status":"dnd","activities":[]}}},
+                    {"group":{"id":"offline","count":1}},
+                    {"member":{"user":{"id":"12","username":"mia"},"roles":[],"presence":{"status":"offline","activities":[]}}}
+                ]}]}"#,
+        ));
+        assert_eq!((0..5).map(|i| row_name(&store, i)).collect::<Vec<_>>(), ["[online]", "ana", "leo", "[offline]", "mia"]);
+        assert_eq!(store.status(Id(10)), Status::Online);
+        assert_eq!(store.presences[&Id(10)].activity.as_deref(), Some("Playing Factorio"));
+        assert_eq!(store.status(Id(11)), Status::DoNotDisturb);
+        assert_eq!(store.status(Id(12)), Status::Offline);
+
+        // Mia comes online: she leaves the offline group and joins the online one.
+        store.member_list_update(list_update(
+            r#"{"guild_id":"1","id":"everyone","member_count":3,"online_count":3,
+                "groups":[{"id":"online","count":3}],
+                "ops":[{"op":"DELETE","index":4},{"op":"DELETE","index":3},
+                       {"op":"INSERT","index":3,"item":{"member":{"user":{"id":"12","username":"mia"},"presence":{"status":"idle"}}}}]}"#,
+        ));
+        assert_eq!((0..4).map(|i| row_name(&store, i)).collect::<Vec<_>>(), ["[online]", "ana", "leo", "mia"]);
+        assert_eq!(store.member_lists[&Id(1)].rows.len(), 4);
+        assert_eq!(store.status(Id(12)), Status::Idle);
+    }
+
+    #[test]
+    fn a_window_far_down_leaves_unloaded_rows() {
+        let mut store = Store::default();
+        store.member_list_update(list_update(
+            r#"{"guild_id":"1","id":"everyone","member_count":300,"online_count":300,
+                "groups":[{"id":"online","count":300}],
+                "ops":[{"op":"SYNC","range":[200,299],"items":[{"member":{"user":{"id":"10","username":"ana"}}}]},
+                       {"op":"UPDATE","index":100000,"item":{"group":{"id":"x","count":1}}}]}"#,
+        ));
+        let rows = &store.member_lists[&Id(1)].rows;
+        assert_eq!(rows.len(), 301);
+        assert!(rows[0].is_none());
+        assert_eq!(row_name(&store, 200), "ana");
+    }
+
+    #[test]
+    fn presences_come_from_any_shape() {
+        let mut store = Store::default();
+        let event: Presence = serde_json::from_str(r#"{"user":{"id":"5"},"status":"idle","activities":[{"type":4,"name":"Custom Status","state":"brb"},{"type":2,"name":"Spotify"}]}"#).unwrap();
+        store.presence_update(&event);
+        assert_eq!(store.status(Id(5)), Status::Idle);
+        assert_eq!(store.presences[&Id(5)].activity.as_deref(), Some("brb"));
+        let gone: Presence = serde_json::from_str(r#"{"user_id":"5","status":"offline"}"#).unwrap();
+        store.presence_update(&gone);
+        assert_eq!(store.status(Id(5)), Status::Offline);
+    }
 
     fn voice(guild: Option<u64>, channel: Option<u64>, user: u64) -> VoiceState {
         VoiceState { guild_id: guild.map(Id), channel_id: channel.map(Id), user_id: Id(user), ..Default::default() }

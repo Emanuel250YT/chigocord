@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use songbird::driver::{DecodeConfig, DecodeMode};
-use songbird::events::{CoreEvent, Event as DriverEvent, EventContext, EventHandler};
+use songbird::events::{CoreEvent, Event as DriverEvent, EventContext, EventHandler, TrackEvent};
 use songbird::id::{ChannelId, GuildId, UserId};
 use songbird::input::RawAdapter;
 use songbird::{Config, ConnectionInfo, Driver};
@@ -56,6 +56,8 @@ pub enum Control {
     Reconnect(Target),
     /// Mute or deafen changed in `Controls`.
     Refresh,
+    /// The microphone or speakers changed in `Controls`: reopen them.
+    Devices,
     Leave,
 }
 
@@ -103,6 +105,16 @@ impl Link {
         self.me
     }
 
+    /// The channel or call the account is in (Discord confirmed it), with its guild.
+    pub fn current(&self) -> Option<(Option<Id>, Id)> {
+        self.want.filter(|_| self.confirmed)
+    }
+
+    /// The main gateway session, which voice and streams belong to.
+    pub fn session_id(&self) -> Option<String> {
+        self.gateway_session.clone()
+    }
+
     fn command(&self, guild: Option<Id>, channel: Option<Id>) -> GatewayCommand {
         GatewayCommand::VoiceState {
             guild,
@@ -136,6 +148,15 @@ impl Link {
     pub fn set_mute(&mut self, muted: bool) -> Option<GatewayCommand> {
         self.controls.muted.store(muted, Ordering::Relaxed);
         self.refresh()
+    }
+
+    /// The devices and voice gate from the settings; a running call reopens changed devices.
+    pub fn set_audio(&mut self, prefs: &audio::Prefs) {
+        if self.controls.apply(prefs)
+            && let Some(call) = &self.call
+        {
+            let _ = call.send(Control::Devices);
+        }
     }
 
     pub fn set_deaf(&mut self, deafened: bool) -> Option<GatewayCommand> {
@@ -302,8 +323,9 @@ async fn run(
     }
 
     let (signal_tx, mut signals) = unbounded_channel();
-    let devices = audio::open(mic.clone(), speaker.clone(), controls.clone(), signal_tx);
-    driver.play_only_input(RawAdapter::new(MicSource::new(mic), audio::RATE, 2).into());
+    let mut devices = audio::open(mic.clone(), speaker.clone(), controls.clone(), signal_tx.clone());
+    let track = driver.play_only_input(RawAdapter::new(MicSource::new(mic.clone()), audio::RATE, 2).into());
+    let _ = track.add_event(DriverEvent::Track(TrackEvent::Error), InputFailed(events.clone()));
     // Nothing is sent until the voice gate opens.
     driver.mute(true);
     connect(&mut driver, &target, &events);
@@ -324,6 +346,10 @@ async fn run(
                     if controls.deafened.load(Ordering::Relaxed) {
                         audio::flush(&speaker);
                     }
+                }
+                Some(Control::Devices) => {
+                    drop(devices);
+                    devices = audio::open(mic.clone(), speaker.clone(), controls.clone(), signal_tx.clone());
                 }
                 Some(Control::Leave) | None => break,
             },
@@ -468,6 +494,23 @@ impl Receiver {
     }
 }
 
+/// The microphone's track stopped (it could not be decoded or its source failed): without it the
+/// call only sends silence, so say so.
+struct InputFailed(UnboundedSender<VoiceEvent>);
+
+#[async_trait]
+impl EventHandler for InputFailed {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<DriverEvent> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, _) in tracks.iter() {
+                crate::cache::debug_log(&format!("microphone track failed: {:?}", state.playing));
+            }
+            let _ = self.0.send(VoiceEvent::Notice("Your microphone stopped sending in this call. Leave and join again.".into()));
+        }
+        None
+    }
+}
+
 struct Handler(Arc<Receiver>);
 
 #[async_trait]
@@ -526,6 +569,26 @@ mod tests {
         let mut link = Link::new(tx);
         link.update(Update::Ready { me: Id(5), session_id: "s1".into() });
         (link, rx)
+    }
+
+    /// songbird decodes the microphone's raw f32 stream with Symphonia's PCM codec; without it
+    /// the track fails at once and the call only sends silence.
+    #[test]
+    fn microphone_input_decodes() {
+        use songbird::input::codecs::{get_codec_registry, get_probe};
+        use songbird::input::{Input, LiveInput};
+
+        let buffer = audio::Buffer::new(2, audio::RATE);
+        buffer.push(&vec![0.25; 960 * 2]);
+        let input: Input = RawAdapter::new(audio::MicSource::new(buffer), audio::RATE, 2).into();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let playable = input.make_playable(get_codec_registry(), get_probe(), runtime.handle());
+        let Ok(Input::Live(LiveInput::Parsed(mut parsed), _)) = playable else {
+            panic!("the microphone stream is not decodable: {:?}", playable.err());
+        };
+        let packet = parsed.format.next_packet().expect("a packet");
+        let decoded = parsed.decoder.decode(&packet).expect("decoded audio");
+        assert!(decoded.frames() > 0);
     }
 
     #[test]

@@ -8,11 +8,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
-use crate::discord::model::{Id, Message};
+use crate::discord::model::{Channel, Id, Message};
 use crate::discord::props::{ClientProps, fetch_build_number};
 use crate::discord::remote_auth::{self, QrEvent};
 use crate::discord::rest::Rest;
 use crate::secrets;
+use crate::stream::{self, StreamEvent};
 use crate::uploads::{self, OutgoingFile, Progress};
 use crate::voice::{self, Link, VoiceEvent};
 
@@ -23,6 +24,12 @@ pub enum Command {
     LoginWithToken(String),
     Logout,
     OpenChannel { guild: Option<Id>, channel: Id },
+    /// Which rows of a channel's member list to keep live (Discord sends at most these windows).
+    WatchMembers { guild: Id, channel: Id, ranges: Vec<[u32; 2]> },
+    /// Roles and nicknames of these people in a guild.
+    RequestMembers { guild: Id, users: Vec<Id> },
+    /// Opens the direct message with someone; the channel comes back as `Event::DmOpened`.
+    OpenDm(Id),
     LoadMessages { channel: Id, before: Option<Id> },
     Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, progress: Arc<Progress> },
     /// Opens the system file picker; the choice comes back as `Event::FilesPicked`.
@@ -37,8 +44,15 @@ pub enum Command {
     LeaveVoice,
     SetMute(bool),
     SetDeaf(bool),
+    /// Microphone, speakers and voice gate from the settings.
+    Audio(crate::audio::Prefs),
     /// The account's own voice details from the gateway connection (internal).
     Voice(voice::Update),
+    /// Go Live in the call the account is in.
+    StartStream(stream::Request),
+    StopStream,
+    /// The account's own stream details, and the stream task's reports (internal).
+    Stream(stream::Update),
 }
 
 #[derive(Debug)]
@@ -52,6 +66,8 @@ pub enum Event {
     Notice(String),
     FilesPicked { channel: Id, files: Vec<OutgoingFile> },
     Voice(VoiceEvent),
+    Stream(StreamEvent),
+    DmOpened(Box<Channel>),
 }
 
 pub const PAGE: u8 = 50;
@@ -116,6 +132,21 @@ async fn run(
         tokio::spawn(async move {
             while let Some(event) = voice_rx.recv().await {
                 sink.send(Event::Voice(event));
+            }
+        });
+    }
+    let (stream_tx, mut stream_rx) = unbounded_channel();
+    let mut streaming = {
+        let loopback = loopback.clone();
+        stream::Link::new(stream_tx, move |update| {
+            let _ = loopback.send(Command::Stream(update));
+        })
+    };
+    {
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            while let Some(event) = stream_rx.recv().await {
+                sink.send(Event::Stream(event));
             }
         });
     }
@@ -208,9 +239,19 @@ async fn run(
             }
             Command::OpenChannel { guild, channel } => {
                 if let (Some(guild), Some(connection)) = (guild, connection.as_ref()) {
-                    let _ = connection.commands.send(GatewayCommand::Subscribe { guild, channel });
+                    let _ = connection.commands.send(GatewayCommand::Subscribe { guild, channel, ranges: vec![[0, 99]] });
                 }
                 let _ = loopback.send(Command::LoadMessages { channel, before: None });
+            }
+            Command::WatchMembers { guild, channel, ranges } => {
+                if let Some(connection) = connection.as_ref() {
+                    let _ = connection.commands.send(GatewayCommand::Subscribe { guild, channel, ranges });
+                }
+            }
+            Command::RequestMembers { guild, users } => {
+                if let Some(connection) = connection.as_ref() {
+                    let _ = connection.commands.send(GatewayCommand::RequestMembers { guild, users });
+                }
             }
             Command::LoadMessages { channel, before } => {
                 let rest = rest.clone();
@@ -238,6 +279,15 @@ async fn run(
                     let files = uploads::pick_files();
                     if !files.is_empty() {
                         sink.send(Event::FilesPicked { channel, files });
+                    }
+                });
+            }
+            Command::OpenDm(user) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    match rest.open_dm(user).await {
+                        Ok(channel) => sink.send(Event::DmOpened(Box::new(channel))),
+                        Err(error) => sink.send(Event::Notice(format!("Could not open the conversation: {error}"))),
                     }
                 });
             }
@@ -275,10 +325,30 @@ async fn run(
                     });
                 }
             }
-            Command::LeaveVoice => to_gateway(&connection, link.leave()),
+            Command::LeaveVoice => {
+                to_gateway(&connection, streaming.stop());
+                to_gateway(&connection, link.leave());
+            }
             Command::SetMute(muted) => to_gateway(&connection, link.set_mute(muted)),
             Command::SetDeaf(deafened) => to_gateway(&connection, link.set_deaf(deafened)),
-            Command::Voice(update) => link.update(update),
+            Command::Audio(prefs) => link.set_audio(&prefs),
+            Command::Voice(update) => {
+                link.update(update);
+                // A stream lives in its call: out of the call, out of the stream.
+                if streaming.active() && link.current().is_none() {
+                    to_gateway(&connection, streaming.stop());
+                }
+            }
+            Command::StartStream(request) => match (link.current(), link.me(), link.session_id()) {
+                (Some((guild, channel)), Some(me), Some(session)) => {
+                    for command in streaming.start(guild, channel, me, session, request) {
+                        to_gateway(&connection, Some(command));
+                    }
+                }
+                _ => sink.send(Event::Stream(StreamEvent::Ended(Some("Join a call first to share your screen.".into())))),
+            },
+            Command::StopStream => to_gateway(&connection, streaming.stop()),
+            Command::Stream(update) => to_gateway(&connection, streaming.update(update)),
         }
     }
 }
@@ -305,6 +375,28 @@ fn connect(token: String, props: Arc<ClientProps>, sink: Sink, loopback: Unbound
                     // Carries the voice token; the UI does not need it.
                     let _ = loopback.send(Command::Voice(voice::Update::Server(server.clone())));
                     continue;
+                }
+                GatewayEvent::Stream(info) => {
+                    if let Some(server_id) = &info.rtc_server_id {
+                        let update = stream::Update::Created { key: info.stream_key.clone(), server_id: server_id.clone() };
+                        let _ = loopback.send(Command::Stream(update));
+                    }
+                }
+                GatewayEvent::StreamServer(server) => {
+                    // Carries the stream token, like VoiceServerUpdate.
+                    if let Some(endpoint) = &server.endpoint {
+                        let update = stream::Update::Server {
+                            key: server.stream_key.clone(),
+                            endpoint: endpoint.clone(),
+                            token: server.token.clone(),
+                        };
+                        let _ = loopback.send(Command::Stream(update));
+                    }
+                    continue;
+                }
+                GatewayEvent::StreamDelete(deleted) => {
+                    let update = stream::Update::Deleted { key: deleted.stream_key.clone(), reason: deleted.reason.clone() };
+                    let _ = loopback.send(Command::Stream(update));
                 }
                 _ => {}
             }

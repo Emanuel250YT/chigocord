@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use egui::load::{BytesLoadResult, BytesLoader, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
 use egui::{ColorImage, FrameDurations};
-use image::AnimationDecoder;
+use image::codecs::gif::GifDecoder;
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder};
 use sha2::{Digest, Sha256};
 
 use crate::cache::data_dir;
@@ -35,8 +38,15 @@ pub fn install(ctx: &egui::Context, runtime: tokio::runtime::Handle, http: reqwe
     let dir = data_dir().join("images");
     let _ = std::fs::create_dir_all(&dir);
     ctx.add_bytes_loader(Arc::new(CachedHttpLoader { entries: Default::default(), runtime, http, dir }));
-    ctx.add_image_loader(Arc::new(ApngLoader::default()));
+    ctx.add_image_loader(Arc::new(AnimationLoader::default()));
 }
+
+/// Pictures bigger than this are not drawn inline (a link stays).
+const MAX_DOWNLOAD: usize = 40 << 20;
+/// Each decoded frame is at most this wide and tall.
+const MAX_SIDE: u32 = 4096;
+/// Decoded frames of one animation stop here; the rest is dropped and it loops early.
+const MAX_ANIMATION_BYTES: usize = 160 << 20;
 
 /// The image format from its first bytes; Discord's URLs carry query strings, not extensions.
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
@@ -55,7 +65,7 @@ impl BytesLoader for CachedHttpLoader {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if !uri.starts_with("https://") {
+        if !crate::media::allowed(uri) {
             return Err(LoadError::NotSupported);
         }
         let mut entries = self.entries.lock().expect("image cache lock");
@@ -124,7 +134,7 @@ impl BytesLoader for CachedHttpLoader {
 async fn fetch(http: &reqwest::Client, uri: &str) -> Result<Vec<u8>, String> {
     // Fragments (the `#.gif` animation mark) are not part of the request.
     let target = uri.split('#').next().unwrap_or(uri);
-    let response = http
+    let mut response = http
         .get(target)
         .header(reqwest::header::USER_AGENT, user_agent())
         .send()
@@ -133,26 +143,38 @@ async fn fetch(http: &reqwest::Client, uri: &str) -> Result<Vec<u8>, String> {
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response.bytes().await.map(|b| b.to_vec()).map_err(|e| e.without_url().to_string())
+    let too_big = || format!("larger than {} MB", MAX_DOWNLOAD >> 20);
+    if response.content_length().is_some_and(|length| length > MAX_DOWNLOAD as u64) {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if bytes.len() + chunk.len() > MAX_DOWNLOAD {
+            return Err(too_big());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 type Frames = Arc<Vec<Arc<ColorImage>>>;
 
-/// Every frame of an animated PNG (Discord's animated stickers). egui only animates GIF and WebP
-/// itself; this loader takes the same `uri#frame` requests for PNG bytes.
+/// Every frame of an animated GIF, WebP or PNG (Discord's animated stickers), for the `uri#frame`
+/// requests egui makes. It replaces egui's own GIF and WebP loaders, which have no size limits:
+/// here a hostile file can't take more than `MAX_ANIMATION_BYTES`.
 #[derive(Default)]
-pub struct ApngLoader {
+pub struct AnimationLoader {
     cache: Mutex<HashMap<String, Result<Frames, String>>>,
 }
 
-impl ImageLoader for ApngLoader {
+impl ImageLoader for AnimationLoader {
     fn id(&self) -> &str {
-        egui::generate_loader_id!(ApngLoader)
+        egui::generate_loader_id!(AnimationLoader)
     }
 
     fn load(&self, ctx: &egui::Context, frame_uri: &str, _: SizeHint) -> ImageLoadResult {
         let (uri, index) = egui::decode_animated_image_uri(frame_uri).map_err(|_| LoadError::NotSupported)?;
-        if let Some(entry) = self.cache.lock().expect("apng cache lock").get(uri) {
+        if let Some(entry) = self.cache.lock().expect("animation cache lock").get(uri) {
             return match entry {
                 Ok(frames) => Ok(ImagePoll::Ready { image: frames[index % frames.len()].clone() }),
                 Err(error) => Err(LoadError::Loading(error.clone())),
@@ -162,10 +184,10 @@ impl ImageLoader for ApngLoader {
             BytesPoll::Ready { bytes, .. } => bytes,
             BytesPoll::Pending { size } => return Ok(ImagePoll::Pending { size }),
         };
-        if !bytes.starts_with(b"\x89PNG") {
+        if !matches!(sniff(&bytes), Some("image/png" | "image/gif" | "image/webp")) {
             return Err(LoadError::NotSupported);
         }
-        let entry: Result<Frames, String> = decode_apng(&bytes).map(|(frames, durations)| {
+        let entry: Result<Frames, String> = decode_animation(&bytes).map(|(frames, durations)| {
             ctx.data_mut(|data| *data.get_temp_mut_or_default(egui::Id::unique(uri)) = FrameDurations::new(durations));
             Arc::new(frames)
         });
@@ -173,51 +195,96 @@ impl ImageLoader for ApngLoader {
             Ok(frames) => Ok(ImagePoll::Ready { image: frames[index % frames.len()].clone() }),
             Err(error) => Err(LoadError::Loading(error.clone())),
         };
-        self.cache.lock().expect("apng cache lock").insert(uri.to_owned(), entry);
+        self.cache.lock().expect("animation cache lock").insert(uri.to_owned(), entry);
         answer
     }
 
     fn forget(&self, uri: &str) {
-        self.cache.lock().expect("apng cache lock").remove(uri);
+        self.cache.lock().expect("animation cache lock").remove(uri);
     }
 
     fn forget_all(&self) {
-        self.cache.lock().expect("apng cache lock").clear();
+        self.cache.lock().expect("animation cache lock").clear();
     }
 
     fn byte_size(&self) -> usize {
         self.cache
             .lock()
-            .expect("apng cache lock")
+            .expect("animation cache lock")
             .values()
             .map(|entry| entry.as_ref().map(|frames| frames.iter().map(|f| f.pixels().len() * 4).sum()).unwrap_or(0))
             .sum()
     }
 }
 
-/// Frames and their delays; a plain PNG comes back as one frame.
-fn decode_apng(bytes: &[u8]) -> Result<(Vec<Arc<ColorImage>>, Vec<Duration>), String> {
-    let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    if !decoder.is_apng().map_err(|e| e.to_string())? {
-        let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
-        let size = [image.width() as usize, image.height() as usize];
-        return Ok((vec![Arc::new(ColorImage::from_rgba_unmultiplied(size, image.as_raw()))], vec![Duration::from_secs(1)]));
+fn limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
+    limits
+}
+
+type Decoded = (Vec<Arc<ColorImage>>, Vec<Duration>);
+
+/// Frames and their delays; a still picture comes back as one frame.
+fn decode_animation(bytes: &[u8]) -> Result<Decoded, String> {
+    let error = |e: image::ImageError| e.to_string();
+    match sniff(bytes) {
+        Some("image/png") => {
+            let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits()).map_err(error)?;
+            if decoder.is_apng().map_err(error)? {
+                frames(decoder.apng().map_err(error)?.into_frames())
+            } else {
+                still(decoder)
+            }
+        }
+        Some("image/gif") => {
+            let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(error)?;
+            decoder.set_limits(limits()).map_err(error)?;
+            frames(decoder.into_frames())
+        }
+        Some("image/webp") => {
+            let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(error)?;
+            decoder.set_limits(limits()).map_err(error)?;
+            if decoder.has_animation() { frames(decoder.into_frames()) } else { still(decoder) }
+        }
+        _ => Err("not a picture".into()),
     }
-    let mut frames = Vec::new();
+}
+
+fn still(decoder: impl ImageDecoder) -> Result<Decoded, String> {
+    let image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok((vec![Arc::new(ColorImage::from_rgba_unmultiplied(size, image.as_raw()))], vec![Duration::from_secs(1)]))
+}
+
+fn frames(frames: image::Frames) -> Result<Decoded, String> {
+    let mut images = Vec::new();
     let mut durations = Vec::new();
-    for frame in decoder.apng().map_err(|e| e.to_string())?.into_frames() {
-        let frame = frame.map_err(|e| e.to_string())?;
+    let mut total = 0;
+    for frame in frames {
+        let frame = match frame {
+            Ok(frame) => frame,
+            // A broken frame ends the animation; what decoded so far still plays.
+            Err(error) if images.is_empty() => return Err(error.to_string()),
+            Err(_) => break,
+        };
         let delay: Duration = frame.delay().into();
         let buffer = frame.into_buffer();
+        total += buffer.as_raw().len();
+        if total > MAX_ANIMATION_BYTES && !images.is_empty() {
+            break;
+        }
         let size = [buffer.width() as usize, buffer.height() as usize];
-        frames.push(Arc::new(ColorImage::from_rgba_unmultiplied(size, buffer.as_raw())));
+        images.push(Arc::new(ColorImage::from_rgba_unmultiplied(size, buffer.as_raw())));
         // Like browsers, very short delays play at 10 fps instead of as fast as possible.
         durations.push(if delay < Duration::from_millis(11) { Duration::from_millis(100) } else { delay });
     }
-    if frames.is_empty() {
+    if images.is_empty() {
         return Err("empty animation".into());
     }
-    Ok((frames, durations))
+    Ok((images, durations))
 }
 
 #[cfg(test)]
@@ -227,7 +294,7 @@ mod tests {
     #[test]
     fn decodes_every_apng_frame() {
         let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/three-frames.png"));
-        let (frames, durations) = crate::images::decode_apng(bytes).unwrap();
+        let (frames, durations) = crate::images::decode_animation(bytes).unwrap();
         assert_eq!(frames.len(), 3);
         assert_eq!(durations.len(), 3);
         assert_eq!(frames[0].resolution(), [8, 8]);

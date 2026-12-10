@@ -3,6 +3,9 @@
 //!
 //! The microphone also runs a simple voice-activity gate, so silence is not transmitted and
 //! others see the speaking ring only while the person talks, as in Discord.
+//!
+//! The person picks the microphone and speakers in the settings (Windows' defaults otherwise),
+//! and the gate's level, which the settings show next to a live meter.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
@@ -20,23 +23,124 @@ const MAX_BUFFERED: Duration = Duration::from_millis(200);
 /// How long the gate stays open after the voice drops below the threshold.
 const HANGOVER: Duration = Duration::from_millis(400);
 
+/// The voice gate's default level, in dBFS.
+pub const DEFAULT_SENSITIVITY: f32 = -45.0;
+/// The quietest level the sensitivity bar shows.
+pub const FLOOR_DB: f32 = -80.0;
+
+/// What the person picked in the settings for calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    /// The microphone and speakers (cpal device ids); `None` follows the Windows default.
+    pub input: Option<String>,
+    pub output: Option<String>,
+    /// The voice gate opens above this level, in dBFS.
+    pub sensitivity: f32,
+}
+
 /// Shared state the UI changes during a call.
 #[derive(Debug, Default)]
 pub struct Controls {
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
-    /// Gate threshold as RMS × 10 000 (default 100 ≈ −40 dBFS).
+    /// The gate's RMS threshold (linear, as `f32` bits).
     pub threshold: AtomicU32,
+    /// The microphone and speakers to open, as in `Prefs`.
+    devices: Mutex<(Option<String>, Option<String>)>,
 }
 
 impl Controls {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { threshold: AtomicU32::new(100), ..Default::default() })
+        Arc::new(Self { threshold: AtomicU32::new(linear(DEFAULT_SENSITIVITY).to_bits()), ..Default::default() })
     }
 
     /// Nothing is transmitted while muted or deafened (deafening mutes too, as in Discord).
     pub fn silenced(&self) -> bool {
         self.muted.load(Ordering::Relaxed) || self.deafened.load(Ordering::Relaxed)
+    }
+
+    fn threshold(&self) -> f32 {
+        f32::from_bits(self.threshold.load(Ordering::Relaxed))
+    }
+
+    fn devices(&self) -> (Option<String>, Option<String>) {
+        self.devices.lock().expect("devices lock").clone()
+    }
+
+    /// Takes the person's choices; `true` when the devices changed and must be reopened.
+    pub fn apply(&self, prefs: &Prefs) -> bool {
+        self.threshold.store(linear(prefs.sensitivity).to_bits(), Ordering::Relaxed);
+        let next = (prefs.input.clone(), prefs.output.clone());
+        let mut devices = self.devices.lock().expect("devices lock");
+        let changed = *devices != next;
+        *devices = next;
+        changed
+    }
+}
+
+/// dBFS to a linear RMS level.
+pub fn linear(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// A linear RMS level to dBFS, floored at `FLOOR_DB`.
+pub fn decibels(level: f32) -> f32 {
+    if level <= 0.0 { FLOOR_DB } else { (20.0 * level.log10()).max(FLOOR_DB) }
+}
+
+/// A microphone or speaker Windows offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    /// cpal's id, stable across restarts.
+    pub id: String,
+    pub name: String,
+}
+
+/// Every microphone and speaker, with the names of Windows' defaults.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceList {
+    pub inputs: Vec<Device>,
+    pub outputs: Vec<Device>,
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
+}
+
+fn name_of(device: &cpal::Device) -> String {
+    device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| device.to_string())
+}
+
+/// Lists the devices. It asks every device for its formats, so it can take a moment: call it
+/// off the UI thread.
+pub fn list_devices() -> DeviceList {
+    fn describe(devices: impl Iterator<Item = cpal::Device>) -> Vec<Device> {
+        devices.filter_map(|device| Some(Device { id: device.id().ok()?.to_string(), name: name_of(&device) })).collect()
+    }
+    let host = cpal::default_host();
+    DeviceList {
+        inputs: host.input_devices().map(describe).unwrap_or_default(),
+        outputs: host.output_devices().map(describe).unwrap_or_default(),
+        default_input: host.default_input_device().map(|d| name_of(&d)),
+        default_output: host.default_output_device().map(|d| name_of(&d)),
+    }
+}
+
+/// The chosen device, or Windows' default when none was chosen. A chosen device that is gone
+/// falls back to the default, with a note saying so.
+fn pick(input: bool, id: Option<&str>) -> (Option<cpal::Device>, Option<String>) {
+    let host = cpal::default_host();
+    let fallback = || if input { host.default_input_device() } else { host.default_output_device() };
+    let Some(id) = id else { return (fallback(), None) };
+    let found = if input {
+        host.input_devices().ok().and_then(|mut d| d.find(|d| d.id().is_ok_and(|i| i.to_string() == id)))
+    } else {
+        host.output_devices().ok().and_then(|mut d| d.find(|d| d.id().is_ok_and(|i| i.to_string() == id)))
+    };
+    match found {
+        Some(device) => (Some(device), None),
+        None => {
+            let what = if input { "microphone" } else { "speakers" };
+            (fallback(), Some(format!("The {what} chosen in Settings is not connected; using Windows' default.")))
+        }
     }
 }
 
@@ -199,14 +303,23 @@ pub fn open(mic: Arc<Buffer>, speaker: Arc<Buffer>, controls: Arc<Controls>, sig
     let thread = std::thread::Builder::new()
         .name("audio".into())
         .spawn(move || {
-            let host = cpal::default_host();
-            let input = host.default_input_device().ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
+            let (input_id, output_id) = controls.devices();
+            let (input_device, input_note) = pick(true, input_id.as_deref());
+            let (output_device, output_note) = pick(false, output_id.as_deref());
+            if let Some(device) = &input_device {
+                crate::cache::debug_log(&format!("microphone: {}", name_of(device)));
+            }
+            let input = input_device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
                 capture(&device, mic, controls.clone(), signals.clone())
             });
-            let output = host.default_output_device().ok_or_else(|| "No speakers found.".to_owned()).and_then(|device| {
+            let output = output_device.ok_or_else(|| "No speakers found.".to_owned()).and_then(|device| {
                 playback(&device, speaker, controls)
             });
+            for note in [input_note, output_note].into_iter().flatten() {
+                let _ = signals.send(Signal::Failed(note));
+            }
             for error in [input.as_ref().err(), output.as_ref().err()].into_iter().flatten() {
+                crate::cache::debug_log(error);
                 let _ = signals.send(Signal::Failed(error.clone()));
             }
             // Keep the streams alive until the call ends.
@@ -218,17 +331,20 @@ pub fn open(mic: Arc<Buffer>, speaker: Arc<Buffer>, controls: Arc<Controls>, sig
     Devices { stop: Some(stop), thread }
 }
 
-fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Result<cpal::Stream, String> {
+/// RMS of a block of samples.
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+/// Opens a microphone and hands each block it captures to `on_mono` as mono f32, with the
+/// device's sample rate.
+fn input_stream(device: &cpal::Device, mut on_mono: impl FnMut(&[f32], u32) + Send + 'static) -> Result<cpal::Stream, String> {
     let supported = device.default_input_config().map_err(|e| format!("Microphone: {e}"))?;
     let format = supported.sample_format();
     let config = supported.config();
     let channels = config.channels as usize;
-    let mut resampler = Resampler::new(config.sample_rate, RATE, 1);
+    let rate = config.sample_rate;
     let mut mono = Vec::new();
-    let mut resampled = Vec::new();
-    let mut stereo = Vec::new();
-    let mut gate_open = false;
-    let mut last_loud = Instant::now() - HANGOVER;
     let mut on_samples = move |samples: &mut dyn Iterator<Item = f32>| {
         mono.clear();
         let mut frame_sum = 0.0;
@@ -239,25 +355,7 @@ fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, sig
                 frame_sum = 0.0;
             }
         }
-        let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len().max(1) as f32).sqrt();
-        let threshold = controls.threshold.load(Ordering::Relaxed) as f32 / 10_000.0;
-        if rms >= threshold {
-            last_loud = Instant::now();
-        }
-        let open = last_loud.elapsed() < HANGOVER && !controls.silenced();
-        if open != gate_open {
-            gate_open = open;
-            let _ = signals.send(Signal::Speaking(open));
-        }
-        resampled.clear();
-        resampler.process(&mono, &mut resampled);
-        stereo.clear();
-        for sample in &resampled {
-            let value = if open { *sample } else { 0.0 };
-            stereo.push(value);
-            stereo.push(value);
-        }
-        mic.push(&stereo);
+        on_mono(&mono, rate);
     };
     let error = |e: cpal::Error| crate::cache::debug_log(&format!("microphone error: {e}"));
     let stream = match format {
@@ -273,11 +371,104 @@ fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, sig
             error,
             None,
         ),
+        cpal::SampleFormat::I32 => device.build_input_stream::<i32, _, _>(
+            config,
+            move |data: &[i32], _: &cpal::InputCallbackInfo| on_samples(&mut data.iter().map(|s| *s as f32 / 2_147_483_648.0)),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_input_stream::<u16, _, _>(
+            config,
+            move |data: &[u16], _: &cpal::InputCallbackInfo| on_samples(&mut data.iter().map(|s| (*s as f32 - 32_768.0) / 32_768.0)),
+            error,
+            None,
+        ),
         other => return Err(format!("Microphone format {other:?} is not supported.")),
     }
     .map_err(|e| format!("Microphone: {e}"))?;
     stream.play().map_err(|e| format!("Microphone: {e}"))?;
     Ok(stream)
+}
+
+fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Result<cpal::Stream, String> {
+    let mut resampler: Option<Resampler> = None;
+    let mut resampled = Vec::new();
+    let mut stereo = Vec::new();
+    let mut gate_open = false;
+    let mut last_loud = Instant::now() - HANGOVER;
+    input_stream(device, move |mono, rate| {
+        if rms(mono) >= controls.threshold() {
+            last_loud = Instant::now();
+        }
+        let open = last_loud.elapsed() < HANGOVER && !controls.silenced();
+        if open != gate_open {
+            gate_open = open;
+            let _ = signals.send(Signal::Speaking(open));
+        }
+        resampled.clear();
+        resampler.get_or_insert_with(|| Resampler::new(rate, RATE, 1)).process(mono, &mut resampled);
+        stereo.clear();
+        for sample in &resampled {
+            let value = if open { *sample } else { 0.0 };
+            stereo.push(value);
+            stereo.push(value);
+        }
+        mic.push(&stereo);
+    })
+}
+
+/// The microphone's level for the settings' sensitivity bar, measured while the settings are
+/// open. Dropping it closes the microphone.
+pub struct Meter {
+    /// The loudest block since the last read (linear RMS as `f32` bits; positive floats order
+    /// like their bits, so `fetch_max` works).
+    peak: Arc<AtomicU32>,
+    shown: f32,
+    failed: Arc<Mutex<Option<String>>>,
+    _devices: Devices,
+}
+
+impl Meter {
+    /// Opens the microphone `input` (Windows' default for `None`); `repaint` runs when there is
+    /// a new level to draw.
+    pub fn open(input: Option<String>, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        let peak = Arc::new(AtomicU32::new(0));
+        let failed = Arc::new(Mutex::new(None));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = {
+            let (peak, failed) = (peak.clone(), failed.clone());
+            std::thread::Builder::new()
+                .name("mic-meter".into())
+                .spawn(move || {
+                    let (device, note) = pick(true, input.as_deref());
+                    let stream = device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
+                        input_stream(&device, move |mono, _| {
+                            peak.fetch_max(rms(mono).to_bits(), Ordering::Relaxed);
+                            repaint();
+                        })
+                    });
+                    if let Some(problem) = stream.as_ref().err().cloned().or(note) {
+                        *failed.lock().expect("meter lock") = Some(problem);
+                    }
+                    let _ = stopped.recv();
+                    drop(stream);
+                })
+                .ok()
+        };
+        Self { peak, shown: FLOOR_DB, failed, _devices: Devices { stop: Some(stop), thread } }
+    }
+
+    /// The level to draw now, in dBFS: it jumps up with the voice and falls back smoothly.
+    pub fn level(&mut self) -> f32 {
+        let peak = decibels(f32::from_bits(self.peak.swap(0, Ordering::Relaxed)));
+        self.shown = peak.max(self.shown - 1.5);
+        self.shown
+    }
+
+    /// Why the microphone could not be opened, if it could not.
+    pub fn problem(&self) -> Option<String> {
+        self.failed.lock().expect("meter lock").clone()
+    }
 }
 
 fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>) -> Result<cpal::Stream, String> {

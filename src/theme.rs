@@ -42,6 +42,10 @@ pub mod glyph {
     pub const PHONE: &str = "\u{E717}";
     pub const HANG_UP: &str = "\u{E778}";
     pub const VIDEO: &str = "\u{E714}";
+    pub const PEOPLE: &str = "\u{E716}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const SCREEN: &str = "\u{E7F4}";
+    pub const SCREEN_STOP: &str = "\u{E711}";
 }
 
 pub fn icon(size: f32) -> FontId {
