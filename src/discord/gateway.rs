@@ -47,17 +47,31 @@ pub enum GatewayEvent {
     VoiceServerUpdate(VoiceServer),
     CallUpsert(Box<Call>),
     CallDelete(CallDelete),
+    ReadySupplemental(Box<ReadySupplemental>),
+    Presence(Box<Presence>),
+    MemberList(Box<MemberListUpdate>),
+    Stream(Box<StreamInfo>),
+    StreamServer(StreamServer),
+    StreamDelete(StreamDelete),
+    MembersChunk(Box<MembersChunk>),
 }
 
 /// Commands from the session to the open connection.
 #[derive(Debug)]
 pub enum GatewayCommand {
-    /// Ask for live events of a guild (and the member list window of one channel), as the web
-    /// client does when a channel is opened.
-    Subscribe { guild: Id, channel: Id },
+    /// Ask for live events of a guild and the windows (`[first, last]` rows) of one channel's
+    /// member list, as the web client does when a channel is opened or its list scrolled.
+    Subscribe { guild: Id, channel: Id, ranges: Vec<[u32; 2]> },
     /// Join, move between or leave (`channel: None`) voice channels and calls. Direct-message calls
     /// have no guild.
     VoiceState { guild: Option<Id>, channel: Option<Id>, self_mute: bool, self_deaf: bool },
+    /// Go Live in the call the account is in (`guild: None` for direct-message calls).
+    StreamCreate { guild: Option<Id>, channel: Id },
+    StreamSetPaused { key: String, paused: bool },
+    StreamDelete { key: String },
+    /// The roles and nicknames of these people in a guild (op 8), for message authors; the
+    /// answer is GUILD_MEMBERS_CHUNK.
+    RequestMembers { guild: Id, users: Vec<Id> },
 }
 
 #[derive(Deserialize)]
@@ -270,15 +284,26 @@ async fn connection(
             }
             command = commands.recv() => {
                 match command {
-                    Some(GatewayCommand::Subscribe { guild, channel }) => {
+                    Some(GatewayCommand::Subscribe { guild, channel, ranges }) => {
                         let payload = json!({
                             "op": 37,
                             "d": { "subscriptions": { guild.to_string(): {
                                 "typing": true,
                                 "activities": true,
                                 "threads": true,
-                                "channels": { channel.to_string(): [[0, 99]] },
+                                "channels": { channel.to_string(): ranges },
                             } } }
+                        });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
+                    Some(GatewayCommand::RequestMembers { guild, users }) => {
+                        let payload = json!({
+                            "op": 8,
+                            "d": {
+                                "guild_id": [guild.to_string()],
+                                "user_ids": users.iter().map(Id::to_string).collect::<Vec<_>>(),
+                                "presences": false,
+                            }
                         });
                         ws.send(WsMessage::text(payload.to_string())).await?;
                     }
@@ -293,6 +318,26 @@ async fn connection(
                                 "self_video": false,
                             }
                         });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
+                    Some(GatewayCommand::StreamCreate { guild, channel }) => {
+                        let payload = json!({
+                            "op": 18,
+                            "d": {
+                                "type": if guild.is_some() { "guild" } else { "call" },
+                                "guild_id": guild.map(|id| id.to_string()),
+                                "channel_id": channel.to_string(),
+                                "preferred_region": null,
+                            }
+                        });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
+                    Some(GatewayCommand::StreamSetPaused { key, paused }) => {
+                        let payload = json!({ "op": 22, "d": { "stream_key": key, "paused": paused } });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
+                    Some(GatewayCommand::StreamDelete { key }) => {
+                        let payload = json!({ "op": 19, "d": { "stream_key": key } });
                         ws.send(WsMessage::text(payload.to_string())).await?;
                     }
                     None => {
@@ -380,6 +425,13 @@ fn dispatch(kind: &str, data: &str) -> Option<GatewayEvent> {
         "VOICE_SERVER_UPDATE" => GatewayEvent::VoiceServerUpdate(parse(data)?),
         "CALL_CREATE" | "CALL_UPDATE" => GatewayEvent::CallUpsert(Box::new(parse(data)?)),
         "CALL_DELETE" => GatewayEvent::CallDelete(parse(data)?),
+        "READY_SUPPLEMENTAL" => GatewayEvent::ReadySupplemental(Box::new(parse(data)?)),
+        "PRESENCE_UPDATE" => GatewayEvent::Presence(Box::new(parse(data)?)),
+        "GUILD_MEMBER_LIST_UPDATE" => GatewayEvent::MemberList(Box::new(parse(data)?)),
+        "STREAM_CREATE" | "STREAM_UPDATE" => GatewayEvent::Stream(Box::new(parse(data)?)),
+        "STREAM_SERVER_UPDATE" => GatewayEvent::StreamServer(parse(data)?),
+        "STREAM_DELETE" => GatewayEvent::StreamDelete(parse(data)?),
+        "GUILD_MEMBERS_CHUNK" => GatewayEvent::MembersChunk(Box::new(parse(data)?)),
         _ => return None,
     })
 }

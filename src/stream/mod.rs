@@ -1,0 +1,605 @@
+//! Screen sharing ("Go Live"): the chosen monitors are captured, put together into one picture,
+//! encoded to H.264 by the graphics card (NVIDIA NVENC, AMD AMF, Intel Quick Sync) or the CPU, and
+//! sent over a stream connection of their own. Discord allows one stream per person, so several
+//! monitors share the same video.
+
+pub mod capture;
+mod connection;
+pub mod encoder;
+mod rtp;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::discord::gateway::GatewayCommand;
+use crate::discord::model::Id;
+use crate::stream::capture::{Capturer, Monitor};
+use crate::stream::connection::{Frame, Target, Video};
+use crate::stream::encoder::{Choice, Encoder};
+use crate::stream::rtp::{NAL_IDR, NAL_PPS, NAL_SPS, annex_b, nal_type, nal_units};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    #[default]
+    P720,
+    P1080,
+    P1080Smooth,
+    P1440Smooth,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 4] = [Quality::P720, Quality::P1080, Quality::P1080Smooth, Quality::P1440Smooth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::P720 => "720p · 30 fps",
+            Quality::P1080 => "1080p · 30 fps",
+            Quality::P1080Smooth => "1080p · 60 fps",
+            Quality::P1440Smooth => "1440p · 60 fps",
+        }
+    }
+
+    /// The largest picture; several monitors are scaled together to fit inside it.
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Quality::P720 => (1280, 720),
+            Quality::P1080 | Quality::P1080Smooth => (1920, 1080),
+            Quality::P1440Smooth => (2560, 1440),
+        }
+    }
+
+    pub fn fps(self) -> u32 {
+        match self {
+            Quality::P720 | Quality::P1080 => 30,
+            Quality::P1080Smooth | Quality::P1440Smooth => 60,
+        }
+    }
+
+    pub fn bitrate(self) -> u32 {
+        match self {
+            Quality::P720 => 2_500_000,
+            Quality::P1080 => 4_500_000,
+            Quality::P1080Smooth => 7_000_000,
+            Quality::P1440Smooth => 10_000_000,
+        }
+    }
+
+    /// Discord limits streams above 720p 30 fps to Nitro subscribers.
+    pub fn needs_nitro(self) -> bool {
+        self != Quality::P720
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub monitors: Vec<Monitor>,
+    pub quality: Quality,
+    pub encoder: Choice,
+    /// Where the capture thread leaves small copies of the picture for the person's own screen.
+    pub preview: Arc<Preview>,
+}
+
+/// A small copy of what is being streamed, so the person sees it in the app, about ten a second.
+#[derive(Default)]
+pub struct Preview {
+    frame: Mutex<Option<PreviewFrame>>,
+}
+
+#[derive(Clone)]
+pub struct PreviewFrame {
+    /// Grows with every new picture.
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Preview")
+    }
+}
+
+impl PartialEq for Preview {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Preview {
+    /// The newest picture, when it is newer than `seen`.
+    pub fn newer_than(&self, seen: u64) -> Option<PreviewFrame> {
+        self.frame.lock().ok()?.as_ref().filter(|f| f.serial > seen).cloned()
+    }
+
+    pub fn put(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        if let Ok(mut frame) = self.frame.lock() {
+            let serial = frame.as_ref().map_or(1, |f| f.serial + 1);
+            *frame = Some(PreviewFrame { serial, width, height, rgba });
+        }
+    }
+}
+
+/// The widest preview kept.
+const PREVIEW_WIDTH: u32 = 480;
+
+/// An NV12 picture (BT.601, limited range, as the encoder gets it) scaled down to at most
+/// `max_width` wide, as RGBA.
+pub fn thumbnail(nv12: &[u8], width: u32, height: u32, max_width: u32) -> (u32, u32, Vec<u8>) {
+    let scale = (width as f32 / max_width as f32).max(1.0);
+    let (out_w, out_h) = (((width as f32 / scale) as u32).max(1), ((height as f32 / scale) as u32).max(1));
+    let (w, h) = (width as usize, height as usize);
+    let chroma = &nv12[w * h..];
+    let mut rgba = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+    for ty in 0..out_h {
+        let y = (((ty as f32 + 0.5) * scale) as usize).min(h - 1);
+        for tx in 0..out_w {
+            let x = (((tx as f32 + 0.5) * scale) as usize).min(w - 1);
+            let luma = 1.164 * (f32::from(nv12[y * w + x]) - 16.0);
+            let at = (y / 2) * w + (x / 2) * 2;
+            let (u, v) = (f32::from(chroma[at]) - 128.0, f32::from(chroma[at + 1]) - 128.0);
+            let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[
+                channel(luma + 1.596 * v),
+                channel(luma - 0.392 * u - 0.813 * v),
+                channel(luma + 2.017 * u),
+                255,
+            ]);
+        }
+    }
+    (out_w, out_h, rgba)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamEvent {
+    /// Discord was asked for a stream; its server is on the way.
+    Starting,
+    Live { encoder: String, hardware: bool, width: u32, height: u32, fps: u32 },
+    /// The stream is over; `Some` says why when it was not the person's choice.
+    Ended(Option<String>),
+}
+
+/// The account's own stream details from the main gateway, and the stream task's own reports.
+#[derive(Debug)]
+pub enum Update {
+    Created { key: String, server_id: String },
+    Server { key: String, endpoint: String, token: String },
+    Deleted { key: String, reason: Option<String> },
+    /// The stream task stopped by itself (`generation` tells which run).
+    Failed { generation: u64, reason: Option<String> },
+}
+
+/// Discord's name for a stream: where it is and whose.
+pub fn key(guild: Option<Id>, channel: Id, me: Id) -> String {
+    match guild {
+        Some(guild) => format!("guild:{guild}:{channel}:{me}"),
+        None => format!("call:{channel}:{me}"),
+    }
+}
+
+fn reason_text(reason: &str) -> String {
+    match reason {
+        "user_requested" => "The stream ended.".into(),
+        "stream_full" => "The stream is full.".into(),
+        "unauthorized" => "You are not allowed to stream here.".into(),
+        "" => "Discord ended the stream.".into(),
+        other => format!("Discord ended the stream ({other})."),
+    }
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Running {
+    fn halt(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+}
+
+struct Active {
+    key: String,
+    me: Id,
+    session_id: String,
+    request: Request,
+    server_id: Option<String>,
+    server: Option<(String, String)>,
+    running: Option<Running>,
+}
+
+/// Joins the main gateway's side of a stream with the stream connection. Lives in the session task.
+pub struct Link {
+    active: Option<Active>,
+    /// Bumped on every run, so reports from an ended one are dropped.
+    generation: Arc<AtomicU64>,
+    events: UnboundedSender<StreamEvent>,
+    report: Arc<dyn Fn(Update) + Send + Sync>,
+}
+
+impl Link {
+    pub fn new(events: UnboundedSender<StreamEvent>, report: impl Fn(Update) + Send + Sync + 'static) -> Self {
+        Self { active: None, generation: Arc::default(), events, report: Arc::new(report) }
+    }
+
+    pub fn active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Asks Discord for a stream in the call the account is in.
+    pub fn start(&mut self, guild: Option<Id>, channel: Id, me: Id, session_id: String, request: Request) -> Vec<GatewayCommand> {
+        let mut commands: Vec<GatewayCommand> = self.end(None, false).into_iter().collect();
+        let key = key(guild, channel, me);
+        self.active = Some(Active { key: key.clone(), me, session_id, request, server_id: None, server: None, running: None });
+        let _ = self.events.send(StreamEvent::Starting);
+        commands.push(GatewayCommand::StreamCreate { guild, channel });
+        commands.push(GatewayCommand::StreamSetPaused { key, paused: false });
+        commands
+    }
+
+    pub fn stop(&mut self) -> Option<GatewayCommand> {
+        self.end(None, true)
+    }
+
+    /// Ends the stream; `tell` sends Discord the delete (not needed when Discord ended it).
+    fn end(&mut self, reason: Option<String>, tell: bool) -> Option<GatewayCommand> {
+        let active = self.active.take()?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(running) = active.running {
+            running.halt();
+        }
+        let _ = self.events.send(StreamEvent::Ended(reason));
+        tell.then_some(GatewayCommand::StreamDelete { key: active.key })
+    }
+
+    pub fn update(&mut self, update: Update) -> Option<GatewayCommand> {
+        let active = self.active.as_mut()?;
+        match update {
+            Update::Created { key, server_id } if key == active.key => {
+                active.server_id = Some(server_id);
+                self.launch();
+            }
+            Update::Server { key, endpoint, token } if key == active.key => {
+                // Discord repeats the server after STREAM_SET_PAUSED; the same one changes nothing.
+                let same = active.server.as_ref() == Some(&(endpoint.clone(), token.clone()));
+                if !(same && active.running.is_some()) {
+                    active.server = Some((endpoint, token));
+                    self.launch();
+                }
+            }
+            Update::Deleted { key, reason } if key == active.key => {
+                return self.end(Some(reason_text(reason.as_deref().unwrap_or_default())), false);
+            }
+            Update::Failed { generation, reason } if generation == self.generation.load(Ordering::SeqCst) => {
+                return self.end(reason, true);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Starts (or restarts, when Discord moved the stream) the capture and the connection once
+    /// both the stream's server id and its address are known.
+    fn launch(&mut self) {
+        let Some(active) = self.active.as_mut() else { return };
+        let (Some(server_id), Some((endpoint, token))) = (active.server_id.clone(), active.server.clone()) else { return };
+        if let Some(running) = active.running.take() {
+            running.halt();
+        }
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let target = Target { endpoint, token, server_id, session_id: active.session_id.clone(), me: active.me };
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        active.running = Some(Running { stop: stop.clone(), notify: notify.clone() });
+
+        let keyframe = Arc::new(AtomicBool::new(true));
+        let failure = Arc::new(Mutex::new(None::<String>));
+        let (frames_tx, frames_rx) = tokio::sync::mpsc::channel(3);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        {
+            let (request, keyframe, stop, failure) = (active.request.clone(), keyframe.clone(), stop.clone(), failure.clone());
+            std::thread::Builder::new()
+                .name("stream-encoder".into())
+                .spawn(move || produce(request, frames_tx, keyframe, stop, failure, started_tx))
+                .ok();
+        }
+
+        let (events, report, current) = (self.events.clone(), self.report.clone(), self.generation.clone());
+        tokio::spawn(async move {
+            let started = match started_rx.await {
+                Ok(Ok(started)) => started,
+                Ok(Err(error)) => {
+                    report(Update::Failed { generation, reason: Some(error) });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let video = Video { width: started.width, height: started.height, fps: started.fps, bitrate: started.bitrate };
+            let live = {
+                let (events, current) = (events.clone(), current.clone());
+                move || {
+                    if current.load(Ordering::SeqCst) == generation {
+                        let _ = events.send(StreamEvent::Live {
+                            encoder: started.name,
+                            hardware: started.hardware,
+                            width: started.width,
+                            height: started.height,
+                            fps: started.fps,
+                        });
+                    }
+                }
+            };
+            let result = connection::run(target, video, frames_rx, keyframe, notify, live).await;
+            stop.store(true, Ordering::Relaxed);
+            let reason = match result {
+                Err(error) => {
+                    crate::cache::debug_log(&format!("stream: {error:#}"));
+                    Some(error.to_string())
+                }
+                Ok(()) => failure.lock().ok().and_then(|f| f.clone()),
+            };
+            // Asked to stop: nothing to report.
+            if current.load(Ordering::SeqCst) == generation {
+                report(Update::Failed { generation, reason: Some(reason.unwrap_or_else(|| "The stream stopped.".into())) });
+            }
+        });
+    }
+}
+
+struct Started {
+    name: String,
+    hardware: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+}
+
+/// The parameter sets (SPS and PPS) last seen, put in front of keyframes that come without them,
+/// so someone who starts watching at any keyframe can decode.
+#[derive(Default)]
+struct ParameterSets {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl ParameterSets {
+    fn learn(&mut self, stream: &[u8]) {
+        for unit in nal_units(stream) {
+            match nal_type(unit) {
+                NAL_SPS => self.sps = Some(unit.to_vec()),
+                NAL_PPS => self.pps = Some(unit.to_vec()),
+                _ => {}
+            }
+        }
+    }
+
+    fn complete(&mut self, access_unit: Vec<u8>) -> Vec<u8> {
+        self.learn(&access_unit);
+        let units = nal_units(&access_unit);
+        let keyframe = units.iter().any(|u| nal_type(u) == NAL_IDR);
+        let has_sets = units.iter().any(|u| nal_type(u) == NAL_SPS);
+        match (&self.sps, &self.pps) {
+            (Some(sps), Some(pps)) if keyframe && !has_sets => annex_b([sps.as_slice(), pps.as_slice()].into_iter().chain(units)),
+            _ => access_unit,
+        }
+    }
+}
+
+/// The capture and encoder thread: a picture every frame interval, encoded and handed to the
+/// connection. When the network falls behind, pictures are skipped before encoding, so every
+/// frame that is sent still decodes.
+fn produce(
+    request: Request,
+    frames: tokio::sync::mpsc::Sender<Frame>,
+    keyframe: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<String>>>,
+    started: tokio::sync::oneshot::Sender<Result<Started, String>>,
+) {
+    let fps = request.quality.fps();
+    let bitrate = request.quality.bitrate();
+    let setup = || -> anyhow::Result<(Capturer, Encoder)> {
+        let capturer = Capturer::new(&request.monitors, request.quality.size())?;
+        let (width, height) = capturer.size();
+        let encoder = Encoder::new(request.encoder, encoder::Settings { width, height, fps, bitrate })?;
+        Ok((capturer, encoder))
+    };
+    let (mut capturer, mut encoder) = match setup() {
+        Ok(pair) => pair,
+        Err(error) => {
+            crate::cache::debug_log(&format!("stream setup: {error:#}"));
+            let _ = started.send(Err(format!("Could not start the stream: {error}")));
+            return;
+        }
+    };
+    let (width, height) = capturer.size();
+    let _ = started.send(Ok(Started { name: encoder.name.clone(), hardware: encoder.hardware, width, height, fps, bitrate }));
+
+    let mut sets = ParameterSets::default();
+    if let Some(header) = encoder.sequence_header() {
+        sets.learn(&header);
+    }
+    let base: u32 = rand::random();
+    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let begin = Instant::now();
+    let mut next = begin;
+    let mut previewed: Option<Instant> = None;
+    let fail = |error: anyhow::Error| {
+        crate::cache::debug_log(&format!("stream: {error:#}"));
+        if let Ok(mut slot) = failure.lock() {
+            *slot = Some(format!("The stream stopped: {error}"));
+        }
+    };
+    while !stop.load(Ordering::Relaxed) && !frames.is_closed() {
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else if now - next > interval * 4 {
+            // Far behind (the computer was busy): start counting again instead of bursting.
+            next = now;
+        }
+        next += interval;
+        if frames.capacity() == 0 {
+            continue;
+        }
+        let elapsed = begin.elapsed();
+        let picture = match capturer.frame() {
+            Ok(picture) => picture,
+            Err(error) => return fail(error),
+        };
+        if previewed.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            previewed = Some(Instant::now());
+            let (w, h, rgba) = thumbnail(picture, width, height, PREVIEW_WIDTH);
+            request.preview.put(w, h, rgba);
+        }
+        let force = keyframe.swap(false, Ordering::Relaxed);
+        let units = match encoder.encode(picture, force, (elapsed.as_nanos() / 100) as i64) {
+            Ok(units) => units,
+            Err(error) => return fail(error),
+        };
+        for unit in units {
+            // 100-nanosecond units to the 90 kHz RTP clock.
+            let ticks = (unit.time.max(0) as u64).saturating_mul(rtp::VIDEO_CLOCK) / 10_000_000;
+            let (data, spans) = rtp::prepare(&sets.complete(unit.data));
+            let frame = Frame { data, spans, timestamp: base.wrapping_add(ticks as u32) };
+            if frames.blocking_send(frame).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// `--probe-stream`: captures and encodes for a while exactly as a stream does (the same thread,
+/// the same RTP packets), writes the H.264 to a file and reports what was used. Nothing is sent.
+pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Quality, choice: Choice) -> anyhow::Result<String> {
+    use std::io::Write;
+    let monitors = capture::monitors();
+    let monitors: Vec<Monitor> = if all_screens { monitors } else { monitors.into_iter().take(1).collect() };
+    let screens = monitors.len();
+    let preview = Arc::new(Preview::default());
+    let request = Request { monitors, quality, encoder: choice, preview: preview.clone() };
+    let (frames_tx, mut frames) = tokio::sync::mpsc::channel(3);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let failure = Arc::new(Mutex::new(None));
+    let keyframe = Arc::new(AtomicBool::new(true));
+    let thread = {
+        let (keyframe, stop, failure) = (keyframe.clone(), stop.clone(), failure.clone());
+        std::thread::spawn(move || produce(request, frames_tx, keyframe, stop, failure, started_tx))
+    };
+    let started = started_rx.blocking_recv()?.map_err(anyhow::Error::msg)?;
+    let mut packetizer = rtp::Packetizer::new(1, rtp::Cipher::new(rtp::Cipher::MODES[0], &[0; 32])?);
+    let mut file = std::fs::File::create(path)?;
+    let begin = Instant::now();
+    let (mut count, mut bytes, mut packets, mut keyframes, mut forced) = (0usize, 0usize, 0usize, 0usize, false);
+    while begin.elapsed() < Duration::from_secs(seconds) {
+        // Halfway, ask for a keyframe as a new viewer would.
+        if !forced && begin.elapsed() > Duration::from_secs(seconds) / 2 {
+            keyframe.store(true, Ordering::Relaxed);
+            forced = true;
+        }
+        let Some(frame) = frames.blocking_recv() else { break };
+        if nal_units(&frame.data).iter().any(|u| nal_type(u) == NAL_IDR) {
+            keyframes += 1;
+        }
+        packets += packetizer.packets(&frame.data, &frame.spans, frame.timestamp)?.len();
+        file.write_all(&frame.data)?;
+        count += 1;
+        bytes += frame.data.len();
+    }
+    let elapsed = begin.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Relaxed);
+    drop(frames);
+    let _ = thread.join();
+    if let Some(error) = failure.lock().ok().and_then(|f| f.clone()) {
+        anyhow::bail!(error);
+    }
+    let preview = match preview.newer_than(0) {
+        Some(frame) => format!("{}x{}", frame.width, frame.height),
+        None => "none".into(),
+    };
+    Ok(format!(
+        "encoder=\"{}\" hardware={} screens={screens} size={}x{} fps={} frames={count} ({:.1}/s) keyframes={keyframes} kbit/s={:.0} packets={packets} preview={preview}",
+        started.name,
+        started.hardware,
+        started.width,
+        started.height,
+        started.fps,
+        count as f64 / elapsed,
+        bytes as f64 * 8.0 / elapsed / 1000.0,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::discord::model::Id;
+    use crate::stream::*;
+
+    #[test]
+    fn stream_keys_name_the_place_and_the_person() {
+        assert_eq!(key(Some(Id(1)), Id(2), Id(3)), "guild:1:2:3");
+        assert_eq!(key(None, Id(2), Id(3)), "call:2:3");
+    }
+
+    #[test]
+    fn keyframes_without_parameter_sets_get_the_last_ones() {
+        let mut sets = ParameterSets::default();
+        let first = annex_b([&[0x67, 1][..], &[0x68, 2][..], &[0x65, 3][..]]);
+        assert_eq!(sets.complete(first.clone()), first);
+        let bare = annex_b([&[0x65u8, 4][..]]);
+        let fixed = sets.complete(bare);
+        assert_eq!(nal_units(&fixed), vec![&[0x67, 1][..], &[0x68, 2][..], &[0x65, 4][..]]);
+        let delta = annex_b([&[0x41u8, 5][..]]);
+        assert_eq!(sets.complete(delta.clone()), delta);
+    }
+
+    #[test]
+    fn previews_keep_the_colors() {
+        // 4×2 NV12: white on the left half, red on the right (BT.601 limited range).
+        let (w, h) = (4u32, 2u32);
+        let mut nv12 = vec![235, 235, 81, 81, 235, 235, 81, 81];
+        nv12.extend_from_slice(&[128, 128, 90, 240]);
+        let (tw, th, rgba) = thumbnail(&nv12, w, h, 2);
+        assert_eq!((tw, th), (2, 1));
+        let close = |a: &[u8], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| (i16::from(*x) - i16::from(y)).abs() <= 3);
+        assert!(close(&rgba[0..3], [255, 255, 255]), "{:?}", &rgba[0..3]);
+        assert!(close(&rgba[4..7], [255, 0, 0]), "{:?}", &rgba[4..7]);
+    }
+
+    #[test]
+    fn a_repeated_stream_server_does_not_restart_the_stream() {
+        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+        let mut link = Link::new(events, |_| {});
+        let request = Request { monitors: Vec::new(), quality: Quality::P720, encoder: encoder::Choice::Automatic, preview: Arc::default() };
+        link.start(Some(Id(1)), Id(2), Id(3), "s".into(), request);
+        link.active.as_mut().unwrap().running = Some(Running { stop: Arc::default(), notify: Arc::default() });
+        let before = link.generation.load(Ordering::SeqCst);
+        // With both known, a restart would spawn the capture (and panic here, outside a runtime).
+        link.active.as_mut().unwrap().server_id = Some("5".into());
+        link.active.as_mut().unwrap().server = Some(("e".into(), "t".into()));
+        link.update(Update::Server { key: "guild:1:2:3".into(), endpoint: "e".into(), token: "t".into() });
+        assert_eq!(link.generation.load(Ordering::SeqCst), before, "no new run for the same server");
+    }
+
+    #[test]
+    fn a_stream_ended_by_discord_is_not_deleted_again() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut link = Link::new(events, |_| {});
+        let request = Request { monitors: Vec::new(), quality: Quality::P720, encoder: encoder::Choice::Automatic, preview: Arc::default() };
+        let commands = link.start(Some(Id(1)), Id(2), Id(3), "s".into(), request);
+        assert_eq!(commands.len(), 2);
+        assert_eq!(received.try_recv().unwrap(), StreamEvent::Starting);
+        let other = link.update(Update::Deleted { key: "guild:1:2:9".into(), reason: None });
+        assert!(other.is_none() && link.active());
+        let ours = link.update(Update::Deleted { key: "guild:1:2:3".into(), reason: Some("stream_full".into()) });
+        assert!(ours.is_none() && !link.active());
+        assert_eq!(received.try_recv().unwrap(), StreamEvent::Ended(Some("The stream is full.".into())));
+        assert!(link.stop().is_none());
+    }
+}

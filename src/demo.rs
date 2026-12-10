@@ -163,6 +163,55 @@ pub fn fill(store: &mut Store) -> View {
     let leo_in_call = VoiceState { channel_id: Some(Id(501)), user_id: leo.id, ..Default::default() };
     store.call_upsert(Call { channel_id: Id(501), ringing: vec![me.id], voice_states: vec![leo_in_call] });
 
+    // Who is online, and the member list of #general: a hoisted role, Online and Offline.
+    let rin = user(13, "Rin", 5);
+    let kai = user(14, "Kai", 0);
+    let presence = |user: &User, status: &str, activity: Option<(u8, &str)>| Presence {
+        user_id: Some(user.id),
+        status: status.into(),
+        activities: activity
+            .map(|(kind, text)| Activity { kind, name: text.into(), state: (kind == 4).then(|| text.into()), details: None })
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let presences = [
+        presence(&me, "online", None),
+        presence(&ana, "online", Some((0, "Factorio"))),
+        presence(&leo, "idle", None),
+        presence(&mia, "dnd", Some((4, "in a meeting until 6"))),
+        presence(&bot, "online", Some((3, "the release queue"))),
+    ];
+    for presence in &presences {
+        store.presence_update(presence);
+    }
+    let member = |user: &User, roles: Vec<Id>| {
+        ListItem::Member(Box::new(ListMember { user: Some(user.clone()), roles, nick: None, presence: None }))
+    };
+    let group = |id: &str, count: u32| ListItem::Group(ListGroup { id: id.into(), count });
+    store.member_list_update(MemberListUpdate {
+        guild_id: Id(10),
+        id: "everyone".into(),
+        member_count: 7,
+        online_count: 5,
+        groups: vec![ListGroup { id: "11".into(), count: 1 }, ListGroup { id: "online".into(), count: 4 }, ListGroup { id: "offline".into(), count: 2 }],
+        ops: vec![ListOp::Sync {
+            range: [0, 99],
+            items: vec![
+                group("11", 1),
+                member(&ana, vec![Id(11)]),
+                group("online", 4),
+                member(&me, vec![]),
+                member(&leo, vec![]),
+                member(&mia, vec![]),
+                member(&bot, vec![]),
+                group("offline", 2),
+                member(&kai, vec![]),
+                member(&rin, vec![]),
+            ],
+        }],
+    });
+
     store.me = Some(me);
     store.reindex();
     View::Guild { guild: Id(10), channel: Some(Id(101)) }

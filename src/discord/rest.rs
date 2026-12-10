@@ -8,7 +8,7 @@ use reqwest::{Method, RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::discord::model::{Id, Message};
+use crate::discord::model::{Channel, Id, Message};
 use crate::discord::props::{ClientProps, user_agent};
 use crate::uploads::{OutgoingFile, Progress, Source};
 
@@ -274,6 +274,15 @@ impl Rest {
             return Err(RestError::Api(format!("Uploading {} failed ({})", file.name, response.status())));
         }
         Ok(())
+    }
+
+    /// Opens the direct message with someone (Discord returns the existing one if there is one).
+    pub async fn open_dm(&self, user: Id) -> Result<Channel, RestError> {
+        let body = json!({ "recipients": [user.to_string()] });
+        let response = self
+            .send(|| self.request(Method::POST, "/users/@me/channels").header("X-Context-Properties", "e30=").json(&body))
+            .await?;
+        response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
     }
 
     pub async fn typing(&self, channel: Id) -> Result<(), RestError> {

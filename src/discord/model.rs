@@ -281,6 +281,8 @@ pub struct RawGuild {
     pub members: Vec<Member>,
     #[serde(default, deserialize_with = "nd")]
     pub voice_states: Vec<VoiceState>,
+    #[serde(default, deserialize_with = "nd")]
+    pub presences: Vec<Presence>,
 }
 
 /// Who is in which voice channel or call, and how.
@@ -335,6 +337,33 @@ pub struct Call {
 #[derive(Clone, Debug, Deserialize)]
 pub struct CallDelete {
     pub channel_id: Id,
+}
+
+/// STREAM_CREATE and STREAM_UPDATE: a Go Live stream this account sends or watches.
+#[derive(Clone, Debug, Deserialize)]
+pub struct StreamInfo {
+    pub stream_key: String,
+    /// The stream's own voice server; only in STREAM_CREATE.
+    #[serde(default)]
+    pub rtc_server_id: Option<String>,
+    #[serde(default)]
+    pub viewer_ids: Vec<Id>,
+}
+
+/// Where a stream's media goes.
+#[derive(Clone, Debug, Deserialize)]
+pub struct StreamServer {
+    pub stream_key: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct StreamDelete {
+    pub stream_key: String,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -416,6 +445,9 @@ pub struct Ready {
     pub users: Vec<User>,
     #[serde(default, deserialize_with = "nd")]
     pub merged_members: Vec<Vec<Member>>,
+    /// Friends' presences (sent this way to clients without the merged-presence capability).
+    #[serde(default, deserialize_with = "nd")]
+    pub presences: Vec<Presence>,
     #[serde(default)]
     pub read_state: Option<ReadState>,
     #[serde(default)]
@@ -461,7 +493,12 @@ pub struct Attachment {
     pub height: Option<u32>,
     #[serde(default, deserialize_with = "nd")]
     pub size: u64,
+    #[serde(default, deserialize_with = "nd")]
+    pub flags: u64,
 }
+
+/// Set on attachments and embed media that move (animated WebP, GIF).
+pub const MEDIA_IS_ANIMATED: u64 = 1 << 5;
 
 impl Attachment {
     pub fn is_image(&self) -> bool {
@@ -485,6 +522,10 @@ pub struct EmbedMedia {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default, deserialize_with = "nd")]
+    pub flags: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -671,6 +712,16 @@ pub struct MemberUpdate {
     pub user: Option<User>,
     #[serde(default, deserialize_with = "nd")]
     pub roles: Vec<Id>,
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+/// GUILD_MEMBERS_CHUNK: members asked for with op 8.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MembersChunk {
+    pub guild_id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub members: Vec<Member>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -684,6 +735,170 @@ pub struct GuildUpdate {
     pub owner_id: Option<Id>,
     #[serde(default)]
     pub roles: Option<Vec<Role>>,
+}
+
+// ---- Presence and the member list ------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    Online,
+    Idle,
+    DoNotDisturb,
+    #[default]
+    Offline,
+}
+
+impl Status {
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "online" => Status::Online,
+            "idle" => Status::Idle,
+            "dnd" => Status::DoNotDisturb,
+            _ => Status::Offline,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Activity {
+    #[serde(rename = "type", default, deserialize_with = "nd")]
+    pub kind: u8,
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub details: Option<String>,
+}
+
+impl Activity {
+    /// The line under a name in the member list, as Discord words it.
+    pub fn line(&self) -> Option<String> {
+        let name = &self.name;
+        match self.kind {
+            0 => Some(format!("Playing {name}")),
+            1 => Some(format!("Streaming {}", self.details.as_deref().unwrap_or(name))),
+            2 => Some(format!("Listening to {name}")),
+            3 => Some(format!("Watching {name}")),
+            4 => self.state.clone().filter(|s| !s.is_empty()),
+            5 => Some(format!("Competing in {name}")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UserRef {
+    pub id: Id,
+}
+
+/// Someone's status, from READY, READY_SUPPLEMENTAL, PRESENCE_UPDATE or a member list.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Presence {
+    #[serde(default)]
+    pub user: Option<UserRef>,
+    #[serde(default)]
+    pub user_id: Option<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub status: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub activities: Vec<Activity>,
+}
+
+impl Presence {
+    pub fn user_id(&self) -> Option<Id> {
+        self.user_id.or(self.user.as_ref().map(|u| u.id))
+    }
+
+    /// The custom status wins over games and music, as in Discord's member list.
+    pub fn activity_line(&self) -> Option<String> {
+        let custom = self.activities.iter().find(|a| a.kind == 4).and_then(Activity::line);
+        custom.or_else(|| self.activities.iter().find_map(Activity::line))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MergedPresences {
+    #[serde(default, deserialize_with = "nd")]
+    pub friends: Vec<Presence>,
+    #[serde(default, deserialize_with = "nd")]
+    pub guilds: Vec<Vec<Presence>>,
+}
+
+/// The second half of the login, sent right after READY.
+#[derive(Debug, Default, Deserialize)]
+pub struct ReadySupplemental {
+    #[serde(default)]
+    pub merged_presences: Option<MergedPresences>,
+}
+
+/// A window of a channel's member list: the sidebar Discord's clients show.
+#[derive(Debug, Deserialize)]
+pub struct MemberListUpdate {
+    pub guild_id: Id,
+    /// Lists are shared by channels with the same view permissions; "everyone" for most.
+    #[serde(default, deserialize_with = "nd")]
+    pub id: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub member_count: u32,
+    #[serde(default, deserialize_with = "nd")]
+    pub online_count: u32,
+    #[serde(default, deserialize_with = "nd")]
+    pub groups: Vec<ListGroup>,
+    #[serde(default, deserialize_with = "nd")]
+    pub ops: Vec<ListOp>,
+}
+
+/// A heading of the list: a hoisted role id, "online" or "offline".
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct ListGroup {
+    #[serde(default, deserialize_with = "nd")]
+    pub id: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "UPPERCASE")]
+pub enum ListOp {
+    Sync {
+        range: [u32; 2],
+        #[serde(default, deserialize_with = "nd")]
+        items: Vec<ListItem>,
+    },
+    Insert {
+        index: u32,
+        item: ListItem,
+    },
+    Update {
+        index: u32,
+        item: ListItem,
+    },
+    Delete {
+        index: u32,
+    },
+    Invalidate {
+        range: [u32; 2],
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListItem {
+    Group(ListGroup),
+    Member(Box<ListMember>),
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ListMember {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default, deserialize_with = "nd")]
+    pub roles: Vec<Id>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub presence: Option<Presence>,
 }
 
 #[cfg(test)]

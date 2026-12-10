@@ -276,11 +276,13 @@ pub fn is_emoji_only(blocks: &[Block]) -> bool {
 
 // ---- Drawing ---------------------------------------------------------------------------------
 
-pub fn show(ui: &mut Ui, blocks: &[Block], base_color: Color32) {
+/// Draws the blocks; returns the link that was right-clicked, if any (for the message's menu).
+pub fn show(ui: &mut Ui, blocks: &[Block], base_color: Color32) -> Option<String> {
     let jumbo = is_emoji_only(blocks);
+    let mut link = None;
     for block in blocks {
         match block {
-            Block::Paragraph(items) => inline(ui, items, base_color, 15.0, jumbo),
+            Block::Paragraph(items) => link = link.or(inline(ui, items, base_color, 15.0, jumbo)),
             Block::Heading(level, items) => {
                 let size = match level {
                     1 => 24.0,
@@ -288,12 +290,13 @@ pub fn show(ui: &mut Ui, blocks: &[Block], base_color: Color32) {
                     _ => 17.0,
                 };
                 ui.add_space(4.0);
-                inline(ui, items, theme::BRIGHT, size, false);
+                link = link.or(inline(ui, items, theme::BRIGHT, size, false));
             }
             Block::Quote(items) => {
                 let response = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
-                    inline(ui, items, base_color, 15.0, false);
+                    inline(ui, items, base_color, 15.0, false)
                 });
+                link = link.or(response.inner);
                 let rect = response.response.rect;
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(rect.min, egui::vec2(4.0, rect.height())),
@@ -314,9 +317,11 @@ pub fn show(ui: &mut Ui, blocks: &[Block], base_color: Color32) {
             }
         }
     }
+    link
 }
 
-fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: bool) {
+fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: bool) -> Option<String> {
+    let mut right_clicked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
         for item in items {
@@ -351,7 +356,9 @@ fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: 
                     ui.label(RichText::new(label).size(size).color(theme::MENTION_TEXT).background_color(theme::MENTION_BG));
                 }
                 Inline::Link { label, url } => {
-                    ui.hyperlink_to(RichText::new(label).size(size).color(theme::LINK), url);
+                    if ui.hyperlink_to(RichText::new(label).size(size).color(theme::LINK), url).secondary_clicked() {
+                        right_clicked = Some(url.clone());
+                    }
                 }
                 Inline::Emoji { url, name } => {
                     let side = if jumbo { 48.0 } else { 22.0 };
@@ -362,6 +369,7 @@ fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: 
             }
         }
     });
+    right_clicked
 }
 
 #[cfg(test)]

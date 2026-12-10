@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -13,8 +14,12 @@ use crate::discord::model::{Id, Message};
 use crate::discord::remote_auth::QrEvent;
 use crate::folders::Layout;
 use crate::session::{Command, Event, PAGE};
+use crate::settings::Settings;
 use crate::state::{Pending, Store, View};
+use crate::tray::{Tray, TrayAction};
 use crate::uploads::{OutgoingFile, Progress};
+use crate::stream::capture::Monitor;
+use crate::stream::{self, Quality, StreamEvent};
 use crate::voice::{CallState, VoiceEvent};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,7 +60,38 @@ pub struct Call {
     pub speaking: HashSet<Id>,
 }
 
-/// Startup timings, shown in the header and written to `startup.log`.
+/// A picture opened large over the chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viewer {
+    /// What to draw; animated pictures keep their `#.gif`/`#.webp` mark.
+    pub uri: String,
+    /// The picture's own size, when Discord said it.
+    pub size: Option<(u32, u32)>,
+    /// The original file, for "Open in Browser".
+    pub link: String,
+}
+
+/// The account's own Go Live stream.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Streaming {
+    /// Set once the stream server took it.
+    pub live: Option<Live>,
+    pub screens: usize,
+    pub viewers: usize,
+    /// Small copies of the picture, from the capture thread.
+    pub preview: Arc<stream::Preview>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Live {
+    pub encoder: String,
+    pub hardware: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// Startup timings, written to `startup.log` by `--bench`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Timings {
     pub first_frame: Option<Duration>,
@@ -98,6 +134,28 @@ pub struct App {
     pub declined: HashSet<Id>,
     pub muted: bool,
     pub deafened: bool,
+    pub settings: Settings,
+    pub settings_open: bool,
+    /// While the settings are open: the microphone level meter (with the device it measures)
+    /// and the device lists, filled in by a background thread.
+    pub mic_meter: Option<(Option<String>, crate::audio::Meter)>,
+    pub audio_devices: Option<Arc<Mutex<Option<crate::audio::DeviceList>>>>,
+    /// The notification-area icon; without it closing the window quits.
+    pub tray: Option<Tray>,
+    /// Hide the window on the first frame (started by Windows at sign-in).
+    pub start_hidden: bool,
+    /// The window is closing for real (tray menu, `--bench`, `--screenshot`).
+    quitting: bool,
+    pub viewer: Option<Viewer>,
+    /// The profile card someone's name or picture opened.
+    pub profile: Option<crate::ui::profile::Card>,
+    /// The screen picker, while open.
+    pub share: Option<crate::ui::share::Picker>,
+    pub streaming: Option<Streaming>,
+    /// The stream preview on the GPU, with the serial of the picture it holds.
+    pub preview_texture: Option<(u64, egui::TextureHandle)>,
+    /// The member-list rows last asked for: (guild, channel, windows).
+    pub watched_members: Option<(Id, Id, Vec<[u32; 2]>)>,
     /// `--bench`: the measured moment happened; close after the next frame is on screen.
     bench_done: bool,
     last_typing: Option<(Id, Instant)>,
@@ -113,9 +171,24 @@ impl App {
         commands: UnboundedSender<Command>,
         events: Receiver<Event>,
         snapshot: Receiver<Option<Snapshot>>,
+        settings: Settings,
     ) -> Self {
         let saved_folders = cache::load_folders();
+        let _ = commands.send(Command::Audio(settings.audio()));
         Self {
+            settings,
+            settings_open: false,
+            mic_meter: None,
+            audio_devices: None,
+            tray: None,
+            start_hidden: false,
+            quitting: false,
+            viewer: None,
+            profile: None,
+            share: None,
+            streaming: None,
+            preview_texture: None,
+            watched_members: None,
             folders_saved: saved_folders.is_some(),
             folders: saved_folders.unwrap_or_default(),
             folder_rename: None,
@@ -169,6 +242,18 @@ impl App {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Asks Discord for the roles and nicknames of people not known yet in a guild (for the color
+    /// and name of message authors), at most 100 per request as Discord allows.
+    pub fn ask_members(&mut self, guild: Id, users: impl IntoIterator<Item = Id>) {
+        if self.demo {
+            return;
+        }
+        let ask = self.store.members_to_ask(guild, users);
+        for users in ask.chunks(100) {
+            self.send(Command::RequestMembers { guild, users: users.to_vec() });
+        }
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -237,6 +322,13 @@ impl App {
             Event::Messages { channel, before, result } => match result {
                 Ok(messages) => {
                     let newest = messages.first().map(|m| m.id);
+                    if let Some(guild) = self.store.channel(channel).and_then(|c| c.guild_id) {
+                        let authors: Vec<Id> = messages
+                            .iter()
+                            .flat_map(|m| std::iter::once(m.author.id).chain(m.referenced_message.as_ref().map(|r| r.author.id)))
+                            .collect();
+                        self.ask_members(guild, authors);
+                    }
                     self.store.messages_loaded(channel, before, messages, PAGE as usize);
                     if before.is_none() && self.view.channel() == Some(channel)
                         && let Some(newest) = newest {
@@ -261,8 +353,110 @@ impl App {
                 }
             },
             Event::Notice(text) => self.notify(text),
+            Event::DmOpened(channel) => {
+                let id = channel.id;
+                self.store.channel_upsert(*channel);
+                self.open_dm(id);
+            }
             Event::FilesPicked { channel, files } => self.attach(channel, files),
             Event::Voice(event) => self.voice(event),
+            Event::Stream(event) => self.stream(event),
+        }
+    }
+
+    fn stream(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::Starting => {
+                let (screens, preview) = self.streaming.as_ref().map_or((1, Arc::default()), |s| (s.screens, s.preview.clone()));
+                self.streaming = Some(Streaming { screens, preview, ..Streaming::default() });
+            }
+            StreamEvent::Live { encoder, hardware, width, height, fps } => {
+                if let Some(streaming) = &mut self.streaming {
+                    streaming.live = Some(Live { encoder, hardware, width, height, fps });
+                }
+            }
+            StreamEvent::Ended(reason) => {
+                self.streaming = None;
+                if let Some(reason) = reason {
+                    self.notify(reason);
+                }
+            }
+        }
+    }
+
+    pub fn open_share_picker(&mut self) {
+        self.share = Some(crate::ui::share::Picker::new(self.settings.stream_quality));
+    }
+
+    pub fn go_live(&mut self, monitors: Vec<Monitor>, quality: Quality) {
+        let mut settings = self.settings.clone();
+        settings.stream_quality = quality;
+        self.set_settings(settings);
+        let preview = Arc::new(stream::Preview::default());
+        self.streaming = Some(Streaming { screens: monitors.len(), preview: preview.clone(), ..Streaming::default() });
+        if self.demo {
+            // A made-up picture: no screen is captured in the demo.
+            let (width, height) = (480u32, 270u32);
+            let rgba = (0..width * height)
+                .flat_map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    [(40 + x * 60 / width) as u8, (45 + y * 50 / height) as u8, (90 + x * 120 / width) as u8, 255]
+                })
+                .collect();
+            preview.put(width, height, rgba);
+            self.streaming = Some(Streaming {
+                live: Some(Live { encoder: "NVIDIA H.264 Encoder MFT".into(), hardware: true, width: 1920, height: 1080, fps: 60 }),
+                screens: monitors.len(),
+                viewers: 2,
+                preview,
+            });
+            return;
+        }
+        let request = stream::Request { monitors, quality, encoder: self.settings.stream_encoder, preview };
+        self.send(Command::StartStream(request));
+    }
+
+    /// The stream preview to draw, refreshed from the capture thread's newest picture.
+    pub fn stream_preview(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let Some(streaming) = &self.streaming else {
+            self.preview_texture = None;
+            return None;
+        };
+        let seen = self.preview_texture.as_ref().map_or(0, |(serial, _)| *serial);
+        if let Some(frame) = streaming.preview.newer_than(seen) {
+            let image = egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
+            match &mut self.preview_texture {
+                Some((serial, texture)) => {
+                    texture.set(image, egui::TextureOptions::LINEAR);
+                    *serial = frame.serial;
+                }
+                None => {
+                    let texture = ctx.load_texture("stream-preview", image, egui::TextureOptions::LINEAR);
+                    self.preview_texture = Some((frame.serial, texture));
+                }
+            }
+        }
+        if !self.demo {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.preview_texture.as_ref().map(|(_, texture)| texture.clone())
+    }
+
+    pub fn stop_stream(&mut self) {
+        if self.demo {
+            self.streaming = None;
+            return;
+        }
+        self.send(Command::StopStream);
+    }
+
+    /// Who watches the account's own stream, from STREAM_CREATE and STREAM_UPDATE.
+    fn stream_info(&mut self, info: &crate::discord::model::StreamInfo) {
+        let (Some(call), Some(me)) = (&self.call, &self.store.me) else { return };
+        if info.stream_key == stream::key(call.guild, call.channel, me.id)
+            && let Some(streaming) = &mut self.streaming
+        {
+            streaming.viewers = info.viewer_ids.iter().filter(|id| **id != me.id).count();
         }
     }
 
@@ -340,6 +534,8 @@ impl App {
                     self.folders = Layout::from_discord(&discord_folders);
                 }
                 self.store.apply_ready(*ready);
+                // A new session has no member-list subscriptions yet.
+                self.watched_members = None;
                 self.sync_folders(true);
                 self.connection = Connection::Online;
                 self.timings.gateway.get_or_insert(connect_time);
@@ -396,6 +592,13 @@ impl App {
                 self.declined.remove(&event.channel_id);
                 self.store.call_delete(event);
             }
+            GatewayEvent::ReadySupplemental(supplemental) => self.store.ready_supplemental(*supplemental),
+            GatewayEvent::Presence(presence) => self.store.presence_update(&presence),
+            GatewayEvent::MemberList(update) => self.store.member_list_update(*update),
+            GatewayEvent::MembersChunk(chunk) => self.store.members_chunk(*chunk),
+            GatewayEvent::Stream(info) => self.stream_info(&info),
+            // Taken by the session for the stream connection.
+            GatewayEvent::StreamServer(_) | GatewayEvent::StreamDelete(_) => {}
         }
     }
 
@@ -407,7 +610,7 @@ impl App {
         }
     }
 
-    fn finish_bench(&self, ctx: &egui::Context) {
+    fn finish_bench(&mut self, ctx: &egui::Context) {
         let line = format!(
             "first_frame_ms={} content_ms={} ready_ms={} gateway_ms={}\n",
             ms(self.timings.first_frame),
@@ -417,7 +620,50 @@ impl App {
         );
         log_startup(&line);
         print!("{line}");
+        self.quit(ctx);
+    }
+
+    // ---- Window, tray and settings -----------------------------------------------------------
+
+    /// Runs every tick, also while the window is hidden: the tray icon and the close button.
+    pub fn window(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        if std::mem::take(&mut self.start_hidden) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        while let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
+            match action {
+                TrayAction::Show => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::Quit => self.quit(ctx),
+            }
+        }
+        let hide = self.tray.is_some() && self.settings.close_to_tray && !self.quitting;
+        if hide && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.save_snapshot();
+        }
+    }
+
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        if settings != self.settings {
+            if settings.audio() != self.settings.audio() {
+                self.send(Command::Audio(settings.audio()));
+            }
+            self.settings = settings;
+            if !self.demo {
+                crate::settings::save(&self.settings);
+            }
+        }
     }
 
     pub fn record_first_frame(&mut self) {
@@ -464,6 +710,18 @@ impl App {
         self.open_current();
     }
 
+    /// The view of the call the account is in: a voice channel's tiles, or the direct message.
+    pub fn open_call_view(&mut self) {
+        let Some(call) = self.call.clone() else { return };
+        match call.guild {
+            Some(guild) => {
+                self.view = View::Guild { guild, channel: Some(call.channel) };
+                self.open_current();
+            }
+            None => self.open_dm(call.channel),
+        }
+    }
+
     pub fn open_channel(&mut self, channel: Id) {
         self.view = match self.view {
             View::Home { .. } => View::Home { dm: Some(channel) },
@@ -475,6 +733,10 @@ impl App {
     /// Loads the channel on screen (once per run) and remembers it.
     fn open_current(&mut self) {
         let Some(channel) = self.view.channel() else { return };
+        if self.store.channel(channel).is_some_and(|c| c.is_voice()) {
+            // A voice channel's view has no messages to load.
+            return;
+        }
         self.last_channels.insert(self.view.guild().unwrap_or(Id(0)), channel);
         self.focus_composer = true;
         if self.auth != Auth::LoggedIn || self.connection != Connection::Online {
@@ -497,6 +759,13 @@ impl App {
         let Some(oldest) = log.messages.keys().next().copied() else { return };
         log.loading = true;
         self.send(Command::LoadMessages { channel, before: Some(oldest) });
+    }
+
+    /// "Mark As Read" from a channel's menu: up to its latest message.
+    pub fn mark_read(&mut self, channel: Id) {
+        if let Some(last) = self.store.channel(channel).and_then(|c| c.last_message_id) {
+            self.acknowledge(channel, last);
+        }
     }
 
     fn acknowledge(&mut self, channel: Id, message: Id) {
@@ -641,6 +910,7 @@ impl App {
             return;
         }
         self.screenshot = None;
+        self.quitting = true;
         let ctx_for_close = ctx.clone();
         let callback = egui::ScreenshotCallback::new(move |image| {
             let [w, h] = image.resolution();

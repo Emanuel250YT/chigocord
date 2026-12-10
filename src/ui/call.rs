@@ -1,13 +1,14 @@
 //! Voice and calls: who is in each voice channel, the connected-call panel, mute and deafen,
-//! the call area of direct messages, and the incoming-call card.
+//! a voice channel's own view (everyone as a tile, and the stream going out), the call area of
+//! direct messages, and the incoming-call card.
 
-use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::app::App;
 use crate::discord::model::{Id, User};
 use crate::session::Command;
 use crate::theme::{self, glyph};
-use crate::ui::paint_text;
+use crate::ui::{paint_text, profile};
 use crate::voice::CallState;
 
 fn paint_glyph(ui: &Ui, center: Pos2, icon: &str, size: f32, color: Color32) {
@@ -80,12 +81,22 @@ pub fn device_buttons(app: &mut App, ui: &mut Ui, right: f32, y: f32) -> f32 {
     mic.left()
 }
 
+/// Someone in voice as a `User`, even when only their id is known.
+fn voice_user(app: &App, id: Id, name: &str) -> User {
+    app.store.person(id).cloned().unwrap_or_else(|| User { id, username: name.to_owned(), ..Default::default() })
+}
+
 /// The people in a voice channel, listed under it.
-pub fn voice_members(app: &App, ui: &mut Ui, channel: Id) {
+pub fn voice_members(app: &App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
     let speaking = app.call.as_ref().filter(|c| c.channel == channel).map(|c| &c.speaking);
+    let me = app.store.me_id();
     for state in app.store.voice_in(channel) {
         let name = app.store.person_name(state);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(rect.shrink2(vec2(30.0, 1.0)).translate(vec2(22.0, 0.0)), 4.0, theme::HOVER);
+        }
+        profile::interact(&response, &voice_user(app, state.user_id, &name), guild, me);
         let y = rect.center().y;
         let face = Rect::from_center_size(pos2(rect.left() + 46.0, y), vec2(22.0, 22.0));
         let talking = speaking.is_some_and(|s| s.contains(&state.user_id));
@@ -132,7 +143,8 @@ pub fn voice_panel(app: &mut App, ui: &mut Ui) {
         CallState::Failed(_) => (theme::RED, "Voice Failed"),
     };
     let hang_up = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(32.0, 32.0));
-    let width = hang_up.left() - rect.left() - 8.0;
+    let share = hang_up.translate(vec2(-34.0, 0.0));
+    let width = share.left() - rect.left() - 8.0;
     let status_rect = paint_text(ui, pos2(rect.left() + 4.0, rect.center().y - 9.0), status, theme::bold(14.0), color, width);
     if let CallState::Failed(reason) = &call.state {
         ui.interact(status_rect, egui::Id::unique("voice-status"), Sense::hover()).on_hover_text(reason);
@@ -151,13 +163,24 @@ pub fn voice_panel(app: &mut App, ui: &mut Ui) {
         ui.painter().hline(place_rect.x_range(), place_rect.bottom(), Stroke::new(1.0, theme::MUTED));
     }
     if place_response.clicked() {
-        match call.guild {
-            Some(guild) => app.open_guild(guild),
-            None => app.open_dm(call.channel),
-        }
+        app.open_call_view();
     }
+    share_button(app, ui, share);
     if icon_button(ui, hang_up, "hang-up", "Disconnect", glyph::HANG_UP, theme::MUTED).clicked() {
         app.send(Command::LeaveVoice);
+    }
+}
+
+/// Opens the screen picker, or stops the stream going on.
+fn share_button(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let live = app.streaming.is_some();
+    let (color, tip) = if live { (theme::GREEN, "Stop Streaming") } else { (theme::MUTED, "Share Your Screen") };
+    if icon_button(ui, rect, "share-screen", tip, glyph::SCREEN, color).clicked() {
+        if live {
+            app.stop_stream();
+        } else {
+            app.open_share_picker();
+        }
     }
 }
 
@@ -205,9 +228,15 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
 
     let size = 72.0;
     let gap = 20.0;
-    let total = people.len() as f32 * size + people.len().saturating_sub(1) as f32 * gap;
+    // The stream going out shows next to the people, as Discord shows it.
+    let preview = if in_call { app.stream_preview(ui.ctx()) } else { None };
+    let preview_width = size * 16.0 / 9.0;
+    let total = people.len() as f32 * size
+        + preview.as_ref().map_or(0.0, |_| preview_width + gap)
+        + people.len().saturating_sub(1) as f32 * gap;
     let mut x = rect.center().x - total / 2.0;
     let y = rect.top() + 24.0 + size / 2.0;
+    let me = app.store.me_id();
     for (id, name, present) in &people {
         let face = Rect::from_center_size(pos2(x + size / 2.0, y), vec2(size, size));
         avatar(ui, face, app.store.person(*id), name);
@@ -218,39 +247,224 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
             ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
         }
         let tip = if *present { name.clone() } else { format!("{name} · Ringing…") };
-        ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::hover()).on_hover_text(tip);
+        let response = ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::click()).on_hover_text(tip);
+        profile::interact(&response, &voice_user(app, *id, name), None, me);
         x += size + gap;
+    }
+    if let Some(texture) = &preview {
+        let tile = Rect::from_min_size(pos2(x, y - size / 2.0), vec2(preview_width, size));
+        stream_tile(ui, tile, texture);
     }
 
     let y = rect.bottom() - 34.0;
     let cx = rect.center().x;
     if in_call {
-        let mic_off = app.muted || app.deafened;
-        let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, "Unmute") } else { (glyph::MIC, theme::BRIGHT, "Mute") };
-        if round_button(ui, pos2(cx - 60.0, y), 22.0, "call-mic", tip, icon, theme::SELECTED, color).clicked() {
-            app.toggle_mute();
+        call_controls(app, ui, pos2(cx, y));
+    } else if join_button(ui, pos2(cx, y), "Join Call") {
+        app.join_voice(None, channel);
+    }
+}
+
+/// Mute, deafen, share the screen and hang up, as round buttons centered on `center`.
+fn call_controls(app: &mut App, ui: &mut Ui, center: Pos2) {
+    let (cx, y) = (center.x, center.y);
+    let mic_off = app.muted || app.deafened;
+    let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, "Unmute") } else { (glyph::MIC, theme::BRIGHT, "Mute") };
+    if round_button(ui, pos2(cx - 90.0, y), 22.0, "call-mic", tip, icon, theme::SELECTED, color).clicked() {
+        app.toggle_mute();
+    }
+    let (color, tip) = if app.deafened { (theme::RED, "Undeafen") } else { (theme::BRIGHT, "Deafen") };
+    let response = round_button(ui, pos2(cx - 30.0, y), 22.0, "call-deafen", tip, glyph::HEADPHONES, theme::SELECTED, color);
+    if app.deafened {
+        strike(ui, pos2(cx - 30.0, y), 17.6, theme::SELECTED);
+    }
+    if response.clicked() {
+        app.toggle_deaf();
+    }
+    let live = app.streaming.is_some();
+    let (fill, color, tip) = if live { (theme::GREEN, Color32::WHITE, "Stop Streaming") } else { (theme::SELECTED, theme::BRIGHT, "Share Your Screen") };
+    if round_button(ui, pos2(cx + 30.0, y), 22.0, "call-share", tip, glyph::SCREEN, fill, color).clicked() {
+        if live {
+            app.stop_stream();
+        } else {
+            app.open_share_picker();
         }
-        let (color, tip) = if app.deafened { (theme::RED, "Undeafen") } else { (theme::BRIGHT, "Deafen") };
-        let response = round_button(ui, pos2(cx, y), 22.0, "call-deafen", tip, glyph::HEADPHONES, theme::SELECTED, color);
-        if app.deafened {
-            strike(ui, pos2(cx, y), 17.6, theme::SELECTED);
+    }
+    if round_button(ui, pos2(cx + 90.0, y), 22.0, "call-hang-up", "Disconnect", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
+        app.send(Command::LeaveVoice);
+    }
+}
+
+/// The green pill that joins a call or voice channel; `true` when clicked.
+fn join_button(ui: &mut Ui, center: Pos2, label: &str) -> bool {
+    let button = Rect::from_center_size(center, vec2(136.0, 38.0));
+    let response = ui.interact(button, egui::Id::unique(("join-call", label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let fill = if response.hovered() { theme::GREEN.gamma_multiply(0.85) } else { theme::GREEN };
+    ui.painter().rect_filled(button, 19.0, fill);
+    paint_glyph(ui, button.left_center() + vec2(24.0, 0.0), glyph::PHONE, 15.0, Color32::WHITE);
+    ui.painter().text(button.center() + vec2(12.0, 0.0), Align2::CENTER_CENTER, label, theme::bold(14.0), Color32::WHITE);
+    response.clicked()
+}
+
+/// A small red pill with white bold text; returns its rectangle.
+fn pill(ui: &Ui, left_top: Pos2, text: &str, fill: Color32) -> Rect {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), theme::bold(11.0), Color32::WHITE);
+    let rect = Rect::from_min_size(left_top, vec2(galley.size().x + 12.0, 20.0));
+    ui.painter().rect_filled(rect, 4.0, fill);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    rect
+}
+
+/// The stream going out, as the person sees it: the picture fitted in `tile`.
+fn stream_tile(ui: &mut Ui, tile: Rect, texture: &egui::TextureHandle) {
+    ui.painter().rect_filled(tile, 8.0, Color32::from_gray(12));
+    let size = texture.resolution_vec2();
+    let scale = (tile.width() / size.x).min(tile.height() / size.y);
+    let picture = Rect::from_center_size(tile.center(), size * scale);
+    egui::Image::new(egui::load::SizedTexture::from_handle(texture)).corner_radius(8.0).paint_at(ui, picture);
+    let small = tile.height() < 120.0;
+    pill(ui, tile.min + vec2(6.0, 6.0), "LIVE", theme::RED);
+    if !small {
+        let label = ui.painter().layout_no_wrap("Your stream".to_owned(), FontId::proportional(13.0), Color32::WHITE);
+        let back = Rect::from_min_size(pos2(tile.left() + 8.0, tile.bottom() - 32.0), label.size() + vec2(16.0, 8.0));
+        ui.painter().rect_filled(back, 4.0, Color32::from_black_alpha(160));
+        ui.painter().galley(back.min + vec2(8.0, 4.0), label, Color32::WHITE);
+    }
+    if small {
+        ui.interact(tile, egui::Id::unique("stream-tile"), Sense::hover()).on_hover_text("Your stream, as it goes out");
+    }
+}
+
+/// Lays out `count` tiles of 16:9, as big as they fit in `area`, with the last row centered.
+fn tile_grid(area: Rect, count: usize, gap: f32) -> Vec<Rect> {
+    let count = count.max(1);
+    let mut best = (0.0, 1, vec2(0.0, 0.0));
+    for columns in 1..=count {
+        let rows = count.div_ceil(columns);
+        let mut width = (area.width() - gap * (columns - 1) as f32) / columns as f32;
+        let mut height = width * 9.0 / 16.0;
+        let room = (area.height() - gap * (rows - 1) as f32) / rows as f32;
+        if height > room {
+            height = room;
+            width = height * 16.0 / 9.0;
         }
-        if response.clicked() {
-            app.toggle_deaf();
+        if width * height > best.0 {
+            best = (width * height, columns, vec2(width, height));
         }
-        if round_button(ui, pos2(cx + 60.0, y), 22.0, "call-hang-up", "Disconnect", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
-            app.send(Command::LeaveVoice);
-        }
+    }
+    let (_, columns, size) = best;
+    let rows = count.div_ceil(columns);
+    let top = area.center().y - (rows as f32 * size.y + (rows - 1) as f32 * gap) / 2.0;
+    (0..count)
+        .map(|i| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = if row == rows - 1 { count - row * columns } else { columns };
+            let left = area.center().x - (in_row as f32 * size.x + (in_row - 1) as f32 * gap) / 2.0;
+            Rect::from_min_size(pos2(left + column as f32 * (size.x + gap), top + row as f32 * (size.y + gap)), size)
+        })
+        .collect()
+}
+
+/// Someone's tile in a voice channel's view.
+struct Person {
+    user: User,
+    name: String,
+    speaking: bool,
+    muted: bool,
+    deafened: bool,
+    live: bool,
+}
+
+fn person_tile(ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) {
+    let response = ui.interact(tile, egui::Id::unique(("stage-tile", person.user.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().rect_filled(tile, 8.0, if response.hovered() { theme::SELECTED } else { theme::SIDEBAR });
+    let size = (tile.height() * 0.4).clamp(32.0, 112.0);
+    let face = Rect::from_center_size(tile.center(), vec2(size, size));
+    avatar(ui, face, Some(&person.user), &person.name);
+    if person.speaking {
+        ui.painter().rect_stroke(tile, 8.0, Stroke::new(3.0, theme::GREEN), StrokeKind::Inside);
+        ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
+    }
+    if person.live {
+        pill(ui, tile.min + vec2(8.0, 8.0), "LIVE", theme::RED);
+    }
+    // The name at the bottom left, with mute and deafen marks after it.
+    let marks = usize::from(person.muted) + usize::from(person.deafened);
+    let room = tile.width() - 16.0 - 16.0 - marks as f32 * 20.0;
+    let name = ui.painter().layout(person.name.clone(), FontId::proportional(13.0), Color32::WHITE, room.max(20.0));
+    let height = 24.0;
+    let back = Rect::from_min_size(
+        pos2(tile.left() + 8.0, tile.bottom() - 8.0 - height),
+        vec2(name.size().x.min(room) + 16.0 + marks as f32 * 20.0, height),
+    );
+    ui.painter().rect_filled(back, 4.0, Color32::from_black_alpha(160));
+    paint_text(ui, pos2(back.left() + 8.0, back.center().y), &person.name, FontId::proportional(13.0), Color32::WHITE, room);
+    let mut x = back.left() + 8.0 + name.size().x.min(room) + 10.0;
+    if person.muted {
+        paint_glyph(ui, pos2(x, back.center().y), glyph::MIC_OFF, 13.0, theme::RED);
+        x += 20.0;
+    }
+    if person.deafened {
+        paint_glyph(ui, pos2(x, back.center().y), glyph::HEADPHONES, 13.0, theme::RED);
+    }
+    profile::interact(&response, &person.user, guild, me);
+}
+
+/// A voice channel's own view: a tile for everyone in it (and the stream going out, first), and
+/// the call's buttons, or a button to join.
+pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+    let in_call = app.call.as_ref().is_some_and(|c| c.channel == channel);
+    let speaking = app.call.as_ref().filter(|c| c.channel == channel).map(|c| c.speaking.clone()).unwrap_or_default();
+    let me = app.store.me_id();
+    let preview = if in_call { app.stream_preview(ui.ctx()) } else { None };
+    let mut people: Vec<Person> = app
+        .store
+        .voice_in(channel)
+        .into_iter()
+        .map(|state| {
+            let name = app.store.person_name(state);
+            Person {
+                user: voice_user(app, state.user_id, &name),
+                speaking: speaking.contains(&state.user_id),
+                muted: state.self_mute || state.mute,
+                deafened: state.self_deaf || state.deaf,
+                live: state.self_stream,
+                name,
+            }
+        })
+        .collect();
+    // Connected before Discord's own voice state about it arrived.
+    if in_call
+        && let Some(own) = app.store.me.clone()
+        && !people.iter().any(|p| p.user.id == own.id)
+    {
+        let name = own.display_name().to_owned();
+        people.insert(0, Person { speaking: speaking.contains(&own.id), muted: app.muted, deafened: app.deafened, live: false, user: own, name });
+    }
+
+    let area = Rect::from_min_max(rect.min + vec2(16.0, 16.0), pos2(rect.right() - 16.0, rect.bottom() - 84.0));
+    let count = people.len() + usize::from(preview.is_some());
+    if count == 0 {
+        ui.painter().text(area.center(), Align2::CENTER_CENTER, "No one is here yet", FontId::proportional(16.0), theme::MUTED);
     } else {
-        let button = Rect::from_center_size(pos2(cx, y), vec2(128.0, 38.0));
-        let response = ui.interact(button, egui::Id::unique("join-call"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let fill = if response.hovered() { theme::GREEN.gamma_multiply(0.85) } else { theme::GREEN };
-        ui.painter().rect_filled(button, 19.0, fill);
-        paint_glyph(ui, button.left_center() + vec2(26.0, 0.0), glyph::PHONE, 15.0, Color32::WHITE);
-        ui.painter().text(button.center() + vec2(12.0, 0.0), Align2::CENTER_CENTER, "Join Call", theme::bold(14.0), Color32::WHITE);
-        if response.clicked() {
-            app.join_voice(None, channel);
+        let mut places = tile_grid(area, count, 8.0).into_iter();
+        if let Some(texture) = &preview
+            && let Some(tile) = places.next()
+        {
+            stream_tile(ui, tile, texture);
         }
+        for (person, tile) in people.iter().zip(places) {
+            person_tile(ui, tile, person, guild, me);
+        }
+    }
+
+    let center = pos2(rect.center().x, rect.bottom() - 42.0);
+    if in_call {
+        call_controls(app, ui, center);
+    } else if join_button(ui, center, "Join Voice") {
+        app.join_voice(guild, channel);
     }
 }
 

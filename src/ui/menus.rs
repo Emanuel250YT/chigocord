@@ -1,0 +1,222 @@
+//! Right-click menus and the clipboard: Cut, Copy, Paste and Select All in text boxes, and the
+//! copy and open actions Discord offers on messages, pictures, links, people, channels and servers.
+
+use egui::text::{CCursor, CCursorRange};
+use egui::{Button, Response, TextEdit, Ui};
+
+use crate::app::Viewer;
+use crate::discord::model::{Id, Message, User};
+
+/// What was right-clicked inside a message, kept while its menu is open.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Picture(Viewer),
+    Link(String),
+    /// The author's name or picture, with where it is (for the profile card).
+    User(Box<User>, egui::Rect),
+}
+
+fn target_id(message: Id) -> egui::Id {
+    egui::Id::unique(("menu-target", message))
+}
+
+/// Called by pictures and links inside a message when they are right-clicked, before the
+/// message's own menu opens. The frame number tells a fresh target from one of an earlier menu.
+pub fn set_target(ui: &Ui, message: Id, target: Target) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|data| data.insert_temp(target_id(message), (target, frame)));
+}
+
+fn ctrl(key: &str) -> String {
+    format!("Ctrl+{key}")
+}
+
+/// The text box menu. Returns `true` when Paste found a picture instead of text on the clipboard
+/// (the composer attaches it).
+pub fn text_box(response: &Response, text: &mut String) -> bool {
+    let ctx = response.ctx.clone();
+    let id = response.id;
+    let mut picture = false;
+    response.context_menu(|ui| {
+        let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+        let length = text.chars().count();
+        let selection = state.cursor.char_range().map(|r| r.as_sorted_char_range()).map(|r| r.start.0..r.end.0).unwrap_or(length..length);
+        let selected: String = text.chars().skip(selection.start).take(selection.len()).collect();
+        let mut cursor = None;
+        if ui.add_enabled(!selected.is_empty(), Button::new("Cut").shortcut_text(ctrl("X"))).clicked() {
+            ctx.copy_text(selected.clone());
+            replace_chars(text, selection.clone(), "");
+            cursor = Some(CCursorRange::one(CCursor::new(selection.start)));
+        }
+        if ui.add_enabled(!selected.is_empty(), Button::new("Copy").shortcut_text(ctrl("C"))).clicked() {
+            ctx.copy_text(selected);
+        }
+        if ui.add(Button::new("Paste").shortcut_text(ctrl("V"))).clicked() {
+            match clipboard_text() {
+                Some(pasted) => {
+                    replace_chars(text, selection.clone(), &pasted);
+                    cursor = Some(CCursorRange::one(CCursor::new(selection.start + pasted.chars().count())));
+                }
+                None => picture = true,
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(!text.is_empty(), Button::new("Select All").shortcut_text(ctrl("A"))).clicked() {
+            cursor = Some(CCursorRange::select_all_str(text));
+        }
+        if let Some(cursor) = cursor {
+            state.cursor.set_char_range(Some(cursor));
+            state.store(&ctx, id);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
+    });
+    picture
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()).ok().filter(|t| !t.is_empty())
+}
+
+/// Replaces the characters (not bytes) in `range` with `with`.
+fn replace_chars(text: &mut String, range: std::ops::Range<usize>, with: &str) {
+    let byte = |n: usize| text.char_indices().nth(n).map(|(i, _)| i).unwrap_or(text.len());
+    let (start, end) = (byte(range.start), byte(range.end));
+    text.replace_range(start..end, with);
+}
+
+pub fn message_link(guild: Option<Id>, channel: Id, message: Id) -> String {
+    let guild = guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into());
+    format!("https://discord.com/channels/{guild}/{channel}/{message}")
+}
+
+/// The menu of a message; `viewer` opens a picture large.
+pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Option<Id>, viewer: &mut Option<Viewer>) {
+    let id = target_id(message.id);
+    let ctx = &response.ctx;
+    if response.container_secondary_clicked() {
+        // A right-click on the message itself: forget a picture or link from an earlier menu.
+        let frame = ctx.cumulative_frame_nr();
+        if ctx.data(|data| data.get_temp::<(Target, u64)>(id)).is_some_and(|(_, at)| at != frame) {
+            ctx.data_mut(|data| data.remove::<(Target, u64)>(id));
+        }
+    }
+    let target = ctx.data(|data| data.get_temp::<(Target, u64)>(id)).map(|(target, _)| target);
+    response.container_context_menu(|ui| {
+        ui.set_min_width(190.0);
+        if let Some(Target::User(user, anchor)) = &target {
+            // A right-click on the author: the person's menu, as in Discord.
+            crate::ui::profile::items(ui, user, guild, me, *anchor);
+            return;
+        }
+        match &target {
+            Some(Target::Picture(picture)) => {
+                if ui.button("Open Image").clicked() {
+                    *viewer = Some(picture.clone());
+                }
+                picture_items(ui, picture);
+                ui.separator();
+            }
+            Some(Target::Link(url)) => {
+                if ui.button("Copy Link").clicked() {
+                    ui.ctx().copy_text(url.clone());
+                }
+                if ui.button("Open Link").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                ui.separator();
+            }
+            Some(Target::User(..)) | None => {}
+        }
+        if ui.add_enabled(!message.content.is_empty(), Button::new("Copy Text")).clicked() {
+            ui.ctx().copy_text(message.content.clone());
+        }
+        if ui.button("Copy Message Link").clicked() {
+            ui.ctx().copy_text(message_link(guild, message.channel_id, message.id));
+        }
+        ui.separator();
+        if ui.button("Copy Username").clicked() {
+            ui.ctx().copy_text(message.author.username.clone());
+        }
+        if ui.button("Copy User ID").clicked() {
+            ui.ctx().copy_text(message.author.id.to_string());
+        }
+        if ui.button("Copy Message ID").clicked() {
+            ui.ctx().copy_text(message.id.to_string());
+        }
+    });
+}
+
+/// Copy Image, Save Image, Copy Link and Open Link for a picture.
+pub fn picture_items(ui: &mut Ui, picture: &Viewer) {
+    if ui.button("Copy Image").clicked() {
+        copy_picture(ui.ctx(), picture);
+    }
+    if ui.button("Save Image").clicked() {
+        save_picture(ui.ctx(), picture);
+    }
+    if ui.button("Copy Link").clicked() {
+        ui.ctx().copy_text(picture.link.clone());
+    }
+    if ui.button("Open in Browser").clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(&picture.link));
+    }
+}
+
+/// Puts the picture's pixels on the clipboard (the first frame of an animation), from the bytes
+/// already downloaded for the chat.
+fn copy_picture(ctx: &egui::Context, picture: &Viewer) {
+    let Ok(egui::load::BytesPoll::Ready { bytes, .. }) = ctx.try_load_bytes(&picture.uri) else { return };
+    let Ok(image) = image::load_from_memory(&bytes) else { return };
+    let image = image.to_rgba8();
+    let data = arboard::ImageData {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        bytes: std::borrow::Cow::Owned(image.into_raw()),
+    };
+    let _ = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(data));
+}
+
+/// Asks where to save the picture's file, as downloaded.
+fn save_picture(ctx: &egui::Context, picture: &Viewer) {
+    let Ok(egui::load::BytesPoll::Ready { bytes, mime, .. }) = ctx.try_load_bytes(&picture.uri) else { return };
+    let extension = match mime.as_deref() {
+        Some("image/gif") => "gif",
+        Some("image/webp") => "webp",
+        Some("image/jpeg") => "jpg",
+        _ => "png",
+    };
+    let name = picture
+        .link
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .map(|name| if name.contains('.') { name.to_owned() } else { format!("{name}.{extension}") })
+        .unwrap_or_else(|| format!("image.{extension}"));
+    let bytes = bytes.to_vec();
+    std::thread::spawn(move || {
+        if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() {
+            let _ = std::fs::write(path, bytes);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::menus::*;
+
+    #[test]
+    fn replaces_characters_not_bytes() {
+        let mut text = "héllo wörld".to_owned();
+        replace_chars(&mut text, 1..5, "ey");
+        assert_eq!(text, "hey wörld");
+        replace_chars(&mut text, 9..9, "!");
+        assert_eq!(text, "hey wörld!");
+    }
+
+    #[test]
+    fn message_links_use_me_for_direct_messages() {
+        assert_eq!(message_link(None, Id(2), Id(3)), "https://discord.com/channels/@me/2/3");
+        assert_eq!(message_link(Some(Id(1)), Id(2), Id(3)), "https://discord.com/channels/1/2/3");
+    }
+}
