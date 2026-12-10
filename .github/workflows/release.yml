@@ -25,6 +25,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # .cargo/config.toml pins the Visual Studio 2022 generator for local builds; the runner may
+      # have another Visual Studio, so use the generator of the one installed (Opus builds with CMake).
+      - name: Pick the CMake generator
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $major = (& $vswhere -latest -products * -property installationVersion).Split('.')[0]
+          $generator = switch ($major) { "17" { "Visual Studio 17 2022" } "18" { "Visual Studio 18 2026" } default { throw "Unknown Visual Studio $major" } }
+          cmake --version
+          "Using $generator"
+          "CMAKE_GENERATOR=$generator" >> $env:GITHUB_ENV
+
       - name: Tests
         run: cargo test --locked
 
