@@ -219,6 +219,27 @@ impl Store {
         self.logs.entry(channel).or_default()
     }
 
+    /// Keeps a channel's newest `keep` messages; older pages load again when scrolled to.
+    pub fn trim_log(&mut self, channel: Id, keep: usize) {
+        // A page on its way would leave a gap.
+        if let Some(log) = self.logs.get_mut(&channel).filter(|log| !log.loading) {
+            while log.messages.len() > keep {
+                log.messages.pop_first();
+                log.reached_start = false;
+            }
+        }
+    }
+
+    /// Drops a channel's messages unless something is being sent or loaded there; `true` when
+    /// they were dropped.
+    pub fn forget_log(&mut self, channel: Id) -> bool {
+        let idle = self.logs.get(&channel).is_some_and(|log| log.pending.is_empty() && !log.loading);
+        if idle {
+            self.logs.remove(&channel);
+        }
+        idle
+    }
+
     // ---- READY and guild data -------------------------------------------------------------
 
     pub fn apply_ready(&mut self, ready: Ready) {
@@ -1141,5 +1162,42 @@ mod tests {
         assert!(store.is_unread(&c));
         store.mark_read(Id(30), Id(50));
         assert!(!store.is_unread(&c));
+    }
+
+    fn log_of(store: &mut Store, channel: u64, count: u64) {
+        let log = store.log(Id(channel));
+        log.reached_start = true;
+        for id in 1..=count {
+            log.messages.insert(Id(id), Message { id: Id(id), ..Default::default() });
+        }
+    }
+
+    #[test]
+    fn a_channel_left_keeps_its_newest_messages() {
+        let mut store = Store::default();
+        log_of(&mut store, 1, 120);
+        store.trim_log(Id(1), 50);
+        let log = &store.logs[&Id(1)];
+        assert_eq!(log.messages.len(), 50);
+        assert_eq!(log.messages.keys().next(), Some(&Id(71)));
+        assert!(!log.reached_start, "older pages can load again");
+
+        log_of(&mut store, 2, 120);
+        store.log(Id(2)).loading = true;
+        store.trim_log(Id(2), 50);
+        assert_eq!(store.logs[&Id(2)].messages.len(), 120, "an older page on its way would leave a gap");
+    }
+
+    #[test]
+    fn old_channels_forget_their_messages_unless_busy() {
+        let mut store = Store::default();
+        log_of(&mut store, 1, 10);
+        assert!(store.forget_log(Id(1)));
+        assert!(!store.logs.contains_key(&Id(1)));
+
+        log_of(&mut store, 2, 10);
+        store.log(Id(2)).pending.push(Pending { nonce: "1".into(), content: "hi".into(), error: None, files: Vec::new(), progress: None });
+        assert!(!store.forget_log(Id(2)), "a message being sent stays");
+        assert!(!store.forget_log(Id(3)), "nothing to forget");
     }
 }

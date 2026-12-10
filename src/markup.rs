@@ -362,8 +362,8 @@ fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: 
                 }
                 Inline::Emoji { url, name } => {
                     let side = if jumbo { 48.0 } else { 22.0 };
-                    ui.add(egui::Image::from_uri(url.clone()).fit_to_exact_size(egui::vec2(side, side)))
-                        .on_hover_text(name);
+                    let image = egui::Image::from_uri(url.clone());
+                    crate::ui::sized_picture(ui, image, egui::vec2(side, side), egui::Sense::hover()).on_hover_text(name);
                 }
                 Inline::Newline => ui.end_row(),
             }

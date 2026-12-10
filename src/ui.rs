@@ -1,5 +1,7 @@
 //! Drawing: the login screen, the server rail, the channel sidebar and the chat.
 
+use std::collections::HashMap;
+
 use chrono::{Datelike, Local, TimeZone};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -85,6 +87,21 @@ fn badge(ui: &Ui, center: Pos2, count: u32) {
     let rect = Rect::from_center_size(center, vec2(width, 16.0));
     ui.painter().rect(rect, 8.0, theme::RED, Stroke::new(3.0, theme::RAIL), egui::StrokeKind::Outside);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(11.0), Color32::WHITE);
+}
+
+/// A picture of a fixed size that is loaded only while on screen: pictures scrolled out of view
+/// are not downloaded, decoded, kept on the graphics card or animated.
+pub fn sized_picture(ui: &mut Ui, image: egui::Image<'_>, size: Vec2, sense: Sense) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    paint_visible(ui, image, rect);
+    response
+}
+
+/// Paints the picture in `rect` when that is on screen (see `sized_picture`).
+pub fn paint_visible(ui: &Ui, image: egui::Image<'_>, rect: Rect) {
+    if ui.is_rect_visible(rect) {
+        image.paint_at(ui, rect);
+    }
 }
 
 /// The app mark. Animating keeps the window repainting at the GIF's frame rate, so the rail shows
@@ -1245,6 +1262,15 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
             }
 
             let guild = guild.and_then(|g| store.guild(g));
+            let heights_id = egui::Id::unique("message-heights");
+            let mut heights = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Heights>(heights_id)));
+            let width = ui.available_width();
+            if heights.channel != channel || heights.width != width {
+                heights = Heights { channel, width, rows: HashMap::new() };
+            }
+            // A screen above and below what shows is drawn, so scrolling finds it ready.
+            let clip = ui.clip_rect();
+            let near = egui::Rangef::new(clip.top() - clip.height(), clip.bottom() + clip.height());
             let mut previous: Option<&Message> = None;
             for message in log.messages.values() {
                 if let Some(day) = day_of(message.id)
@@ -1259,9 +1285,17 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                         && is_regular(p)
                         && is_regular(message)
                 });
-                message_view(ui, store, guild, message, grouped, viewer);
+                let top = ui.cursor().top();
+                match heights.rows.get(&message.id) {
+                    Some(&height) if !near.intersects(egui::Rangef::new(top, top + height)) => ui.add_space(height),
+                    _ => {
+                        message_view(ui, store, guild, message, grouped, viewer);
+                        heights.rows.insert(message.id, ui.cursor().top() - top);
+                    }
+                }
                 previous = Some(message);
             }
+            ui.data_mut(|d| d.insert_temp(heights_id, heights));
             for pending in &log.pending {
                 let me = store.me.clone().unwrap_or_default();
                 let fake = Message { author: me, content: pending.content.clone(), id: Id::now(), ..Default::default() };
@@ -1297,6 +1331,15 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
         }
         None => {}
     }
+}
+
+/// The measured height of each message of the open channel: those far from the screen take
+/// their space without being laid out every frame.
+#[derive(Clone, Default)]
+struct Heights {
+    channel: Id,
+    width: f32,
+    rows: HashMap<Id, f32>,
 }
 
 fn is_regular(message: &Message) -> bool {
@@ -1483,7 +1526,7 @@ fn message_body(
     }
     if !grouped {
         let face = Rect::from_min_size(pos2(top.x + 16.0, top.y + 2.0 + if message.referenced_message.is_some() { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
-        egui::Image::from_uri(message.author.avatar_url(80)).corner_radius(20.0).show_loading_spinner(false).paint_at(ui, face);
+        paint_visible(ui, egui::Image::from_uri(message.author.avatar_url(80)).corner_radius(20.0).show_loading_spinner(false), face);
         let response = ui.interact(face, egui::Id::unique(("author-face", message.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         author_click(ui, &response, message, guild);
     } else if hovered
@@ -1523,12 +1566,8 @@ fn reply_line(ui: &mut Ui, store: &Store, guild: Option<&Guild>, reply: &Message
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("↱").size(14.0).color(theme::FAINT));
-        ui.add(
-            egui::Image::from_uri(reply.author.avatar_url(32))
-                .fit_to_exact_size(vec2(16.0, 16.0))
-                .corner_radius(8.0)
-                .show_loading_spinner(false),
-        );
+        let face = egui::Image::from_uri(reply.author.avatar_url(32)).corner_radius(8.0).show_loading_spinner(false);
+        sized_picture(ui, face, vec2(16.0, 16.0), Sense::hover());
         let color = if guild.is_some() { author_color(store, guild, reply) } else { theme::MUTED };
         ui.label(RichText::new(format!("@{}", author_name(store, guild, reply))).font(theme::bold(13.0)).color(color));
         let snippet: String = reply.content.lines().next().unwrap_or("Click to see attachment").chars().take(120).collect();
@@ -1549,7 +1588,7 @@ fn resized(url: &str, size: Vec2) -> String {
 
 /// A picture in a message: clicking opens it large, right-clicking offers to copy or save it.
 fn picture(ui: &mut Ui, message: Id, uri: String, size: Vec2, corner: f32, open: impl Fn() -> Viewer, viewer: &mut Option<Viewer>) {
-    let response = ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).corner_radius(corner).sense(Sense::click()));
+    let response = sized_picture(ui, egui::Image::from_uri(uri).corner_radius(corner), size, Sense::click());
     if response.secondary_clicked() {
         menus::set_target(ui, message, menus::Target::Picture(open()));
     }
@@ -1649,7 +1688,7 @@ fn sticker_view(ui: &mut Ui, sticker: &StickerItem) {
         ui.label(RichText::new(format!("[sticker: {}]", sticker.name)).color(theme::MUTED));
         return;
     };
-    ui.add(egui::Image::from_uri(url).fit_to_exact_size(vec2(160.0, 160.0))).on_hover_text(&sticker.name);
+    sized_picture(ui, egui::Image::from_uri(url), vec2(160.0, 160.0), Sense::hover()).on_hover_text(&sticker.name);
 }
 
 fn reactions_view(ui: &mut Ui, reactions: &[Reaction]) {
@@ -1667,7 +1706,7 @@ fn reactions_view(ui: &mut Ui, reactions: &[Reaction]) {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     match crate::media::emoji(&reaction.emoji) {
                         Some(url) => {
-                            ui.add(egui::Image::from_uri(url).fit_to_exact_size(vec2(16.0, 16.0)));
+                            sized_picture(ui, egui::Image::from_uri(url), vec2(16.0, 16.0), Sense::hover());
                         }
                         None => {
                             ui.label(RichText::new(reaction.emoji.name.clone().unwrap_or_default()).size(15.0));

@@ -1,7 +1,7 @@
 //! The application state between frames: the store, what is on screen, and the event pump that
 //! applies network events before each frame.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +48,10 @@ pub enum QrState {
     Captcha,
     Failed(String),
 }
+
+/// How many of the channels opened lately keep their messages in memory (as many as the snapshot
+/// saves).
+const KEEP_LOGS: usize = 12;
 
 /// The account's own call, as this client sees it.
 #[derive(Clone, Debug)]
@@ -144,6 +148,12 @@ pub struct App {
     pub tray: Option<Tray>,
     /// Hide the window on the first frame (started by Windows at sign-in).
     pub start_hidden: bool,
+    /// When to hand unused memory back to Windows after hiding in the notification area.
+    trim_at: Option<Instant>,
+    /// Since when the window is in the background, and whether its unused memory went back to
+    /// Windows since.
+    away_since: Option<Instant>,
+    away_trimmed: bool,
     /// The window is closing for real (tray menu, `--bench`, `--screenshot`).
     quitting: bool,
     pub viewer: Option<Viewer>,
@@ -161,6 +171,8 @@ pub struct App {
     last_typing: Option<(Id, Instant)>,
     /// The channel whose latest page was requested in this run.
     opened: HashSet<Id>,
+    /// Channels opened lately, the latest first: their messages stay in memory.
+    recent: VecDeque<Id>,
     save_after: Option<Instant>,
 }
 
@@ -182,6 +194,9 @@ impl App {
             audio_devices: None,
             tray: None,
             start_hidden: false,
+            trim_at: None,
+            away_since: None,
+            away_trimmed: false,
             quitting: false,
             viewer: None,
             profile: None,
@@ -221,6 +236,7 @@ impl App {
             bench_done: false,
             last_typing: None,
             opened: HashSet::new(),
+            recent: VecDeque::new(),
             save_after: None,
         }
     }
@@ -630,6 +646,29 @@ impl App {
         use egui::ViewportCommand;
         if std::mem::take(&mut self.start_hidden) {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.release_memory(ctx);
+        }
+        if self.trim_at.is_some_and(|at| Instant::now() >= at) {
+            self.trim_at = None;
+            trim_working_set();
+        }
+        // A while in the background (a game in front, say), the memory not in use goes back to
+        // Windows too. Not in a call or a stream: their audio and video keep running.
+        let away = !ctx.input(|i| i.focused) && self.call.is_none() && self.streaming.is_none();
+        match self.away_since {
+            _ if !away => {
+                self.away_since = None;
+                self.away_trimmed = false;
+            }
+            None => {
+                self.away_since = Some(Instant::now());
+                ctx.request_repaint_after(TRIM_AWAY);
+            }
+            Some(since) if since.elapsed() >= TRIM_AWAY && !self.away_trimmed => {
+                self.away_trimmed = true;
+                trim_working_set();
+            }
+            Some(_) => {}
         }
         while let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
             match action {
@@ -646,7 +685,18 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.save_snapshot();
+            self.release_memory(ctx);
         }
+    }
+
+    /// Hidden in the notification area nothing is drawn: every picture leaves memory (they come
+    /// back from the disk cache when the window shows), and a moment later, once the textures
+    /// are gone, the memory left unused goes back to Windows.
+    fn release_memory(&mut self, ctx: &egui::Context) {
+        ctx.forget_all_images();
+        self.preview_texture = None;
+        self.trim_at = Some(Instant::now() + Duration::from_secs(3));
+        ctx.request_repaint_after(Duration::from_secs(3));
     }
 
     pub fn quit(&mut self, ctx: &egui::Context) {
@@ -738,6 +788,7 @@ impl App {
             return;
         }
         self.last_channels.insert(self.view.guild().unwrap_or(Id(0)), channel);
+        self.remember(channel);
         self.focus_composer = true;
         if self.auth != Auth::LoggedIn || self.connection != Connection::Online {
             return;
@@ -749,6 +800,22 @@ impl App {
             self.acknowledge(channel, last);
         }
         self.schedule_save(Duration::from_secs(3));
+    }
+
+    /// Keeps the messages of the channels opened lately; those of older ones leave memory and
+    /// load again when opened. The channel left keeps only its latest page.
+    fn remember(&mut self, channel: Id) {
+        if let Some(left) = self.recent.front().copied().filter(|c| *c != channel) {
+            self.store.trim_log(left, PAGE as usize);
+        }
+        self.recent.retain(|c| *c != channel);
+        self.recent.push_front(channel);
+        while self.recent.len() > KEEP_LOGS {
+            let Some(old) = self.recent.pop_back() else { break };
+            if self.store.forget_log(old) {
+                self.opened.remove(&old);
+            }
+        }
     }
 
     pub fn load_older(&mut self, channel: Id) {
@@ -898,6 +965,21 @@ impl App {
         self.auth = Auth::LoggedIn;
         self.connection = Connection::Online;
         self.timings.ready = Some(self.started.elapsed());
+    }
+}
+
+/// How long the window stays in the background before its unused memory goes back to Windows.
+const TRIM_AWAY: Duration = Duration::from_secs(30);
+
+/// Lets Windows take back the pages the process is not using; they come back on demand. Windows
+/// does the same for minimized windows, but not for hidden or background ones.
+fn trim_working_set() {
+    #[cfg(windows)]
+    // SAFETY: the pseudo-handle of the current process is always valid; (-1, -1) only asks
+    // Windows to trim, it changes no limits.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
