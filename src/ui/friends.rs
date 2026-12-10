@@ -35,6 +35,8 @@ pub struct Page {
 pub enum Confirm {
     RemoveFriend { user: Id, name: String },
     RemoveFromGroup { channel: Id, user: Id, name: String },
+    Block { user: Id, name: String },
+    LeaveServer { guild: Id, name: String },
 }
 
 /// Adding friends to a group: what is typed in the search, and who is ticked.
@@ -318,6 +320,16 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
             format!("{name} will leave the group. They can be added back later."),
             "Remove From Group",
         ),
+        Confirm::Block { name, .. } => (
+            format!("Block '{name}'"),
+            format!("{name} won't be able to message you, and their messages will be hidden. Blocking also removes them from your friends."),
+            "Block",
+        ),
+        Confirm::LeaveServer { name, .. } => (
+            format!("Leave '{name}'"),
+            format!("Are you sure you want to leave {name}? You won't be able to rejoin it unless you are invited again."),
+            "Leave Server",
+        ),
     };
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::unique("confirm-removal")).show(ctx, |ui| {
@@ -343,6 +355,8 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         app.send(match confirm {
             Confirm::RemoveFriend { user, .. } => Command::Unfriend(user),
             Confirm::RemoveFromGroup { channel, user, .. } => Command::RemoveFromGroup { channel, user },
+            Confirm::Block { user, .. } => Command::Block(user),
+            Confirm::LeaveServer { guild, .. } => Command::LeaveGuild(guild),
         });
     }
 }

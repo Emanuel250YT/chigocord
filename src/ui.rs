@@ -18,6 +18,8 @@ use crate::theme;
 
 mod call;
 pub mod friends;
+pub mod reactions;
+pub mod servers;
 mod members;
 mod menus;
 pub mod profile;
@@ -52,9 +54,13 @@ impl eframe::App for App {
             let ctx = ui.ctx().clone();
             friends::confirm_dialog(self, &ctx);
             friends::group_picker(self, &ctx);
+            servers::join_dialog(self, &ctx);
             call::incoming_call(self, &ctx);
+            reactions::apply(self, &ctx);
+            reactions::picker(self, &ctx);
             profile::apply(self, &ctx);
             profile::card(self, &ctx);
+            profile::full_profile(self, &ctx);
             viewer::show(self, &ctx);
             settings::show(self, &ctx);
             share::picker(self, &ctx);
@@ -450,6 +456,9 @@ fn rail(app: &mut App, ui: &mut Ui) {
                     Entry::Folder(folder) => folder_item(ui, &app.store, &app.view, folder, &folders, &mut actions),
                 }
             }
+            if servers::add_button(ui).clicked() {
+                actions.push(RailAction::Join);
+            }
             ui.add_space(8.0);
         });
     drag_preview(ui, app);
@@ -457,6 +466,9 @@ fn rail(app: &mut App, ui: &mut Ui) {
     for action in actions {
         match action {
             RailAction::Restart => app.restart_for_update(ui.ctx()),
+            RailAction::Join => app.join = Some(servers::JoinDialog::default()),
+            RailAction::Mute(guild, muted) => app.mute_guild(guild, muted),
+            RailAction::Leave(guild, name) => app.confirm = Some(friends::Confirm::LeaveServer { guild, name }),
             RailAction::Open(None) => app.open_home(),
             RailAction::Open(Some(guild)) => app.open_guild(guild),
             RailAction::Toggle(folder) => {
@@ -504,6 +516,9 @@ fn rail(app: &mut App, ui: &mut Ui) {
 enum RailAction {
     Open(Option<Id>),
     Restart,
+    Join,
+    Mute(Id, bool),
+    Leave(Id, String),
     Toggle(u64),
     Drop(Drag, Spot, Place),
     NewFolder(Id),
@@ -568,8 +583,21 @@ fn guild_item(
             ui.close();
         }
         ui.separator();
+        let label = if guild.muted { "Unmute Server" } else { "Mute Server" };
+        if ui.button(label).clicked() {
+            actions.push(RailAction::Mute(guild.id, !guild.muted));
+            ui.close();
+        }
+        ui.separator();
         if ui.button("Copy Server ID").clicked() {
             ui.ctx().copy_text(guild.id.to_string());
+        }
+        // The owner can't leave without handing the server over, as in Discord.
+        let owner = guild.owner_id.is_some() && guild.owner_id == store.me_id();
+        let leave = ui.add_enabled(!owner, egui::Button::new(RichText::new("Leave Server").color(theme::RED)));
+        if leave.on_disabled_hover_text("You own this server.").clicked() {
+            actions.push(RailAction::Leave(guild.id, guild.name.clone()));
+            ui.close();
         }
     });
 }
@@ -834,6 +862,7 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
     let mut join = None;
     let mut toggle = None;
     let mut mark_read = None;
+    let mut mute = None;
     let mut collapsed_category = false;
     let in_call = app.call.as_ref().map(|c| c.channel);
     for item in &guild.tree {
@@ -872,7 +901,8 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
                 } else {
                     response.on_hover_text("Forums are not supported yet")
                 };
-                channel_menu(&response, Some(guild_id), channel, unread, &mut mark_read);
+                let muted = app.store.muted_channels.contains(id);
+                channel_menu(&response, Some(guild_id), channel, unread, muted, &mut mark_read, &mut mute);
                 if response.clicked() && readable {
                     open = Some(*id);
                 }
@@ -904,14 +934,28 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
     if let Some(channel) = mark_read {
         app.mark_read(channel);
     }
+    if let Some((channel, muted)) = mute {
+        app.mute_channel(Some(guild_id), channel, muted);
+    }
 }
 
 /// Mark As Read, Copy Channel Link and Copy Channel ID.
-fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel, unread: bool, mark_read: &mut Option<Id>) {
+fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel, unread: bool, muted: bool, mark_read: &mut Option<Id>, mute: &mut Option<(Id, bool)>) {
     response.context_menu(|ui| {
         ui.set_min_width(180.0);
         if ui.add_enabled(unread, egui::Button::new("Mark As Read")).clicked() {
             *mark_read = Some(channel.id);
+        }
+        if channel.is_text() || guild.is_none() {
+            let label = match (muted, guild) {
+                (true, Some(_)) => "Unmute Channel",
+                (false, Some(_)) => "Mute Channel",
+                (true, None) => "Unmute Conversation",
+                (false, None) => "Mute Conversation",
+            };
+            if ui.button(label).clicked() {
+                *mute = Some((channel.id, !muted));
+            }
         }
         ui.separator();
         let place = guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into());
@@ -935,6 +979,7 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     let selected = app.view.channel();
     let mut open = None;
     let mut mark_read = None;
+    let mut mute = None;
     for channel in &app.store.dms {
         let name = app.store.dm_name(channel);
         let is_selected = selected == Some(channel.id);
@@ -961,7 +1006,8 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
                 members::status_mark(ui, face.right_bottom() - vec2(4.0, 4.0), 5.0, status, background);
             }
         }
-        channel_menu(&response, None, channel, unread, &mut mark_read);
+        let muted = app.store.muted_channels.contains(&channel.id);
+        channel_menu(&response, None, channel, unread, muted, &mut mark_read, &mut mute);
         let color = if is_selected || unread || response.hovered() { theme::BRIGHT } else { theme::MUTED };
         let font = if unread { theme::bold(15.0) } else { FontId::proportional(15.0) };
         paint_text(ui, pos2(row.left() + 50.0, row.center().y), &name, font, color, row.width() - 60.0);
@@ -977,6 +1023,9 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     }
     if let Some(channel) = mark_read {
         app.mark_read(channel);
+    }
+    if let Some((channel, muted)) = mute {
+        app.mute_channel(None, channel, muted);
     }
 }
 
@@ -1514,6 +1563,9 @@ fn author_click(ui: &Ui, response: &egui::Response, message: &Message, guild: Op
 
 fn message_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool, viewer: &mut Option<Viewer>) {
     let response = message_body(ui, store, guild, message, grouped, theme::TEXT, viewer);
+    if ui.rect_contains_pointer(response.rect) {
+        reactions::hover_button(ui, response.rect, message);
+    }
     menus::message(&response, message, guild.map(|g| g.id), store.me_id(), viewer);
 }
 
@@ -1582,7 +1634,7 @@ fn message_body(
             sticker_view(ui, sticker);
         }
         if !message.reactions.is_empty() {
-            reactions_view(ui, &message.reactions);
+            reactions::strip(ui, message);
         }
     });
     let body = response.response.rect;
@@ -1758,31 +1810,3 @@ fn sticker_view(ui: &mut Ui, sticker: &StickerItem) {
     sized_picture(ui, egui::Image::from_uri(url), vec2(160.0, 160.0), Sense::hover()).on_hover_text(&sticker.name);
 }
 
-fn reactions_view(ui: &mut Ui, reactions: &[Reaction]) {
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        for reaction in reactions {
-            let (bg, border) = if reaction.me {
-                (theme::ACCENT.gamma_multiply(0.15), theme::ACCENT)
-            } else {
-                (theme::EMBED, theme::EMBED)
-            };
-            fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(8.0).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    match crate::media::emoji(&reaction.emoji) {
-                        Some(url) => {
-                            sized_picture(ui, egui::Image::from_uri(url), vec2(16.0, 16.0), Sense::hover());
-                        }
-                        None => {
-                            ui.label(RichText::new(reaction.emoji.name.clone().unwrap_or_default()).size(15.0));
-                        }
-                    }
-                    let color = if reaction.me { theme::ACCENT } else { theme::MUTED };
-                    ui.label(RichText::new(reaction.count.to_string()).font(theme::bold(13.0)).color(color));
-                });
-            });
-        }
-    });
-}

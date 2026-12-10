@@ -2,10 +2,11 @@
 //! copy and open actions Discord offers on messages, pictures, links, people, channels and servers.
 
 use egui::text::{CCursor, CCursorRange};
-use egui::{Button, Response, TextEdit, Ui};
+use egui::{Button, Response, RichText, TextEdit, Ui};
 
 use crate::app::Viewer;
-use crate::discord::model::{Id, Message, User};
+use crate::discord::model::{Emoji, Id, Message, User};
+use crate::ui::reactions::{self, Request};
 
 /// What was right-clicked inside a message, kept while its menu is open.
 #[derive(Clone, Debug)]
@@ -89,6 +90,8 @@ pub fn message_link(guild: Option<Id>, channel: Id, message: Id) -> String {
     format!("https://discord.com/channels/{guild}/{channel}/{message}")
 }
 
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😭", "🔥"];
+
 /// The menu of a message; `viewer` opens a picture large.
 pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Option<Id>, viewer: &mut Option<Viewer>) {
     let id = target_id(message.id);
@@ -127,6 +130,24 @@ pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Op
             }
             Some(Target::User(..)) | None => {}
         }
+        // Quick reactions, then the picker, as at the top of Discord's menu.
+        ui.horizontal(|ui| {
+            for glyph in QUICK_REACTIONS {
+                let reacted = message.reactions.iter().any(|r| r.me && r.emoji.id.is_none() && r.emoji.name.as_deref() == Some(glyph));
+                let button = ui.add(Button::new(RichText::new(glyph).size(20.0)).frame(false).selected(reacted));
+                if button.clicked() {
+                    let emoji = Emoji { id: None, name: Some(glyph.to_owned()), animated: false };
+                    reactions::request(ui.ctx(), Request::Toggle { channel: message.channel_id, message: message.id, emoji, add: !reacted });
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Add Reaction").clicked() {
+            let at = ui.ctx().pointer_latest_pos().unwrap_or(response.rect.center());
+            reactions::request(ui.ctx(), Request::Pick { channel: message.channel_id, message: message.id, at });
+            ui.close();
+        }
+        ui.separator();
         if ui.add_enabled(!message.content.is_empty(), Button::new("Copy Text")).clicked() {
             ui.ctx().copy_text(message.content.clone());
         }

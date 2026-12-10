@@ -1,6 +1,6 @@
 //! The app's own options, kept in `settings.json`, and starting with Windows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +36,9 @@ pub struct Settings {
     pub auto_gain: bool,
     /// How loud each person plays in calls, by user id (1.0 when missing).
     pub user_volumes: BTreeMap<u64, f32>,
-    /// New versions are looked for on GitHub at start and installed when the person agrees.
+    /// People muted in calls (heard by no one else's choice but this account's).
+    pub muted_users: BTreeSet<u64>,
+    /// New versions are downloaded from GitHub and installed for the next start.
     pub check_updates: bool,
 }
 
@@ -48,7 +50,13 @@ impl Settings {
             sensitivity: self.input_sensitivity,
             noise_suppression: self.noise_suppression,
             auto_gain: self.auto_gain,
-            volumes: self.user_volumes.clone(),
+            // A muted person plays at no volume; their volume comes back on unmuting.
+            volumes: self
+                .user_volumes
+                .iter()
+                .map(|(user, volume)| (*user, *volume))
+                .chain(self.muted_users.iter().map(|user| (*user, 0.0)))
+                .collect(),
         }
     }
 }
@@ -67,6 +75,7 @@ impl Default for Settings {
             noise_suppression: true,
             auto_gain: true,
             user_volumes: BTreeMap::new(),
+            muted_users: BTreeSet::new(),
             check_updates: true,
         }
     }

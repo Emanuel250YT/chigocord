@@ -286,6 +286,8 @@ pub struct RawGuild {
     pub voice_states: Vec<VoiceState>,
     #[serde(default, deserialize_with = "nd")]
     pub presences: Vec<Presence>,
+    #[serde(default, deserialize_with = "nd")]
+    pub emojis: Vec<Emoji>,
 }
 
 /// Who is in which voice channel or call, and how.
@@ -460,6 +462,125 @@ pub struct Ready {
     pub user_settings: Option<LegacyUserSettings>,
     #[serde(default, deserialize_with = "nd")]
     pub relationships: Vec<Relationship>,
+}
+
+/// What `GET /users/{id}/profile` says about someone beyond their user: banner, about me,
+/// pronouns, mutual servers and friends, connections.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UserProfile {
+    #[serde(default, deserialize_with = "nd")]
+    pub user: ProfileDetails,
+    #[serde(default)]
+    pub user_profile: Option<ProfileDetails>,
+    /// The server profile (nickname-level overrides) in the server the card opened from.
+    #[serde(default)]
+    pub guild_member_profile: Option<ProfileDetails>,
+    #[serde(default)]
+    pub guild_member: Option<ProfileMember>,
+    #[serde(default, deserialize_with = "nd")]
+    pub mutual_guilds: Vec<MutualGuild>,
+    #[serde(default, deserialize_with = "nd")]
+    pub mutual_friends: Vec<User>,
+    #[serde(default, deserialize_with = "nd")]
+    pub connected_accounts: Vec<ConnectedAccount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileDetails {
+    #[serde(default)]
+    pub banner: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<u32>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub pronouns: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileMember {
+    #[serde(default)]
+    pub joined_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MutualGuild {
+    pub id: Id,
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ConnectedAccount {
+    #[serde(rename = "type", default, deserialize_with = "nd")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub verified: bool,
+}
+
+impl UserProfile {
+    /// The banner picture, the server one first.
+    pub fn banner_url(&self, user: Id, size: u32) -> Option<String> {
+        let details = [self.guild_member_profile.as_ref(), self.user_profile.as_ref(), Some(&self.user)];
+        let hash = details.into_iter().flatten().find_map(|d| d.banner.clone().filter(|b| !b.is_empty()))?;
+        // Animated banners ("a_" hashes) as their still frame, to keep memory low.
+        Some(format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size={size}"))
+    }
+
+    pub fn accent_color(&self) -> Option<u32> {
+        [self.guild_member_profile.as_ref(), self.user_profile.as_ref(), Some(&self.user)].into_iter().flatten().find_map(|d| d.accent_color)
+    }
+
+    pub fn bio(&self) -> Option<&str> {
+        [self.guild_member_profile.as_ref(), self.user_profile.as_ref(), Some(&self.user)]
+            .into_iter()
+            .flatten()
+            .find_map(|d| d.bio.as_deref().filter(|b| !b.trim().is_empty()))
+    }
+
+    pub fn pronouns(&self) -> Option<&str> {
+        [self.guild_member_profile.as_ref(), self.user_profile.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|d| d.pronouns.as_deref().filter(|p| !p.trim().is_empty()))
+    }
+}
+
+/// An invite's preview (`GET /invites/{code}`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Invite {
+    #[serde(default, deserialize_with = "nd")]
+    pub code: String,
+    #[serde(default)]
+    pub guild: Option<InviteGuild>,
+    #[serde(default)]
+    pub channel: Option<InviteChannel>,
+    #[serde(default)]
+    pub inviter: Option<User>,
+    #[serde(default)]
+    pub approximate_member_count: Option<u64>,
+    #[serde(default)]
+    pub approximate_presence_count: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InviteGuild {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InviteChannel {
+    pub id: Id,
+    #[serde(rename = "type", default, deserialize_with = "nd")]
+    pub kind: u8,
 }
 
 /// A friend, a friend request either way, or a blocked person (READY and `RELATIONSHIP_*`).

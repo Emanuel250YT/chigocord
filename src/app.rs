@@ -167,6 +167,18 @@ pub struct App {
     pub group_picker: Option<crate::ui::friends::GroupPicker>,
     /// Checks GitHub for new versions; `None` in the demo and development builds.
     pub updater: Option<std::sync::Arc<crate::update::Updater>>,
+    /// Profiles asked for (banner, about me, mutual servers); `None` while loading or failed.
+    pub profiles: HashMap<Id, Option<Box<crate::discord::model::UserProfile>>>,
+    /// The full profile open over the window.
+    pub full_profile: Option<crate::ui::profile::FullProfile>,
+    /// Joining a server by invite, while its dialog is open.
+    pub join: Option<crate::ui::servers::JoinDialog>,
+    /// A server just joined, opened as soon as Discord sends it.
+    pub opening_guild: Option<Id>,
+    /// Picking an emoji to react with.
+    pub emoji_picker: Option<crate::ui::reactions::Picker>,
+    /// Someone to call once their direct message is opened.
+    calling: Option<Id>,
     /// The screen picker, while open.
     pub share: Option<crate::ui::share::Picker>,
     pub streaming: Option<Streaming>,
@@ -214,6 +226,12 @@ impl App {
             confirm: None,
             group_picker: None,
             updater: None,
+            profiles: HashMap::new(),
+            full_profile: None,
+            join: None,
+            opening_guild: None,
+            emoji_picker: None,
+            calling: None,
             share: None,
             streaming: None,
             preview_texture: None,
@@ -386,8 +404,34 @@ impl App {
             Event::Notice(text) => self.notify(text),
             Event::DmOpened(channel) => {
                 let id = channel.id;
+                let call = self.calling.is_some_and(|user| channel.recipients.iter().any(|r| r.id == user));
                 self.store.channel_upsert(*channel);
                 self.open_dm(id);
+                if call {
+                    self.calling = None;
+                    self.start_call(id);
+                }
+            }
+            Event::Profile { user, result } => {
+                if let Err(error) = &result {
+                    crate::cache::debug_log(&format!("profile {user}: {error}"));
+                }
+                self.profiles.insert(user, result.ok());
+            }
+            Event::Invite { code, result } => {
+                if let Some(join) = self.join.as_mut()
+                    && join.asked.as_deref() == Some(code.as_str())
+                {
+                    join.preview = Some(result);
+                }
+            }
+            Event::Joined(guild) => {
+                self.join = None;
+                if self.store.guild(guild).is_some() {
+                    self.open_guild(guild);
+                } else {
+                    self.opening_guild = Some(guild);
+                }
             }
             Event::FilesPicked { channel, files } => self.attach(channel, files),
             Event::Voice(event) => self.voice(event),
@@ -528,6 +572,29 @@ impl App {
         self.send(Command::JoinVoice { guild, channel });
     }
 
+    /// Calls someone in their direct message, opening it first when there is none.
+    pub fn call_person(&mut self, user: Id) {
+        let existing = self
+            .store
+            .dms
+            .iter()
+            .find(|c| c.kind == crate::discord::model::channel_kind::DM && c.recipients.len() == 1 && c.recipients[0].id == user)
+            .map(|c| c.id);
+        match existing {
+            Some(channel) => {
+                self.open_dm(channel);
+                if !self.demo {
+                    self.start_call(channel);
+                }
+            }
+            None if !self.demo => {
+                self.calling = Some(user);
+                self.send(Command::OpenDm(user));
+            }
+            None => {}
+        }
+    }
+
     pub fn start_call(&mut self, channel: Id) {
         let ringing = self.store.calls.contains_key(&channel);
         // A call already going on there is joined, not rung again.
@@ -600,8 +667,13 @@ impl App {
             GatewayEvent::Typing(event) => self.store.typing_start(event),
             GatewayEvent::MessageAck(ack) => self.store.message_ack(ack),
             GatewayEvent::GuildCreate(guild) => {
+                let id = guild.id;
                 self.store.guild_create(*guild);
                 self.sync_folders(self.folders_saved);
+                if self.opening_guild == Some(id) {
+                    self.opening_guild = None;
+                    self.open_guild(id);
+                }
             }
             GatewayEvent::GuildUpdate(update) => self.store.guild_update(*update),
             GatewayEvent::GuildDelete(event) => {
@@ -637,6 +709,7 @@ impl App {
                 self.store.recipient_remove(*event);
                 self.fix_view();
             }
+            GatewayEvent::GuildSettingsUpdate(settings) => self.store.guild_settings_update(*settings),
             GatewayEvent::Stream(info) => self.stream_info(&info),
             // Taken by the session for the stream connection.
             GatewayEvent::StreamServer(_) | GatewayEvent::StreamDelete(_) => {}
@@ -895,6 +968,56 @@ impl App {
     }
 
     /// "Mark As Read" from a channel's menu: up to its latest message.
+    /// Adds or takes back the account's reaction, shown at once.
+    pub fn react(&mut self, channel: Id, message: Id, emoji: crate::discord::model::Emoji, add: bool) {
+        let Some(me) = self.store.me_id() else { return };
+        let event = crate::discord::model::ReactionEvent { user_id: me, channel_id: channel, message_id: message, emoji: emoji.clone() };
+        self.store.reaction(event, add);
+        if !self.demo {
+            self.send(Command::React { channel, message, emoji, add });
+        }
+    }
+
+    /// Mutes or unmutes a server's notifications.
+    pub fn mute_guild(&mut self, guild: Id, muted: bool) {
+        self.store.set_guild_muted(guild, muted);
+        if !self.demo {
+            self.send(Command::SetMuted { guild: Some(guild), channel: None, muted });
+        }
+    }
+
+    /// Mutes or unmutes a channel, or a direct message (`guild: None`).
+    pub fn mute_channel(&mut self, guild: Option<Id>, channel: Id, muted: bool) {
+        self.store.set_channel_muted(channel, muted);
+        if !self.demo {
+            self.send(Command::SetMuted { guild, channel: Some(channel), muted });
+        }
+    }
+
+    /// Mutes or unmutes someone in calls, for this account only.
+    pub fn mute_user(&mut self, user: Id, muted: bool) {
+        let mut settings = self.settings.clone();
+        if muted {
+            settings.muted_users.insert(user.0);
+        } else {
+            settings.muted_users.remove(&user.0);
+        }
+        self.set_settings(settings);
+    }
+
+    /// Asks for someone's profile unless it is known or on its way.
+    pub fn ask_profile(&mut self, user: Id, guild: Option<Id>) {
+        if self.demo || self.profiles.contains_key(&user) {
+            return;
+        }
+        // A handful at most; they are only for the cards opened.
+        if self.profiles.len() >= 32 {
+            self.profiles.clear();
+        }
+        self.profiles.insert(user, None);
+        self.send(Command::FetchProfile { user, guild });
+    }
+
     pub fn mark_read(&mut self, channel: Id) {
         if let Some(last) = self.store.channel(channel).and_then(|c| c.last_message_id) {
             self.acknowledge(channel, last);

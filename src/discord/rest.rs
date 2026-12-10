@@ -8,7 +8,7 @@ use reqwest::{Method, RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::discord::model::{Channel, Id, Message};
+use crate::discord::model::{Channel, Emoji, Id, Invite, Message, UserProfile};
 use crate::discord::props::{ClientProps, user_agent};
 use crate::uploads::{OutgoingFile, Progress, Source};
 
@@ -347,6 +347,77 @@ impl Rest {
         self.send(|| self.request(Method::DELETE, &path)).await.map(|_| ())
     }
 
+    /// Blocks someone.
+    pub async fn block(&self, user: Id) -> Result<(), RestError> {
+        let path = format!("/users/@me/relationships/{user}");
+        let context = context_properties("ContextMenu");
+        self.send(|| self.request(Method::PUT, &path).header("X-Context-Properties", context.as_str()).json(&json!({ "type": 2 })))
+            .await
+            .map(|_| ())
+    }
+
+    /// Adds or takes back the account's reaction on a message.
+    pub async fn react(&self, channel: Id, message: Id, emoji: &Emoji, add: bool) -> Result<(), RestError> {
+        let path = format!("/channels/{channel}/messages/{message}/reactions/{}/@me", emoji_path(emoji));
+        let method = if add { Method::PUT } else { Method::DELETE };
+        self.send(|| self.request(method.clone(), &path)).await.map(|_| ())
+    }
+
+    /// Someone's profile: banner, about me, mutual servers and friends.
+    pub async fn profile(&self, user: Id, guild: Option<Id>) -> Result<UserProfile, RestError> {
+        let mut path = format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends=true");
+        if let Some(guild) = guild {
+            path.push_str(&format!("&guild_id={guild}"));
+        }
+        let response = self.send(|| self.request(Method::GET, &path)).await?;
+        response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
+    }
+
+    /// Mutes or unmutes notifications of a server (`channel: None`) or a channel; `guild: None`
+    /// is a direct message or group.
+    pub async fn set_muted(&self, guild: Option<Id>, channel: Option<Id>, muted: bool) -> Result<(), RestError> {
+        let guild = guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into());
+        let path = format!("/users/@me/guilds/{guild}/settings");
+        // Muted until turned back on.
+        let config = if muted { json!({ "selected_time_window": -1, "end_time": null }) } else { serde_json::Value::Null };
+        let mute = json!({ "muted": muted, "mute_config": config });
+        let body = match channel {
+            Some(channel) => json!({ "channel_overrides": { channel.to_string(): mute } }),
+            None => mute,
+        };
+        self.send(|| self.request(Method::PATCH, &path).json(&body)).await.map(|_| ())
+    }
+
+    /// What an invite leads to.
+    pub async fn invite(&self, code: &str) -> Result<Invite, RestError> {
+        let path = format!("/invites/{}?with_counts=true&with_expiration=true", percent(code));
+        let response = self.send(|| self.request(Method::GET, &path)).await?;
+        response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
+    }
+
+    /// Joins the server an invite leads to; `session_id` is the gateway session's.
+    pub async fn join(&self, invite: &Invite, session_id: &str, captcha: Option<CaptchaAnswer>) -> Result<(), RestError> {
+        use base64::Engine;
+        let path = format!("/invites/{}", percent(&invite.code));
+        let context = json!({
+            "location": "Join Guild",
+            "location_guild_id": invite.guild.as_ref().map(|g| g.id.to_string()),
+            "location_channel_id": invite.channel.as_ref().map(|c| c.id.to_string()),
+            "location_channel_type": invite.channel.as_ref().map(|c| c.kind),
+        });
+        let context = base64::engine::general_purpose::STANDARD.encode(context.to_string());
+        let body = json!({ "session_id": session_id });
+        self.send(|| with_captcha(self.request(Method::POST, &path).header("X-Context-Properties", context.as_str()).json(&body), captcha.as_ref()))
+            .await
+            .map(|_| ())
+    }
+
+    /// Leaves a server.
+    pub async fn leave_guild(&self, guild: Id) -> Result<(), RestError> {
+        let path = format!("/users/@me/guilds/{guild}");
+        self.send(|| self.request(Method::DELETE, &path).json(&json!({ "lurking": false }))).await.map(|_| ())
+    }
+
     /// Trades a remote-auth ticket for the encrypted token (the QR login's last step).
     pub async fn remote_auth_login(&self, ticket: &str, captcha: Option<&CaptchaAnswer>) -> Result<String, RestError> {
         #[derive(Deserialize)]
@@ -363,6 +434,22 @@ impl Rest {
 }
 
 /// Where in the client an action started, as discord.com tells Discord with friend requests.
+/// An emoji in a reaction's path: `name:id` for a custom one, the characters for the others.
+fn emoji_path(emoji: &Emoji) -> String {
+    let name = emoji.name.as_deref().unwrap_or("_");
+    match emoji.id {
+        Some(id) => format!("{}:{id}", percent(name)),
+        None => percent(name),
+    }
+}
+
+/// Percent-encodes everything but unreserved URL characters.
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
 fn context_properties(location: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(json!({ "location": location }).to_string())
@@ -380,4 +467,18 @@ fn with_captcha(mut request: RequestBuilder, captcha: Option<&CaptchaAnswer>) ->
         }
     }
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::discord::model::{Emoji, Id};
+    use crate::discord::rest::{emoji_path, percent};
+
+    #[test]
+    fn reaction_paths_are_encoded() {
+        assert_eq!(emoji_path(&Emoji { id: None, name: Some("👍".into()), animated: false }), "%F0%9F%91%8D");
+        assert_eq!(emoji_path(&Emoji { id: Some(Id(42)), name: Some("ferris".into()), animated: false }), "ferris:42");
+        assert_eq!(percent("rust-lang_2.0~"), "rust-lang_2.0~");
+        assert_eq!(percent("a/b?c"), "a%2Fb%3Fc");
+    }
 }

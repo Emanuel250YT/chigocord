@@ -49,6 +49,35 @@ pub fn call() -> crate::app::Call {
     }
 }
 
+/// A made-up profile for the demo's profile screens.
+pub fn profile(store: &Store, user: Id) -> UserProfile {
+    let mutual_friends = store.people.values().filter(|u| u.id != user && !u.bot).take(2).cloned().collect();
+    UserProfile {
+        user: ProfileDetails {
+            accent_color: Some(0x3ba55c),
+            bio: Some("Rust, synths and too many tabs open.\nBuilding small tools that start fast.".into()),
+            ..Default::default()
+        },
+        user_profile: Some(ProfileDetails { pronouns: Some("she/her".into()), ..Default::default() }),
+        mutual_guilds: vec![MutualGuild { id: Id(10), nick: None }, MutualGuild { id: Id(20), nick: Some("ana.design".into()) }],
+        mutual_friends,
+        connected_accounts: vec![ConnectedAccount { kind: "github".into(), name: "ana-codes".into(), verified: true }],
+        ..Default::default()
+    }
+}
+
+/// A made-up invite for `--demo-join`.
+pub fn invite(store: &Store) -> Invite {
+    Invite {
+        code: "night-shift".into(),
+        guild: Some(InviteGuild { id: Id(99), name: "Night Shift Devs".into(), icon: None, description: Some("Late-night pair programming and code reviews.".into()) }),
+        channel: Some(InviteChannel { id: Id(991), kind: channel_kind::TEXT }),
+        inviter: store.people.values().find(|u| u.username == "leo").cloned(),
+        approximate_member_count: Some(5_678),
+        approximate_presence_count: Some(1_234),
+    }
+}
+
 pub fn fill(store: &mut Store) -> View {
     let me = user(6, "Ferris", 0);
     let ana = user(7, "Ana", 1);
