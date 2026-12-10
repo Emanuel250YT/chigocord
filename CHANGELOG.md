@@ -22,6 +22,21 @@ All notable changes to Chigocord are listed here. The format follows
   SHA-256, and runs it from the next start, with a button to restart now. It can be turned off
   in the settings. Versions before 0.2.0 have to be updated by hand once.
 - Automatic gain control for the microphone (on by default).
+- Reactions: click a reaction to add or take back yours, or pick any emoji (the server's own
+  and the common ones, with search) from the button over a message, the chip after its
+  reactions or its right-click menu, which also has six quick reactions.
+- Profiles: the card shows the banner (or the profile color), pronouns, about me, member since
+  and roles, with Message, Call and More; the picture opens large. View Full Profile adds the
+  mutual servers and friends and the connected accounts.
+- Blocking people (with a confirmation), calling them from their card or menu, and muting
+  someone in a call for yourself only (kept in `settings.json`).
+- Joining servers from an invite link or code (with a preview of the server) and leaving them
+  (with a confirmation; not offered to the owner).
+- Muting servers, channels and direct messages from their right-click menus, synced with
+  Discord.
+- Streams adapt to the network: when the server reports lost packets or frames back up, the
+  bitrate goes down (to 30% at most) so the picture keeps its size and frame rate and stays
+  whole, then climbs back once the network is clean.
 
 ### Fixed
 
@@ -32,6 +47,10 @@ All notable changes to Chigocord are listed here. The format follows
 - Memory with many servers: text and picture textures are capped at 2048 pixels, only the open
   server's member list is kept and the server left is unsubscribed, the gateway's buffers shrink
   after big payloads, and messages arriving in channels in the background are trimmed sooner.
+- Screen sharing with full-screen games: the capture duplicates the screen again after a
+  full-screen switch or mode change, takes full-screen and HDR surfaces through
+  `DuplicateOutput1`, recovers from graphics card resets, and logs what went wrong in
+  `debug.log` instead of ending the stream or freezing silently.
 
 ## [0.1.0] - 2026-12-10
 

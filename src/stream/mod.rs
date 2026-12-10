@@ -6,9 +6,10 @@
 pub mod capture;
 mod connection;
 pub mod encoder;
+mod rate;
 mod rtp;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -298,14 +299,16 @@ impl Link {
         active.running = Some(Running { stop: stop.clone(), notify: notify.clone() });
 
         let keyframe = Arc::new(AtomicBool::new(true));
+        // The server's loss reports, from the connection to the encoder (see `connection::Loss`).
+        let loss = Arc::new(AtomicU32::new(0));
         let failure = Arc::new(Mutex::new(None::<String>));
         let (frames_tx, frames_rx) = tokio::sync::mpsc::channel(3);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         {
-            let (request, keyframe, stop, failure) = (active.request.clone(), keyframe.clone(), stop.clone(), failure.clone());
+            let (request, keyframe, loss, stop, failure) = (active.request.clone(), keyframe.clone(), loss.clone(), stop.clone(), failure.clone());
             std::thread::Builder::new()
                 .name("stream-encoder".into())
-                .spawn(move || produce(request, frames_tx, keyframe, stop, failure, started_tx))
+                .spawn(move || produce(request, frames_tx, keyframe, loss, stop, failure, started_tx))
                 .ok();
         }
 
@@ -334,7 +337,7 @@ impl Link {
                     }
                 }
             };
-            let result = connection::run(target, video, frames_rx, keyframe, notify, live).await;
+            let result = connection::run(target, video, frames_rx, keyframe, loss, notify, live).await;
             stop.store(true, Ordering::Relaxed);
             let reason = match result {
                 Err(error) => {
@@ -393,11 +396,13 @@ impl ParameterSets {
 
 /// The capture and encoder thread: a picture every frame interval, encoded and handed to the
 /// connection. When the network falls behind, pictures are skipped before encoding, so every
-/// frame that is sent still decodes.
+/// frame that is sent still decodes, and the bitrate goes down until frames fit again
+/// (`rate::RateControl`).
 fn produce(
     request: Request,
     frames: tokio::sync::mpsc::Sender<Frame>,
     keyframe: Arc<AtomicBool>,
+    loss: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     started: tokio::sync::oneshot::Sender<Result<Started, String>>,
@@ -430,6 +435,12 @@ fn produce(
     let begin = Instant::now();
     let mut next = begin;
     let mut previewed: Option<Instant> = None;
+    let mut rate = rate::RateControl::new(bitrate);
+    let mut adaptive = true;
+    let mut reports_seen = 0;
+    let mut skipped = 0;
+    let mut window = Instant::now();
+    let mut last_report = Instant::now();
     let fail = |error: anyhow::Error| {
         crate::cache::debug_log(&format!("stream: {error:#}"));
         if let Ok(mut slot) = failure.lock() {
@@ -445,7 +456,37 @@ fn produce(
             next = now;
         }
         next += interval;
+        if adaptive {
+            let now = Instant::now();
+            let report = loss.load(Ordering::Relaxed);
+            let mut change = None;
+            if report >> 8 != reports_seen {
+                reports_seen = report >> 8;
+                last_report = now;
+                change = rate.report((report & 0xff) as u8, now);
+            }
+            if now.duration_since(window) >= Duration::from_secs(1) {
+                // A fifth of the frames held back in a second: the uplink can't keep up.
+                if skipped * 5 >= fps {
+                    change = change.or(rate.congested(now));
+                } else if skipped == 0 && last_report.elapsed() > Duration::from_secs(10) {
+                    // No reports from the server: a second with every frame sent counts as clean.
+                    change = change.or(rate.report(0, now));
+                }
+                skipped = 0;
+                window = now;
+            }
+            if let Some(bits) = change {
+                if encoder.set_bitrate(bits) {
+                    crate::cache::debug_log(&format!("stream: bitrate {} kbps (last report {:.1}% lost)", bits / 1000, f64::from(report & 0xff) / 2.56));
+                } else {
+                    crate::cache::debug_log("stream: this encoder can't change its bitrate while streaming; keeping it");
+                    adaptive = false;
+                }
+            }
+        }
         if frames.capacity() == 0 {
+            skipped += 1;
             continue;
         }
         let elapsed = begin.elapsed();
@@ -489,20 +530,29 @@ pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Q
     let stop = Arc::new(AtomicBool::new(false));
     let failure = Arc::new(Mutex::new(None));
     let keyframe = Arc::new(AtomicBool::new(true));
+    // In the second half the probe plays a lossy network: receiver reports with 20% lost.
+    let loss = Arc::new(AtomicU32::new(0));
     let thread = {
-        let (keyframe, stop, failure) = (keyframe.clone(), stop.clone(), failure.clone());
-        std::thread::spawn(move || produce(request, frames_tx, keyframe, stop, failure, started_tx))
+        let (keyframe, loss, stop, failure) = (keyframe.clone(), loss.clone(), stop.clone(), failure.clone());
+        std::thread::spawn(move || produce(request, frames_tx, keyframe, loss, stop, failure, started_tx))
     };
     let started = started_rx.blocking_recv()?.map_err(anyhow::Error::msg)?;
     let mut packetizer = rtp::Packetizer::new(1, rtp::Cipher::new(rtp::Cipher::MODES[0], &[0; 32])?);
     let mut file = std::fs::File::create(path)?;
     let begin = Instant::now();
     let (mut count, mut bytes, mut packets, mut keyframes, mut forced) = (0usize, 0usize, 0usize, 0usize, false);
+    let (mut first_half, mut reported) = (0usize, begin);
     while begin.elapsed() < Duration::from_secs(seconds) {
         // Halfway, ask for a keyframe as a new viewer would.
         if !forced && begin.elapsed() > Duration::from_secs(seconds) / 2 {
             keyframe.store(true, Ordering::Relaxed);
             forced = true;
+            first_half = bytes;
+        }
+        if forced && reported.elapsed() >= Duration::from_millis(500) {
+            reported = Instant::now();
+            let count = (loss.load(Ordering::Relaxed) >> 8) + 1;
+            loss.store((count << 8) | 51, Ordering::Relaxed);
         }
         let Some(frame) = frames.blocking_recv() else { break };
         if nal_units(&frame.data).iter().any(|u| nal_type(u) == NAL_IDR) {
@@ -525,7 +575,7 @@ pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Q
         None => "none".into(),
     };
     Ok(format!(
-        "encoder=\"{}\" hardware={} screens={screens} size={}x{} fps={} frames={count} ({:.1}/s) keyframes={keyframes} kbit/s={:.0} packets={packets} preview={preview}",
+        "encoder=\"{}\" hardware={} screens={screens} size={}x{} fps={} frames={count} ({:.1}/s) keyframes={keyframes} kbit/s={:.0} (first half {:.0}, lossy second half {:.0}) packets={packets} preview={preview}",
         started.name,
         started.hardware,
         started.width,
@@ -533,6 +583,8 @@ pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Q
         started.fps,
         count as f64 / elapsed,
         bytes as f64 * 8.0 / elapsed / 1000.0,
+        first_half as f64 * 16.0 / elapsed / 1000.0,
+        (bytes - first_half) as f64 * 16.0 / elapsed / 1000.0,
     ))
 }
 

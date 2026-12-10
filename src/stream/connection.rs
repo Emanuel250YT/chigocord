@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -369,6 +369,7 @@ pub async fn run(
     video: Video,
     mut frames: Receiver<Frame>,
     keyframe: Arc<AtomicBool>,
+    loss: Arc<AtomicU32>,
     stop: Arc<tokio::sync::Notify>,
     live: impl FnOnce() + Send,
 ) -> anyhow::Result<()> {
@@ -540,7 +541,7 @@ pub async fn run(
             }
             received = udp.recv(&mut datagram) => {
                 let length = received?;
-                stats.read(&datagram[..length], &packetizer, video_ssrc, &keyframe);
+                stats.read(&datagram[..length], &packetizer, video_ssrc, &keyframe, &loss);
             }
         }
     }
@@ -566,7 +567,9 @@ impl Default for Stats {
 
 impl Stats {
     /// RTCP from the server (RTP from others is not for a stream and is ignored).
-    fn read(&mut self, datagram: &[u8], packetizer: &Packetizer, ssrc: u32, keyframe: &AtomicBool) {
+    /// `loss` gets each receiver report's fraction lost (low byte) and a count of reports (the
+    /// rest), for the encoder's bitrate control.
+    fn read(&mut self, datagram: &[u8], packetizer: &Packetizer, ssrc: u32, keyframe: &AtomicBool, loss: &AtomicU32) {
         if datagram.len() < 8 || !(200..=206).contains(&datagram[1]) {
             return;
         }
@@ -575,6 +578,10 @@ impl Stats {
         if feedback.keyframe {
             self.keyframe_requests += 1;
             keyframe.store(true, Ordering::Relaxed);
+        }
+        if let Some((fraction, _, _)) = feedback.received {
+            let count = (loss.load(Ordering::Relaxed) >> 8).wrapping_add(1) & 0x00ff_ffff;
+            loss.store((count << 8) | u32::from(fraction), Ordering::Relaxed);
         }
         if let Some((fraction, lost, highest)) = feedback.received
             && !self.reported

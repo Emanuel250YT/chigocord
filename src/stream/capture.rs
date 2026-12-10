@@ -1,6 +1,12 @@
 //! Screen capture with DXGI Desktop Duplication: every chosen monitor, laid out in a grid and
 //! scaled into one NV12 picture for the encoder, with the mouse pointer drawn in (duplication
 //! leaves it out). Discord allows one stream per person, so several monitors share one video.
+//!
+//! Full-screen games are captured too: entering or leaving full screen (or a mode change, a UAC
+//! prompt) invalidates the duplication, which is then made again, and anything else that goes
+//! wrong on the way is logged and retried instead of ending the stream.
+
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use windows::Win32::Foundation::{HMODULE, RECT};
@@ -9,11 +15,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
 use windows::core::Interface;
 
@@ -75,11 +84,18 @@ fn device_for(factory: &IDXGIFactory1, adapter_index: u32, devices: &mut Vec<Dev
     if let Some(device) = devices.iter().find(|d| d.0 == adapter_index) {
         return Ok((adapter, device.clone()));
     }
+    let (device, context) = create_device(&adapter)?;
+    let device = (adapter_index, device, context);
+    devices.push(device.clone());
+    Ok((adapter, device))
+}
+
+fn create_device(adapter: &IDXGIAdapter1) -> anyhow::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
     unsafe {
         D3D11CreateDevice(
-            &adapter,
+            adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -91,9 +107,13 @@ fn device_for(factory: &IDXGIFactory1, adapter_index: u32, devices: &mut Vec<Dev
         )
     }
     .context("Direct3D device")?;
-    let device = (adapter_index, device.ok_or_else(|| anyhow!("no device"))?, context.ok_or_else(|| anyhow!("no context"))?);
-    devices.push(device.clone());
-    Ok((adapter, device))
+    let device: ID3D11Device = device.ok_or_else(|| anyhow!("no device"))?;
+    // A game can keep the graphics card busy; the copies of the screen should not wait behind it.
+    // Raising the priority needs rights a normal user may not have, and nothing changes then.
+    if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+        let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
+    }
+    Ok((device, context.ok_or_else(|| anyhow!("no context"))?))
 }
 
 /// Precomputed sampling for one monitor's downscale: for each output column and row, the source
@@ -149,6 +169,7 @@ impl Taps {
 /// One duplicated monitor and its last frame.
 struct Source {
     monitor: Monitor,
+    adapter: IDXGIAdapter1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
@@ -163,6 +184,15 @@ struct Source {
     taps: Taps,
     /// The frame size and row pitch `taps` were made for.
     taps_for: (u32, u32, u32),
+    /// The last problem logged and when, so one that repeats every frame is logged rarely.
+    trouble: Option<(String, Instant)>,
+    /// When the screen last changed, and whether a long quiet spell was logged.
+    updated: Instant,
+    quiet_logged: bool,
+    /// The graphics card was reset (a driver update or crash): a new device is needed.
+    device_lost: bool,
+    /// `DuplicateOutput1` failed once and that was logged.
+    first_version: bool,
 }
 
 impl Source {
@@ -171,6 +201,7 @@ impl Source {
         let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(monitor.id.1) }.context("output")?.cast()?;
         Ok(Self {
             monitor: monitor.clone(),
+            adapter,
             device,
             context,
             output,
@@ -180,17 +211,86 @@ impl Source {
             target: (0, 0, 0, 0),
             taps: Taps::default(),
             taps_for: (0, 0, 0),
+            trouble: None,
+            updated: Instant::now(),
+            quiet_logged: false,
+            device_lost: false,
+            first_version: false,
         })
+    }
+
+    /// Logs a capture problem: right away when it is new, then at most every ten seconds.
+    fn note(&mut self, problem: String) {
+        let repeat = self.trouble.as_ref().is_some_and(|(last, at)| *last == problem && at.elapsed() < Duration::from_secs(10));
+        if !repeat {
+            crate::cache::debug_log(&format!("capture {}: {problem}", self.monitor.name));
+            self.trouble = Some((problem, Instant::now()));
+        }
+    }
+
+    /// Something failed: the duplication (and the device, when the card was reset) is made
+    /// again on the next frame, and the stream keeps the last picture meanwhile.
+    fn reset(&mut self, error: &windows::core::Error, during: &str) {
+        if matches!(error.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET) {
+            self.device_lost = true;
+        }
+        self.note(format!("{during}: {error} ({:#010x}); trying again", error.code().0));
+        self.duplication = None;
+        self.staging = None;
+    }
+
+    /// Duplicates the output. `DuplicateOutput1` takes full-screen games and HDR screens whose
+    /// surfaces are not 8-bit BGRA and converts them; the first version may refuse those.
+    /// It only works for threads aware of each monitor's DPI, so this one is for the call.
+    fn duplicate(&mut self) -> windows::core::Result<IDXGIOutputDuplication> {
+        if let Ok(output) = self.output.cast::<IDXGIOutput5>() {
+            let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            let duplicated = unsafe { output.DuplicateOutput1(&self.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) };
+            if !before.is_invalid() {
+                unsafe { SetThreadDpiAwarenessContext(before) };
+            }
+            match duplicated {
+                Ok(duplication) => return Ok(duplication),
+                Err(error) if !self.first_version => {
+                    self.first_version = true;
+                    crate::cache::debug_log(&format!("capture {}: DuplicateOutput1: {error}; using DuplicateOutput", self.monitor.name));
+                }
+                Err(_) => {}
+            }
+        }
+        unsafe { self.output.DuplicateOutput(&self.device) }
     }
 
     /// Copies the newest frame into the staging texture; `Ok(false)` when the screen did not
     /// change.
     fn poll(&mut self) -> anyhow::Result<bool> {
+        if self.device_lost {
+            match create_device(&self.adapter) {
+                Ok((device, context)) => {
+                    (self.device, self.context) = (device, context);
+                    self.device_lost = false;
+                    self.note("made a new Direct3D device after the graphics card was reset".into());
+                }
+                Err(error) => {
+                    self.note(format!("new Direct3D device: {error:#}"));
+                    return Ok(false);
+                }
+            }
+        }
         if self.duplication.is_none() {
-            // Fails while a secure desktop (UAC, lock screen) is shown; tried again next frame.
-            self.duplication = unsafe { self.output.DuplicateOutput(&self.device) }.ok();
-            if self.duplication.is_none() {
-                return Ok(false);
+            // Fails while a secure desktop (UAC, lock screen) is shown or during a mode change;
+            // tried again next frame.
+            match self.duplicate() {
+                Ok(duplication) => {
+                    if self.trouble.take().is_some() {
+                        crate::cache::debug_log(&format!("capture {}: duplicating again", self.monitor.name));
+                    }
+                    self.duplication = Some(duplication);
+                }
+                Err(error) => {
+                    self.reset(&error, "DuplicateOutput");
+                    return Ok(false);
+                }
             }
         }
         let duplication = self.duplication.clone().expect("just set");
@@ -198,13 +298,21 @@ impl Source {
         let mut resource: Option<IDXGIResource> = None;
         match unsafe { duplication.AcquireNextFrame(0, &mut info, &mut resource) } {
             Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
-            Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
-                // A mode change or full-screen switch: duplicate the output again.
-                self.duplication = None;
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // A screen can be still for long, but a full-screen game that is never seen
+                // looks just like it: say so in the log once.
+                if !self.quiet_logged && self.updated.elapsed() > Duration::from_secs(15) {
+                    self.quiet_logged = true;
+                    crate::cache::debug_log(&format!("capture {}: no screen updates for 15 s", self.monitor.name));
+                }
                 return Ok(false);
             }
-            Err(error) => return Err(error).context("AcquireNextFrame"),
+            Err(error) => {
+                // ACCESS_LOST is the usual one: a full-screen switch or a mode change.
+                drop(duplication);
+                self.reset(&error, "AcquireNextFrame");
+                return Ok(false);
+            }
         }
         // Only the pointer moved: the picture is the same, and the pointer is drawn separately.
         let changed = info.LastPresentTime != 0;
@@ -212,11 +320,22 @@ impl Source {
         unsafe {
             let _ = duplication.ReleaseFrame();
         }
-        copied.map(|()| changed)
+        if let Err(error) = copied {
+            drop(duplication);
+            self.reset(&error, "copy");
+            return Ok(false);
+        }
+        if changed {
+            self.updated = Instant::now();
+            if std::mem::take(&mut self.quiet_logged) {
+                crate::cache::debug_log(&format!("capture {}: the screen changes again", self.monitor.name));
+            }
+        }
+        Ok(changed)
     }
 
-    fn copy(&mut self, resource: Option<IDXGIResource>) -> anyhow::Result<()> {
-        let texture: ID3D11Texture2D = resource.ok_or_else(|| anyhow!("no frame"))?.cast()?;
+    fn copy(&mut self, resource: Option<IDXGIResource>) -> windows::core::Result<()> {
+        let texture: ID3D11Texture2D = resource.ok_or_else(|| windows::core::Error::from(DXGI_ERROR_ACCESS_LOST))?.cast()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         if self.size != (desc.Width, desc.Height) {
@@ -235,7 +354,7 @@ impl Source {
                 ..desc
             };
             let mut staging = None;
-            unsafe { self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }.context("staging texture")?;
+            unsafe { self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }?;
             self.staging = staging;
         }
         let staging = self.staging.as_ref().expect("just set");
@@ -244,10 +363,13 @@ impl Source {
     }
 
     /// Scales the newest frame into its place in `nv12`, reading the staging texture in place.
-    fn scale(&mut self, nv12: &mut [u8], width: u32) -> anyhow::Result<()> {
-        let Some(staging) = self.staging.clone() else { return Ok(()) };
+    fn scale(&mut self, nv12: &mut [u8], width: u32) {
+        let Some(staging) = self.staging.clone() else { return };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.context("map")?;
+        if let Err(error) = unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) } {
+            self.reset(&error, "map");
+            return;
+        }
         let (w, h) = self.size;
         let pitch = mapped.RowPitch;
         if self.taps_for != (w, h, pitch) {
@@ -259,7 +381,6 @@ impl Source {
         let pixels = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch as usize * h as usize) };
         scale_into_nv12(self.target, &self.taps, pixels, nv12, width);
         unsafe { self.context.Unmap(&staging, 0) };
-        Ok(())
     }
 }
 
@@ -306,7 +427,7 @@ impl Capturer {
         let fresh = std::mem::take(&mut self.fresh);
         for source in &mut self.sources {
             if source.poll()? || fresh {
-                source.scale(&mut self.nv12, self.width)?;
+                source.scale(&mut self.nv12, self.width);
             }
         }
         self.out.copy_from_slice(&self.nv12);

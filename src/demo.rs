@@ -171,7 +171,13 @@ pub fn fill(store: &mut Store) -> View {
         release,
         message(id_minutes_ago(12, 6), 101, &me, "Here is the hot path:\n```rust\nfn main() {\n    println!(\"hello from chigocord\");\n}\n```"),
         message(id_minutes_ago(11, 7), 101, &me, "> zero JavaScript\nand `0` Chromium processes"),
-        message(id_minutes_ago(5, 8), 101, &leo, "Ping the <@&11> when it lands in <#102> 🚀"),
+        Message {
+            reactions: vec![
+                Reaction { emoji: Emoji { id: None, name: Some("🚀".into()), animated: false }, count: 3, me: true },
+                Reaction { emoji: Emoji { id: None, name: Some("👍".into()), animated: false }, count: 1, me: false },
+            ],
+            ..message(id_minutes_ago(5, 8), 101, &leo, "Ping the <@&11> when it lands in <#102> 🚀")
+        },
         gif,
     ];
     let log = store.log(Id(101));
