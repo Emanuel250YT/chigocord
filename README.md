@@ -15,7 +15,7 @@ No Electron, no Chromium, no JavaScript: one executable that opens in millisecon
 ![Rust](https://img.shields.io/badge/Rust-1.95%2B-CE422B?logo=rust&logoColor=white)
 
 [**Download for Windows**](https://github.com/Emanuel250YT/chigocord/releases/latest) ·
-[Website](https://emanuel250yt.github.io/chigocord/) ·
+[Website](https://emanuel250.dev.ar/chigocord/) ·
 [Build from source](#build-from-source) ·
 [Changelog](CHANGELOG.md)
 
