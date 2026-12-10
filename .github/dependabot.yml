@@ -8,6 +8,11 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+    ignore:
+      # A 0.x crate breaks on every minor bump, and symphonia, aes-gcm and chacha20poly1305 have to
+      # match what songbird and davey are built on, so those bumps are taken by hand.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     open-pull-requests-limit: 5
   - package-ecosystem: github-actions
     directory: /
