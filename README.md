@@ -37,6 +37,24 @@ No Electron, no Chromium, no JavaScript: one executable that opens in millisecon
 | **Light on memory** | Only what is on screen is loaded; about 10 MB of the app's own data, and about 15 MB in the background. |
 | **The chat you expect** | Discord markdown, replies, embeds, GIFs, stickers, reactions, uploads with drag and drop, server folders. |
 
+## Next to the Discord app
+
+Measured on one Windows 11 PC (RTX 3080 Ti) with the same account logged in to both:
+
+|  | Chigocord | Discord app |
+|---|---:|---:|
+| Memory with the window open | **82 MB** | 1,690 MB |
+| Size on disk | **25 MB** | 524 MB |
+| Processes | **1** | 6 |
+| Threads | **14** | 254 |
+| Window on screen with your last session | **0.27 s** | not measured |
+| Connected to Discord (READY) | **1.4 s** | not measured |
+
+Memory is the private memory summed over each app's processes: Chigocord a minute after it opened
+with a channel on screen, the Discord app (1.0.9272) after four days open. Size on disk compares
+`chigocord.exe` with Discord's `app-1.0.9272` folder. Chigocord's startup is the median of seven
+`chigocord --bench` runs.
+
 ## Screenshots
 
 <table>
@@ -127,9 +145,9 @@ installed. Your login is kept in Windows Credential Manager and the cache in
   are not laid out; only the 12 channels opened last keep their messages; screens are scaled
   straight from the graphics card's staging texture; and the segment heap hands freed memory
   back to Windows. Hidden in the notification area, or 30 seconds in the background (outside
-  calls), unused memory goes back to Windows. On the author's PC: about 100 MB with the window
-  open, most of it the OpenGL driver (Chigocord's own data is about 10 MB), and about 15 MB in
-  the background.
+  calls), unused memory goes back to Windows. On the author's PC: 82 MB a minute after opening
+  and about 120 MB after browsing two dozen channels, most of it the OpenGL driver (Chigocord's
+  own data is about 10 MB), and about 15 MB in the background.
 
 ## Status
 
