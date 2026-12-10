@@ -1,0 +1,149 @@
+//! Chigocord: a native Discord client written in Rust.
+//!
+//! Startup is the point. The saved login is read and the gateway dialed on a background runtime
+//! while the window opens, and the last session's servers, channels and messages are read from
+//! disk in parallel, so the first frame already has content.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod cache;
+mod captcha;
+mod demo;
+mod folders;
+mod discord;
+mod images;
+mod markup;
+mod media;
+mod secrets;
+mod session;
+mod state;
+mod theme;
+mod uploads;
+mod voice;
+mod ui;
+
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use crate::app::App;
+use crate::discord::props::{ClientProps, user_agent};
+use crate::discord::rest::Rest;
+
+fn main() -> eframe::Result {
+    let started = Instant::now();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bench = args.iter().any(|a| a == "--bench");
+    // Release builds have no console: a panic would close the window without a trace.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        cache::debug_log(&format!("panic: {info}"));
+        default_hook(info);
+    }));
+    // reqwest brings aws-lc-rs and songbird brings ring; with both compiled in, rustls refuses to
+    // guess and every websocket (gateway, QR login, voice) would panic on connect.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if args.iter().any(|a| a == captcha::CHILD_FLAG) {
+        captcha::child_main();
+        return Ok(());
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("chigocord-net")
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let build = cache::load_build();
+    let props = Arc::new(ClientProps::new(build.number));
+    let http = reqwest::Client::builder()
+        .user_agent(user_agent())
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .cookie_store(true)
+        .build()
+        .expect("http client");
+    let rest = Rest::new(http.clone(), props.clone());
+
+    if let Some(sitekey) = args.iter().position(|a| a == "--captcha-test").and_then(|i| args.get(i + 1)) {
+        captcha::test(&runtime, sitekey);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--probe-qr") {
+        match runtime.block_on(discord::remote_auth::probe(rest)) {
+            Ok(url) => println!("remote auth ok: {url}"),
+            Err(error) => {
+                eprintln!("remote auth failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    let demo = args.iter().any(|a| a == "--demo");
+    let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let (snapshot, commands, events) = if demo {
+        let (_, snapshot) = std::sync::mpsc::channel();
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, events) = std::sync::mpsc::channel();
+        (snapshot, commands, events)
+    } else {
+        let snapshot = cache::load_in_background();
+        let (commands, events) = session::start(runtime.handle(), rest, props, ctx_slot.clone(), build.is_stale());
+        (snapshot, commands, events)
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Chigocord")
+            .with_app_id("chigocord")
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([960.0, 560.0])
+            .with_icon(icon())
+            .with_active(screenshot.is_none() && !args.iter().any(|a| a == "--no-focus")),
+
+        centered: true,
+        ..Default::default()
+    };
+    let handle = runtime.handle().clone();
+    let result = eframe::run_native(
+        "Chigocord",
+        options,
+        Box::new(move |cc| {
+            let _ = ctx_slot.set(cc.egui_ctx.clone());
+            theme::install(&cc.egui_ctx);
+            images::install(&cc.egui_ctx, handle, http);
+            let mut app = App::new(started, bench, commands, events, snapshot);
+            if demo {
+                app.enter_demo();
+            }
+            app.screenshot = screenshot;
+            Ok(Box::new(app))
+        }),
+    );
+    runtime.shutdown_background();
+    result
+}
+
+/// The animated logo (cat-eared Clyde), shown on the login screen and in the server rail.
+pub const LOGO_GIF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/logo.gif"));
+pub const ICON_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"));
+
+/// The window icon: the logo's first frame with rounded corners.
+pub fn icon() -> egui::IconData {
+    let Ok(image) = image::load_from_memory(ICON_PNG) else { return egui::IconData::default() };
+    let mut image = image.to_rgba8();
+    let (width, height) = image.dimensions();
+    let radius = width as f32 * 0.22;
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let cx = px.clamp(radius, width as f32 - radius);
+        let cy = py.clamp(radius, height as f32 - radius);
+        let outside = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - radius;
+        if outside > 0.0 {
+            pixel[3] = (255.0 * (1.0 - outside).clamp(0.0, 1.0)) as u8;
+        }
+    }
+    egui::IconData { rgba: image.into_raw(), width, height }
+}

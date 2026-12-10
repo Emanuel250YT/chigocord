@@ -1,0 +1,1570 @@
+//! Drawing: the login screen, the server rail, the channel sidebar and the chat.
+
+use chrono::{Datelike, Local, TimeZone};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Key, KeyboardShortcut, Margin, Modifiers, Pos2, Rect, RichText,
+    Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+};
+
+use crate::app::{App, Auth, Connection, QrState};
+use crate::discord::model::*;
+use crate::folders::{Drag, Entry, Folder, Place, Spot};
+use crate::markup::{self, Ref};
+use crate::state::{Guild, Store, TreeItem, View};
+use crate::theme;
+
+mod call;
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.record_first_frame();
+        self.screenshot_tick(&ui.ctx().clone());
+        self.finish_bench_if_done(&ui.ctx().clone());
+        let has_content = self.store.me.is_some() && self.auth != Auth::LoggedOut;
+        if has_content {
+            main_view(self, ui);
+            call::incoming_call(self, &ui.ctx().clone());
+        } else if self.auth == Auth::LoggedOut {
+            login_view(self, ui);
+        } else {
+            splash(ui);
+        }
+        notice(self, ui);
+        if !self.store.typing.is_empty() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_snapshot();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(theme::RAIL).to_array()
+    }
+}
+
+// ---- Shared helpers ------------------------------------------------------------------------
+
+fn fill(color: Color32) -> Frame {
+    Frame::new().fill(color)
+}
+
+/// Text cut with an ellipsis to fit `max_width`, painted at `pos` (left, vertically centered).
+fn paint_text(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32, max_width: f32) -> Rect {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(max_width.max(1.0));
+    let galley = ui.painter().layout_job(job);
+    let top_left = pos2(pos.x, pos.y - galley.size().y / 2.0);
+    let rect = Rect::from_min_size(top_left, galley.size());
+    ui.painter().galley(top_left, galley, color);
+    rect
+}
+
+fn badge(ui: &Ui, center: Pos2, count: u32) {
+    let text = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    let width = 16.0f32.max(8.0 + 7.0 * text.len() as f32);
+    let rect = Rect::from_center_size(center, vec2(width, 16.0));
+    ui.painter().rect(rect, 8.0, theme::RED, Stroke::new(3.0, theme::RAIL), egui::StrokeKind::Outside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(11.0), Color32::WHITE);
+}
+
+/// The app mark: the animated logo, clipped to a rounded tile.
+/// The app mark. Animating keeps the window repainting at the GIF's frame rate, so the rail shows
+/// the still first frame and plays it only on hover.
+fn logo(ui: &Ui, rect: Rect, radius: f32, animate: bool) {
+    let source = if animate {
+        logo_source()
+    } else {
+        egui::ImageSource::Bytes { uri: "bytes://chigocord-icon.png".into(), bytes: crate::ICON_PNG.into() }
+    };
+    egui::Image::new(source).corner_radius(radius).paint_at(ui, rect);
+}
+
+pub fn logo_source() -> egui::ImageSource<'static> {
+    egui::ImageSource::Bytes { uri: "bytes://chigocord-logo.gif".into(), bytes: crate::LOGO_GIF.into() }
+}
+
+fn time_label(id: Id) -> String {
+    let Some(time) = Local.timestamp_millis_opt(id.timestamp_ms() as i64).single() else { return String::new() };
+    let today = Local::now().date_naive();
+    let day = time.date_naive();
+    if day == today {
+        format!("Today at {}", time.format("%H:%M"))
+    } else if today.pred_opt() == Some(day) {
+        format!("Yesterday at {}", time.format("%H:%M"))
+    } else {
+        time.format("%d/%m/%Y %H:%M").to_string()
+    }
+}
+
+fn day_of(id: Id) -> Option<chrono::NaiveDate> {
+    Local.timestamp_millis_opt(id.timestamp_ms() as i64).single().map(|t| t.date_naive())
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / (1 << 10) as f64),
+        b => format!("{b} B"),
+    }
+}
+
+fn splash(ui: &mut Ui) {
+    egui::CentralPanel::no_frame().frame(fill(theme::RAIL)).show(ui, |ui| {
+        let rect = Rect::from_center_size(ui.max_rect().center(), vec2(64.0, 64.0));
+        logo(ui, rect, 18.0, true);
+    });
+}
+
+fn notice(app: &mut App, ui: &mut Ui) {
+    let Some((text, until)) = app.notice.clone() else { return };
+    if std::time::Instant::now() > until {
+        app.notice = None;
+        return;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    egui::Area::new(egui::Id::unique("notice")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -90.0)).show(ui.ctx(), |ui| {
+        fill(theme::PANEL).corner_radius(8.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+            ui.label(RichText::new(text).color(theme::BRIGHT));
+        });
+    });
+}
+
+// ---- Login ---------------------------------------------------------------------------------
+
+fn qr_texture(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+    let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let width = code.width();
+    let (quiet, scale) = (2, 8);
+    let side = (width + 2 * quiet) * scale;
+    let mut pixels = vec![Color32::WHITE; side * side];
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                for dy in 0..scale {
+                    let row = ((y + quiet) * scale + dy) * side;
+                    for dx in 0..scale {
+                        pixels[row + (x + quiet) * scale + dx] = Color32::BLACK;
+                    }
+                }
+            }
+        }
+    }
+    let image = egui::ColorImage::new([side, side], pixels);
+    Some(ctx.load_texture("login-qr", image, egui::TextureOptions::NEAREST))
+}
+
+fn login_view(app: &mut App, ui: &mut Ui) {
+    egui::CentralPanel::no_frame().frame(fill(theme::RAIL)).show(ui, |ui| {
+        let card = Rect::from_center_size(ui.max_rect().center(), vec2(784.0, 404.0));
+        ui.scope_builder(UiBuilder::new().max_rect(card), |ui| {
+            fill(theme::SIDEBAR).corner_radius(10.0).inner_margin(32.0).show(ui, |ui| {
+                ui.set_min_size(card.size() - vec2(64.0, 64.0));
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(430.0);
+                        let (tile, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                        logo(ui, tile, 12.0, true);
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("Chigocord").font(theme::bold(26.0)).color(theme::BRIGHT));
+                        ui.label(RichText::new("A Discord client written in Rust.").size(16.0).color(theme::MUTED));
+                        ui.add_space(22.0);
+                        ui.label(
+                            RichText::new("Open Discord on your phone, go to Settings > Scan QR Code and point it at the code.")
+                                .size(15.0)
+                                .color(theme::TEXT),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Your token is kept in Windows Credential Manager and only sent to Discord.")
+                                .size(13.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(18.0);
+                        if app.show_token_input {
+                            ui.label(RichText::new("TOKEN").font(theme::bold(12.0)).color(theme::MUTED));
+                            let response = ui.add(
+                                TextEdit::singleline(&mut app.token_input)
+                                    .password(true)
+                                    .desired_width(400.0)
+                                    .margin(Margin::symmetric(10, 8))
+                                    .hint_text("Paste a token"),
+                            );
+                            let submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(6.0);
+                            let clicked = ui
+                                .add_sized(vec2(400.0, 38.0), egui::Button::new(RichText::new("Log in").color(Color32::WHITE)).fill(theme::ACCENT))
+                                .clicked();
+                            if (submit || clicked) && !app.token_input.trim().is_empty() {
+                                app.login_with_token();
+                            }
+                        } else if ui.link(RichText::new("Log in with a token instead").size(14.0).color(theme::LINK)).clicked() {
+                            app.show_token_input = true;
+                        }
+                    });
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| qr_panel(app, ui));
+                });
+            });
+        });
+    });
+}
+
+fn qr_panel(app: &mut App, ui: &mut Ui) {
+    let side = 200.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(side + 16.0, side + 16.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, Color32::WHITE);
+    let inner = rect.shrink(8.0);
+    match app.qr.clone() {
+        QrState::Code(url) => {
+            if app.qr_texture.as_ref().is_none_or(|(current, _)| *current != url) {
+                app.qr_texture = qr_texture(ui.ctx(), &url).map(|t| (url.clone(), t));
+            }
+            if let Some((_, texture)) = &app.qr_texture {
+                ui.painter().image(texture.id(), inner, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                let mark = Rect::from_center_size(inner.center(), vec2(40.0, 40.0));
+                ui.painter().rect_filled(mark.expand(4.0), 10.0, Color32::WHITE);
+                logo(ui, mark, 9.0, true);
+            }
+            ui.add_space(14.0);
+            ui.label(RichText::new("Log in with QR code").font(theme::bold(18.0)).color(theme::BRIGHT));
+            ui.label(RichText::new("Scan it with the Discord mobile app.").size(14.0).color(theme::MUTED));
+        }
+        QrState::Scanned { username, avatar_url } => {
+            ui.painter().rect_filled(rect, 8.0, theme::SIDEBAR);
+            let center = rect.center();
+            if let Some(url) = avatar_url {
+                egui::Image::from_uri(url)
+                    .corner_radius(48.0)
+                    .paint_at(ui, Rect::from_center_size(center - vec2(0.0, 20.0), vec2(96.0, 96.0)));
+            }
+            ui.painter().text(center + vec2(0.0, 50.0), Align2::CENTER_CENTER, &username, theme::bold(16.0), theme::BRIGHT);
+            ui.add_space(14.0);
+            ui.label(RichText::new("Check your phone").font(theme::bold(18.0)).color(theme::BRIGHT));
+            ui.label(RichText::new("Approve the login in the Discord app.").size(14.0).color(theme::MUTED));
+        }
+        QrState::Captcha => {
+            ui.painter().rect_filled(rect, 8.0, theme::SIDEBAR);
+            ui.put(Rect::from_center_size(inner.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0).color(theme::FAINT));
+            ui.add_space(14.0);
+            ui.label(RichText::new("Verify you're human").font(theme::bold(18.0)).color(theme::BRIGHT));
+            ui.label(RichText::new("Discord wants a captcha. Solve it in the window that opened.").size(14.0).color(theme::MUTED));
+        }
+        QrState::Starting => {
+            ui.put(Rect::from_center_size(inner.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0).color(theme::FAINT));
+            ui.add_space(14.0);
+            ui.label(RichText::new("Getting a code…").size(14.0).color(theme::MUTED));
+        }
+        QrState::Failed(error) => {
+            ui.painter().rect_filled(rect, 8.0, theme::SIDEBAR);
+            ui.painter().text(inner.center(), Align2::CENTER_CENTER, "!", theme::bold(48.0), theme::RED);
+            ui.add_space(8.0);
+            ui.label(RichText::new(error).size(13.0).color(theme::MUTED));
+            if ui.button("Try again").clicked() {
+                app.qr = QrState::Starting;
+                app.send(crate::session::Command::StartQr);
+            }
+        }
+    }
+}
+
+// ---- Main layout ---------------------------------------------------------------------------
+
+fn main_view(app: &mut App, ui: &mut Ui) {
+    egui::Panel::left("rail")
+        .exact_size(72.0)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(fill(theme::RAIL))
+        .show(ui, |ui| rail(app, ui));
+    egui::Panel::left("sidebar")
+        .exact_size(240.0)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(fill(theme::SIDEBAR))
+        .show(ui, |ui| sidebar(app, ui));
+    egui::CentralPanel::no_frame().frame(fill(theme::CHAT)).show(ui, |ui| chat(app, ui));
+}
+
+// ---- Server rail ---------------------------------------------------------------------------
+
+enum RailIcon<'a> {
+    Logo,
+    Image(String),
+    Initials(String),
+    /// An open folder: its glyph in the folder color.
+    Folder(Color32),
+    /// A closed folder: up to four of its servers in a 2×2 grid.
+    FolderPreview(Color32, &'a [&'a Guild]),
+}
+
+fn rail_button(ui: &mut Ui, icon: RailIcon, selected: bool, unread: bool, mentions: u32, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(72.0, 56.0), Sense::click_and_drag());
+    let hovered = response.hovered();
+    let tile = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let radius = if selected || hovered { 16.0 } else { 24.0 };
+
+    let pill = if selected {
+        40.0
+    } else if hovered {
+        20.0
+    } else if unread {
+        8.0
+    } else {
+        0.0
+    };
+    if pill > 0.0 {
+        let bar = Rect::from_min_size(pos2(rect.left(), rect.center().y - pill / 2.0), vec2(4.0, pill));
+        ui.painter().rect_filled(bar, CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 }, Color32::WHITE);
+    }
+
+    match icon {
+        RailIcon::Logo => logo(ui, tile, radius, hovered),
+        RailIcon::Image(url) => {
+            ui.painter().rect_filled(tile, radius, theme::CHAT);
+            egui::Image::from_uri(url).corner_radius(radius).show_loading_spinner(false).paint_at(ui, tile);
+        }
+        RailIcon::Initials(text) => {
+            let color = if selected || hovered { theme::ACCENT } else { theme::CHAT };
+            ui.painter().rect_filled(tile, radius, color);
+            let size = if text.chars().count() > 2 { 14.0 } else { 17.0 };
+            ui.painter().text(tile.center(), Align2::CENTER_CENTER, text, theme::bold(size), theme::BRIGHT);
+        }
+        RailIcon::Folder(color) => {
+            ui.painter().rect_filled(tile, 16.0, if hovered { theme::HOVER } else { theme::RAIL });
+            paint_folder_glyph(ui.painter(), Rect::from_center_size(tile.center(), vec2(24.0, 19.0)), color);
+        }
+        RailIcon::FolderPreview(color, guilds) => {
+            ui.painter().rect_filled(tile, 16.0, color.gamma_multiply(if hovered { 0.45 } else { 0.3 }));
+            for (i, guild) in guilds.iter().take(4).enumerate() {
+                let cell = vec2(if i % 2 == 0 { -9.5 } else { 9.5 }, if i < 2 { -9.5 } else { 9.5 });
+                let mini = Rect::from_center_size(tile.center() + cell, vec2(16.0, 16.0));
+                match guild.icon_url(32) {
+                    Some(url) => {
+                        egui::Image::from_uri(url).corner_radius(8.0).show_loading_spinner(false).paint_at(ui, mini);
+                    }
+                    None => {
+                        ui.painter().rect_filled(mini, 8.0, theme::CHAT);
+                        let letter: String = guild.initials().chars().take(1).collect();
+                        ui.painter().text(mini.center(), Align2::CENTER_CENTER, letter, theme::bold(8.0), theme::BRIGHT);
+                    }
+                }
+            }
+        }
+    }
+    if mentions > 0 {
+        badge(ui, tile.right_bottom() - vec2(4.0, 4.0), mentions);
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn rail(app: &mut App, ui: &mut Ui) {
+    let mut actions: Vec<RailAction> = Vec::new();
+    egui::ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.add_space(8.0);
+            let home = matches!(app.view, View::Home { .. });
+            if rail_button(ui, RailIcon::Logo, home, false, app.store.dm_mentions(), "Direct Messages").clicked() {
+                actions.push(RailAction::Open(None));
+            }
+            let (line, _) = ui.allocate_exact_size(vec2(72.0, 10.0), Sense::hover());
+            ui.painter().rect_filled(Rect::from_center_size(line.center(), vec2(32.0, 2.0)), 1.0, theme::SELECTED);
+            let folders: Vec<(u64, String)> = app.folders.folders().map(|f| (f.id, folder_title(f, &app.store))).collect();
+            for entry in &app.folders.entries {
+                match entry {
+                    Entry::Guild(id) => {
+                        if let Some(guild) = app.store.guild(*id) {
+                            guild_item(ui, &app.store, &app.view, guild, None, &folders, &mut actions);
+                        }
+                    }
+                    Entry::Folder(folder) => folder_item(ui, &app.store, &app.view, folder, &folders, &mut actions),
+                }
+            }
+            ui.add_space(8.0);
+        });
+    drag_preview(ui, app);
+    let mut changed = false;
+    for action in actions {
+        match action {
+            RailAction::Open(None) => app.open_home(),
+            RailAction::Open(Some(guild)) => app.open_guild(guild),
+            RailAction::Toggle(folder) => {
+                app.folders.toggle(folder);
+                changed = true;
+            }
+            RailAction::Drop(drag, spot, place) => {
+                app.folders.drop(drag, spot, place);
+                changed = true;
+            }
+            RailAction::NewFolder(guild) => {
+                if let Some(folder) = app.folders.new_folder(guild) {
+                    app.folder_rename = Some((folder, String::new()));
+                }
+                changed = true;
+            }
+            RailAction::MoveToFolder(guild, folder) => {
+                app.folders.move_to_folder(guild, folder);
+                changed = true;
+            }
+            RailAction::RemoveFromFolder(guild) => {
+                app.folders.remove_from_folder(guild);
+                changed = true;
+            }
+            RailAction::Ungroup(folder) => {
+                app.folders.ungroup(folder);
+                changed = true;
+            }
+            RailAction::Rename(folder) => {
+                let name = app.folders.folder(folder).map(|f| f.name.clone()).unwrap_or_default();
+                app.folder_rename = Some((folder, name));
+            }
+            RailAction::Color(folder, color) => {
+                app.folders.set_color(folder, color);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        app.save_folders();
+    }
+    rename_folder_dialog(app, ui);
+}
+
+enum RailAction {
+    Open(Option<Id>),
+    Toggle(u64),
+    Drop(Drag, Spot, Place),
+    NewFolder(Id),
+    MoveToFolder(Id, u64),
+    RemoveFromFolder(Id),
+    Ungroup(u64),
+    Rename(u64),
+    Color(u64, u32),
+}
+
+fn folder_title(folder: &Folder, store: &Store) -> String {
+    if !folder.name.is_empty() {
+        return folder.name.clone();
+    }
+    let names: Vec<&str> = folder.guilds.iter().filter_map(|g| store.guild(*g)).map(|g| g.name.as_str()).take(3).collect();
+    if names.is_empty() { "Folder".to_owned() } else { names.join(", ") }
+}
+
+fn guild_icon(guild: &Guild) -> RailIcon<'_> {
+    match guild.icon_url(96) {
+        Some(url) => RailIcon::Image(url),
+        None => RailIcon::Initials(guild.initials()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guild_item(
+    ui: &mut Ui,
+    store: &Store,
+    view: &View,
+    guild: &Guild,
+    in_folder: Option<u64>,
+    folders: &[(u64, String)],
+    actions: &mut Vec<RailAction>,
+) {
+    let (unread, mentions) = store.guild_badge(guild);
+    let selected = view.guild() == Some(guild.id);
+    let response = rail_button(ui, guild_icon(guild), selected, unread, mentions, &guild.name);
+    response.dnd_set_drag_payload(Drag::Guild(guild.id));
+    if response.clicked() {
+        actions.push(RailAction::Open(Some(guild.id)));
+    }
+    drop_target(ui, &response, Spot::Guild(guild.id), actions);
+    response.context_menu(|ui| {
+        if in_folder.is_none() && ui.button("New folder").clicked() {
+            actions.push(RailAction::NewFolder(guild.id));
+            ui.close();
+        }
+        let others: Vec<&(u64, String)> = folders.iter().filter(|(id, _)| Some(*id) != in_folder).collect();
+        if !others.is_empty() {
+            ui.menu_button("Move to folder", |ui| {
+                for (id, name) in others {
+                    if ui.button(name).clicked() {
+                        actions.push(RailAction::MoveToFolder(guild.id, *id));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if in_folder.is_some() && ui.button("Remove from folder").clicked() {
+            actions.push(RailAction::RemoveFromFolder(guild.id));
+            ui.close();
+        }
+    });
+}
+
+fn folder_item(ui: &mut Ui, store: &Store, view: &View, folder: &Folder, folders: &[(u64, String)], actions: &mut Vec<RailAction>) {
+    let guilds: Vec<&Guild> = folder.guilds.iter().filter_map(|g| store.guild(*g)).collect();
+    if guilds.is_empty() {
+        return;
+    }
+    let color = theme::role_color(folder.color).unwrap_or(theme::ACCENT);
+    let title = folder_title(folder, store);
+    let (unread, mentions) = guilds.iter().fold((false, 0), |(u, m), g| {
+        let (gu, gm) = store.guild_badge(g);
+        (u || gu, m + gm)
+    });
+    let holds_selected = guilds.iter().any(|g| view.guild() == Some(g.id));
+
+    // The open folder's column background is drawn behind its contents once their size is known.
+    let background = ui.painter().add(egui::Shape::Noop);
+    let top = ui.cursor().top();
+    let icon = if folder.open { RailIcon::Folder(color) } else { RailIcon::FolderPreview(color, &guilds) };
+    let response = rail_button(ui, icon, holds_selected && !folder.open, unread && !folder.open, if folder.open { 0 } else { mentions }, &title);
+    response.dnd_set_drag_payload(Drag::Folder(folder.id));
+    if response.clicked() {
+        actions.push(RailAction::Toggle(folder.id));
+    }
+    drop_target(ui, &response, Spot::Folder(folder.id), actions);
+    response.context_menu(|ui| {
+        if ui.button("Rename folder").clicked() {
+            actions.push(RailAction::Rename(folder.id));
+            ui.close();
+        }
+        ui.menu_button("Color", |ui| {
+            for (value, name) in crate::folders::COLORS {
+                let swatch = RichText::new("⬤ ").color(theme::role_color(value).unwrap_or(theme::ACCENT));
+                let mut job = LayoutJob::default();
+                swatch.append_to(&mut job, ui.style(), egui::FontSelection::Default, Align::Center);
+                RichText::new(name).append_to(&mut job, ui.style(), egui::FontSelection::Default, Align::Center);
+                if ui.button(job).clicked() {
+                    actions.push(RailAction::Color(folder.id, value));
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Remove folder (keep servers)").clicked() {
+            actions.push(RailAction::Ungroup(folder.id));
+            ui.close();
+        }
+    });
+    if folder.open {
+        for guild in &guilds {
+            guild_item(ui, store, view, guild, Some(folder.id), folders, actions);
+        }
+        let column = Rect::from_x_y_ranges(response.rect.center().x - 28.0..=response.rect.center().x + 28.0, top + 2.0..=ui.cursor().top() - 2.0);
+        ui.painter().set(background, egui::Shape::rect_filled(column, 16.0, color.gamma_multiply(0.18)));
+    }
+}
+
+/// Where a drop lands on a rail tile: its top part is "before", the bottom "after", the middle
+/// "into" (folders cannot go into anything).
+fn drop_target(ui: &Ui, response: &egui::Response, spot: Spot, actions: &mut Vec<RailAction>) {
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    let place_for = |drag: &Drag| {
+        let t = (pointer.y - response.rect.top()) / response.rect.height().max(1.0);
+        let can_merge = matches!(drag, Drag::Guild(_));
+        if can_merge && (0.3..=0.7).contains(&t) {
+            Place::Into
+        } else if t < 0.5 {
+            Place::Before
+        } else {
+            Place::After
+        }
+    };
+    if let Some(drag) = response.dnd_hover_payload::<Drag>() {
+        let itself = match (*drag, spot) {
+            (Drag::Guild(a), Spot::Guild(b)) => a == b,
+            (Drag::Folder(a), Spot::Folder(b)) => a == b,
+            _ => false,
+        };
+        if !itself {
+            let tile = Rect::from_center_size(response.rect.center(), vec2(48.0, 48.0));
+            match place_for(&drag) {
+                Place::Into => {
+                    ui.painter().rect_stroke(tile.expand(3.0), 18.0, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Outside);
+                }
+                Place::Before => {
+                    ui.painter().hline(tile.x_range(), response.rect.top(), Stroke::new(3.0, theme::ACCENT));
+                }
+                Place::After => {
+                    ui.painter().hline(tile.x_range(), response.rect.bottom(), Stroke::new(3.0, theme::ACCENT));
+                }
+            }
+        }
+    }
+    if let Some(drag) = response.dnd_release_payload::<Drag>() {
+        actions.push(RailAction::Drop(*drag, spot, place_for(&drag)));
+    }
+}
+
+/// The dragged server or folder follows the pointer.
+fn drag_preview(ui: &Ui, app: &App) {
+    let Some(drag) = egui::DragAndDrop::payload::<Drag>(ui.ctx()) else { return };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("rail-drag")));
+    let tile = Rect::from_center_size(pointer + vec2(10.0, 10.0), vec2(40.0, 40.0));
+    match *drag {
+        Drag::Guild(id) => {
+            let Some(guild) = app.store.guild(id) else { return };
+            painter.rect_filled(tile, 14.0, theme::ACCENT.gamma_multiply(0.85));
+            match guild.icon_url(96) {
+                Some(url) => {
+                    egui::Image::from_uri(url).corner_radius(14.0).tint(Color32::from_white_alpha(220)).paint_at(ui, tile);
+                }
+                None => {
+                    painter.text(tile.center(), Align2::CENTER_CENTER, guild.initials(), theme::bold(13.0), theme::BRIGHT);
+                }
+            }
+        }
+        Drag::Folder(id) => {
+            let color = app.folders.folder(id).and_then(|f| theme::role_color(f.color)).unwrap_or(theme::ACCENT);
+            painter.rect_filled(tile, 14.0, color.gamma_multiply(0.85));
+            paint_folder_glyph(&painter, tile.shrink(10.0), theme::BRIGHT);
+        }
+    }
+}
+
+fn paint_folder_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let tab = Rect::from_min_size(rect.min, vec2(rect.width() * 0.45, rect.height() * 0.3));
+    painter.rect_filled(tab, 2.0, color);
+    let body = Rect::from_min_max(pos2(rect.left(), rect.top() + rect.height() * 0.18), rect.max);
+    painter.rect_filled(body, 3.0, color);
+}
+
+fn rename_folder_dialog(app: &mut App, ui: &Ui) {
+    let Some((folder, mut name)) = app.folder_rename.take() else { return };
+    let mut done = None;
+    let modal = egui::Modal::new(egui::Id::unique("rename-folder")).show(ui.ctx(), |ui| {
+        ui.set_width(300.0);
+        ui.label(RichText::new("Folder name").font(theme::bold(16.0)).color(theme::BRIGHT));
+        ui.add_space(8.0);
+        let edit = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Name this folder").desired_width(f32::INFINITY));
+        edit.request_focus();
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() || enter {
+                done = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                done = Some(false);
+            }
+        });
+    });
+    match done {
+        Some(true) => {
+            app.folders.rename(folder, &name);
+            app.save_folders();
+        }
+        Some(false) => {}
+        None if modal.should_close() => {}
+        None => app.folder_rename = Some((folder, name)),
+    }
+}
+
+// ---- Channel sidebar ---------------------------------------------------------------------------
+
+fn sidebar(app: &mut App, ui: &mut Ui) {
+    egui::Panel::bottom("me")
+        .exact_size(56.0)
+        .show_separator_line(false)
+        .frame(fill(theme::PANEL).inner_margin(Margin::symmetric(8, 0)))
+        .show(ui, |ui| user_panel(app, ui));
+    if app.call.is_some() {
+        egui::Panel::bottom("voice")
+            .exact_size(54.0)
+            .show_separator_line(false)
+            .frame(fill(theme::PANEL).inner_margin(Margin::symmetric(8, 0)))
+            .show(ui, |ui| call::voice_panel(app, ui));
+    }
+
+    let title = match app.view.guild().and_then(|g| app.store.guild(g)) {
+        Some(guild) => guild.name.clone(),
+        None => "Direct Messages".to_owned(),
+    };
+    egui::Panel::top("sidebar-header")
+        .exact_size(48.0)
+        .show_separator_line(false)
+        .frame(fill(theme::SIDEBAR).inner_margin(Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            paint_text(ui, pos2(rect.left(), rect.center().y), &title, theme::bold(15.0), theme::BRIGHT, rect.width());
+            ui.painter().hline(rect.x_range().expand(16.0), rect.bottom(), Stroke::new(1.0, theme::RAIL));
+        });
+
+    egui::CentralPanel::no_frame().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            ui.add_space(8.0);
+            match app.view.guild() {
+                Some(guild) => guild_channels(app, ui, guild),
+                None => dm_list(app, ui),
+            }
+            ui.add_space(8.0);
+        });
+    });
+}
+
+fn channel_icon(channel: &Channel) -> &'static str {
+    use channel_kind::*;
+    match channel.kind {
+        VOICE => "🔊",
+        STAGE => "📡",
+        ANNOUNCEMENT => "📢",
+        FORUM | MEDIA => "💬",
+        _ => "#",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_row(ui: &mut Ui, icon: &str, name: &str, selected: bool, unread: bool, mentions: u32, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let hovered = response.hovered();
+    let row = rect.shrink2(vec2(8.0, 0.0));
+    if selected {
+        ui.painter().rect_filled(row, 4.0, theme::SELECTED);
+    } else if hovered && enabled {
+        ui.painter().rect_filled(row, 4.0, theme::HOVER);
+    }
+    if unread && !selected {
+        let dot = Rect::from_min_size(pos2(rect.left(), rect.center().y - 4.0), vec2(4.0, 8.0));
+        ui.painter().rect_filled(dot, CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 }, Color32::WHITE);
+    }
+    let color = if selected || unread {
+        theme::BRIGHT
+    } else if hovered && enabled {
+        theme::TEXT
+    } else {
+        theme::MUTED
+    };
+    let icon_font = if icon == "#" { theme::bold(19.0) } else { FontId::proportional(15.0) };
+    ui.painter().text(pos2(row.left() + 10.0, row.center().y), Align2::LEFT_CENTER, icon, icon_font, theme::FAINT);
+    let font = if unread || selected { theme::bold(15.0) } else { FontId::proportional(15.0) };
+    let badge_room = if mentions > 0 { 28.0 } else { 0.0 };
+    paint_text(ui, pos2(row.left() + 32.0, row.center().y), name, font, color, row.width() - 40.0 - badge_room);
+    if mentions > 0 {
+        badge(ui, pos2(row.right() - 16.0, row.center().y), mentions);
+    }
+    response
+}
+
+fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
+    let Some(guild) = app.store.guild(guild_id) else { return };
+    let selected = app.view.channel();
+    let mut open = None;
+    let mut join = None;
+    let mut toggle = None;
+    let mut collapsed_category = false;
+    let in_call = app.call.as_ref().map(|c| c.channel);
+    for item in &guild.tree {
+        match item {
+            TreeItem::Category(id) => {
+                let name = guild.channel(*id).and_then(|c| c.name.clone()).unwrap_or_default().to_uppercase();
+                collapsed_category = app.collapsed.contains(id);
+                ui.add_space(12.0);
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                let color = if response.hovered() { theme::TEXT } else { theme::MUTED };
+                let arrow = if collapsed_category { "›" } else { "⌄" };
+                ui.painter().text(pos2(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, arrow, FontId::proportional(12.0), color);
+                paint_text(ui, pos2(rect.left() + 20.0, rect.center().y), &name, theme::bold(12.0), color, rect.width() - 28.0);
+                if response.clicked() {
+                    toggle = Some(*id);
+                }
+            }
+            TreeItem::Channel(id) => {
+                let Some(channel) = guild.channel(*id) else { continue };
+                let voice = channel.is_voice();
+                let is_selected = selected == Some(*id) || (voice && in_call == Some(*id));
+                let unread = !guild.muted && app.store.is_unread(channel);
+                let mentions = app.store.mentions(*id);
+                let occupied = voice && !app.store.voice_in(*id).is_empty();
+                if collapsed_category && !is_selected && !unread && mentions == 0 && !occupied {
+                    continue;
+                }
+                let name = channel.name.as_deref().unwrap_or("unknown");
+                let readable = channel.is_text();
+                let response = channel_row(ui, channel_icon(channel), name, is_selected, unread, mentions, readable || voice);
+                let response = if readable {
+                    response
+                } else if voice {
+                    let tip = if in_call == Some(*id) { "Connected" } else { "Join voice" };
+                    response.on_hover_text(tip)
+                } else {
+                    response.on_hover_text("Forums are not supported yet")
+                };
+                if response.clicked() && readable {
+                    open = Some(*id);
+                }
+                if response.clicked() && voice {
+                    join = Some(*id);
+                }
+                if voice {
+                    call::voice_members(app, ui, *id);
+                }
+            }
+        }
+    }
+    if guild.tree.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| ui.label(RichText::new("No channels you can see").color(theme::MUTED)));
+    }
+    if let Some(id) = toggle
+        && !app.collapsed.remove(&id) {
+            app.collapsed.insert(id);
+        }
+    if let Some(channel) = open {
+        app.open_channel(channel);
+    }
+    if let Some(channel) = join {
+        app.join_voice(Some(guild_id), channel);
+    }
+}
+
+fn dm_list(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.label(RichText::new("DIRECT MESSAGES").font(theme::bold(12.0)).color(theme::MUTED));
+    });
+    ui.add_space(4.0);
+    let selected = app.view.channel();
+    let mut open = None;
+    for channel in &app.store.dms {
+        let name = app.store.dm_name(channel);
+        let is_selected = selected == Some(channel.id);
+        let unread = app.store.is_unread(channel);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+        let row = rect.shrink2(vec2(8.0, 1.0));
+        if is_selected {
+            ui.painter().rect_filled(row, 4.0, theme::SELECTED);
+        } else if response.hovered() {
+            ui.painter().rect_filled(row, 4.0, theme::HOVER);
+        }
+        let face = Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), vec2(32.0, 32.0));
+        match app.store.dm_icon(channel) {
+            Some(url) => egui::Image::from_uri(url).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face),
+            None => {
+                ui.painter().circle_filled(face.center(), 16.0, theme::ACCENT);
+                ui.painter().text(face.center(), Align2::CENTER_CENTER, "#", theme::bold(14.0), Color32::WHITE);
+            }
+        }
+        let color = if is_selected || unread || response.hovered() { theme::BRIGHT } else { theme::MUTED };
+        let font = if unread { theme::bold(15.0) } else { FontId::proportional(15.0) };
+        paint_text(ui, pos2(row.left() + 50.0, row.center().y), &name, font, color, row.width() - 60.0);
+        if unread && !is_selected {
+            badge(ui, pos2(row.right() - 16.0, row.center().y), app.store.mentions(channel.id).max(1));
+        }
+        if response.clicked() {
+            open = Some(channel.id);
+        }
+    }
+    if let Some(channel) = open {
+        app.open_channel(channel);
+    }
+}
+
+fn user_panel(app: &mut App, ui: &mut Ui) {
+    let Some(me) = app.store.me.clone() else { return };
+    let rect = ui.max_rect();
+    let face = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(32.0, 32.0));
+    egui::Image::from_uri(me.avatar_url(64)).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face);
+    let (dot_color, status) = match &app.connection {
+        Connection::Online => (theme::GREEN, "Online".to_owned()),
+        Connection::Connecting => (theme::YELLOW, "Connecting…".to_owned()),
+        Connection::Reconnecting(_) => (theme::YELLOW, "Reconnecting…".to_owned()),
+        Connection::Failed(_) => (theme::RED, "Disconnected".to_owned()),
+        Connection::Offline => (theme::FAINT, "Offline".to_owned()),
+    };
+    ui.painter().circle(face.right_bottom() - vec2(3.0, 3.0), 5.0, dot_color, Stroke::new(3.0, theme::PANEL));
+
+    let button = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(32.0, 32.0));
+    let buttons_left = call::device_buttons(app, ui, button.left() - 2.0, rect.center().y);
+    let width = buttons_left - face.right() - 14.0;
+    paint_text(ui, pos2(face.right() + 10.0, rect.center().y - 8.0), me.display_name(), theme::bold(14.0), theme::BRIGHT, width);
+    paint_text(ui, pos2(face.right() + 10.0, rect.center().y + 9.0), &status, FontId::proportional(12.0), theme::MUTED, width);
+
+    let response = ui.interact(button, egui::Id::unique("logout"), Sense::click()).on_hover_text("Log out");
+    if response.hovered() {
+        ui.painter().rect_filled(button, 4.0, theme::SELECTED);
+    }
+    ui.painter().text(button.center(), Align2::CENTER_CENTER, "⏻", FontId::proportional(16.0), theme::MUTED);
+    if response.clicked() {
+        app.logout();
+    }
+}
+
+// ---- Chat ------------------------------------------------------------------------------------
+
+fn chat(app: &mut App, ui: &mut Ui) {
+    let Some(channel_id) = app.view.channel() else {
+        ui.centered_and_justified(|ui| {
+            ui.label(RichText::new("Pick a conversation").size(16.0).color(theme::MUTED));
+        });
+        return;
+    };
+    let (title, icon, topic) = match app.store.channel(channel_id) {
+        Some(c) if c.guild_id.is_none() => (app.store.dm_name(c), "@", None),
+        Some(c) => (c.name.clone().unwrap_or_default(), channel_icon(c), c.topic.clone()),
+        None => ("unknown".to_owned(), "#", None),
+    };
+    let is_dm = icon == "@";
+
+    egui::Panel::top("chat-header")
+        .exact_size(48.0)
+        .show_separator_line(false)
+        .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            let call_room = if is_dm { 40.0 } else { 0.0 };
+            chat_header(app, ui, icon, &title, topic.as_deref(), call_room);
+            if is_dm {
+                let rect = ui.max_rect();
+                call::call_button(app, ui, pos2(rect.right() - 16.0, rect.center().y), channel_id);
+            }
+        });
+    if is_dm && call::has_call(app, channel_id) {
+        egui::Panel::top("call-area")
+            .exact_size(190.0)
+            .show_separator_line(false)
+            .frame(fill(theme::RAIL))
+            .show(ui, |ui| call::call_area(app, ui, channel_id));
+    }
+
+    egui::Panel::bottom("composer")
+        .show_separator_line(false)
+        .frame(fill(theme::CHAT).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 2 }))
+        .show(ui, |ui| composer(app, ui, channel_id, icon, &title));
+
+    egui::CentralPanel::no_frame().show(ui, |ui| messages(app, ui, channel_id, &title));
+
+    // Files dragged onto the window go with the next message here.
+    let dropped: Vec<crate::uploads::OutgoingFile> = ui.input(|i| {
+        i.raw.dropped_files.iter().filter_map(|f| crate::uploads::OutgoingFile::from_path(f.path())).collect()
+    });
+    if !dropped.is_empty() {
+        app.attach(channel_id, dropped);
+    }
+    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        let area = ui.max_rect();
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
+        painter.rect_filled(area, 0.0, Color32::from_black_alpha(150));
+        let card = Rect::from_center_size(area.center(), vec2(320.0, 150.0));
+        painter.rect_filled(card, 12.0, theme::ACCENT);
+        let prefix = if icon == "@" { "@" } else { "#" };
+        painter.text(card.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, format!("Upload to {prefix}{title}"), theme::bold(20.0), Color32::WHITE);
+        painter.text(card.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Drop the files to attach them", FontId::proportional(14.0), Color32::WHITE);
+    }
+}
+
+/// `right_room` is kept free at the right edge for buttons.
+fn chat_header(app: &App, ui: &mut Ui, icon: &str, title: &str, topic: Option<&str>, right_room: f32) {
+    let full = ui.max_rect();
+    let rect = Rect::from_min_max(full.min, pos2(full.right() - right_room, full.bottom()));
+    let y = rect.center().y;
+    ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, icon, theme::bold(20.0), theme::FAINT);
+    let name_rect = paint_text(ui, pos2(rect.left() + 24.0, y), title, theme::bold(16.0), theme::BRIGHT, 300.0);
+
+    let timing = timing_text(app);
+    let timing_width = if timing.is_empty() { 0.0 } else { 300.0 };
+    if let Some(topic) = topic.filter(|t| !t.is_empty()) {
+        let x = name_rect.right() + 12.0;
+        ui.painter().vline(x, (y - 10.0)..=(y + 10.0), Stroke::new(1.0, theme::SELECTED));
+        let first_line = topic.lines().next().unwrap_or_default();
+        paint_text(ui, pos2(x + 12.0, y), first_line, FontId::proportional(14.0), theme::MUTED, rect.right() - x - 24.0 - timing_width);
+    }
+    if !timing.is_empty() {
+        let galley = ui.painter().layout_no_wrap(timing.clone(), FontId::proportional(12.5), theme::ACCENT);
+        let pill = Rect::from_center_size(pos2(rect.right() - galley.size().x / 2.0 - 10.0, y), galley.size() + vec2(20.0, 10.0));
+        ui.painter().rect_filled(pill, 12.0, theme::ACCENT.gamma_multiply(0.14));
+        ui.painter().galley(pill.center() - galley.size() / 2.0, galley, theme::ACCENT);
+        ui.interact(pill, egui::Id::unique("timing"), Sense::hover()).on_hover_text(timing_details(app));
+    }
+    ui.painter().hline(full.x_range().expand(16.0), full.bottom(), Stroke::new(1.0, theme::RAIL));
+    match &app.connection {
+        Connection::Reconnecting(reason) => {
+            ui.interact(rect, egui::Id::unique("conn"), Sense::hover()).on_hover_text(reason);
+        }
+        Connection::Failed(reason) => {
+            ui.interact(rect, egui::Id::unique("conn"), Sense::hover()).on_hover_text(reason);
+        }
+        _ => {}
+    }
+}
+
+fn timing_text(app: &App) -> String {
+    match (app.timings.first_frame, app.timings.ready) {
+        (Some(window), Some(ready)) => format!("⚡ open in {} ms · live in {} ms", window.as_millis(), ready.as_millis()),
+        (Some(window), None) => format!("⚡ open in {} ms", window.as_millis()),
+        _ => String::new(),
+    }
+}
+
+fn timing_details(app: &App) -> String {
+    let ms = |d: Option<std::time::Duration>| d.map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "-".into());
+    format!(
+        "Window on screen: {}\nContent shown: {}\nDiscord connected (READY): {}\nGateway handshake: {}",
+        ms(app.timings.first_frame),
+        ms(app.timings.content),
+        ms(app.timings.ready),
+        ms(app.timings.gateway)
+    )
+}
+
+fn is_paste(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Paste(_) => true,
+        egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command,
+        _ => false,
+    }
+}
+
+/// The round "+" at the left of the composer.
+fn plus_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let color = if response.hovered() { theme::BRIGHT } else { theme::MUTED };
+    ui.painter().circle_filled(rect.center(), 12.0, color);
+    let c = rect.center();
+    ui.painter().line_segment([c - vec2(5.5, 0.0), c + vec2(5.5, 0.0)], Stroke::new(2.0, theme::INPUT));
+    ui.painter().line_segment([c - vec2(0.0, 5.5), c + vec2(0.0, 5.5)], Stroke::new(2.0, theme::INPUT));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The files waiting to be sent, as cards; returns the one whose × was clicked.
+fn attachment_cards(ui: &mut Ui, files: &[crate::uploads::OutgoingFile]) -> Option<usize> {
+    let mut remove = None;
+    egui::ScrollArea::horizontal().id_salt("attachments").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (i, file) in files.iter().enumerate() {
+                let (card, _) = ui.allocate_exact_size(vec2(150.0, 150.0), Sense::hover());
+                ui.painter().rect_filled(card, 6.0, theme::SIDEBAR);
+                let picture = Rect::from_min_max(card.min + vec2(8.0, 8.0), pos2(card.right() - 8.0, card.bottom() - 34.0));
+                match file.preview(i) {
+                    Some(source) => {
+                        egui::Image::new(source).maintain_aspect_ratio(true).corner_radius(4.0).paint_at(ui, picture);
+                    }
+                    None => {
+                        let page = Rect::from_center_size(picture.center(), vec2(44.0, 56.0));
+                        ui.painter().rect_filled(page, 4.0, theme::SELECTED);
+                        let ext = file.name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default();
+                        ui.painter().text(page.center(), Align2::CENTER_CENTER, ext, theme::bold(11.0), theme::MUTED);
+                    }
+                }
+                let label = format!("{} · {}", file.name, human_size(file.size));
+                paint_text(ui, pos2(card.left() + 8.0, card.bottom() - 17.0), &label, FontId::proportional(12.5), theme::TEXT, card.width() - 16.0);
+                let close = Rect::from_center_size(card.right_top() + vec2(-14.0, 14.0), vec2(22.0, 22.0));
+                let response = ui.interact(close, ui.scope_id().with(("remove-file", i)), Sense::click());
+                let color = if response.hovered() { theme::RED } else { theme::MUTED };
+                ui.painter().text(close.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(14.0), color);
+                if response.on_hover_text("Remove").clicked() {
+                    remove = Some(i);
+                }
+            }
+        });
+    });
+    remove
+}
+
+fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
+    let hint = if icon == "@" { format!("Message @{title}") } else { format!("Message #{title}") };
+    let mut send = None;
+    let mut typed = false;
+    let focus = std::mem::take(&mut app.focus_composer);
+    let mut pick = false;
+    let mut pasted = false;
+    let mut remove = None;
+    fill(theme::INPUT).corner_radius(8.0).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
+        if let Some(files) = app.attachments.get(&channel).filter(|f| !f.is_empty()) {
+            remove = attachment_cards(ui, files);
+            ui.add_space(8.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() - 4.0, Stroke::new(1.0, theme::SELECTED));
+        }
+        ui.horizontal(|ui| {
+            if plus_button(ui).on_hover_text("Upload a file").clicked() {
+                pick = true;
+            }
+            ui.add_space(12.0);
+            let draft = app.drafts.entry(channel).or_default();
+            let response = ui.add(
+                TextEdit::multiline(draft)
+                    .hint_text(RichText::new(hint).color(theme::FAINT))
+                    .frame(Frame::NONE)
+                    .desired_rows(1)
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::proportional(15.0))
+                    .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
+            );
+            if focus {
+                response.request_focus();
+            }
+            if response.changed() && !draft.trim().is_empty() {
+                typed = true;
+            }
+            if response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) {
+                send = Some(std::mem::take(draft));
+                response.request_focus();
+            }
+            // Ctrl+V with a picture on the clipboard attaches it (text pastes as usual).
+            if response.has_focus() && ui.input(|i| i.events.iter().any(is_paste)) {
+                pasted = true;
+            }
+        });
+    });
+    if pick {
+        app.send(crate::session::Command::PickFiles(channel));
+    }
+    if pasted && let Some(image) = crate::uploads::OutgoingFile::from_clipboard_image() {
+        app.attach(channel, vec![image]);
+    }
+    if let Some(index) = remove
+        && let Some(files) = app.attachments.get_mut(&channel)
+    {
+        files.remove(index);
+    }
+    if typed {
+        app.typing(channel);
+    }
+    if let Some(content) = send {
+        app.send_message(channel, content);
+    }
+    let typing = app.store.typing_in(channel);
+    let line = match typing.as_slice() {
+        [] => String::new(),
+        [one] => format!("{one} is typing…"),
+        [a, b] => format!("{a} and {b} are typing…"),
+        _ => "Several people are typing…".to_owned(),
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    if !line.is_empty() {
+        paint_text(ui, pos2(rect.left() + 4.0, rect.center().y), &line, theme::bold(12.5), theme::TEXT, rect.width());
+    }
+}
+
+enum Action {
+    LoadOlder,
+    Retry,
+}
+
+fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
+    let mut action = None;
+    let guild = app.view.guild();
+    let store = &app.store;
+    let log = store.logs.get(&channel);
+    egui::ScrollArea::vertical()
+        .id_salt(("messages", channel))
+        .stick_to_bottom(true)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            let Some(log) = log else {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| ui.add(egui::Spinner::new().size(24.0).color(theme::FAINT)));
+                return;
+            };
+            if log.reached_start {
+                channel_intro(ui, guild.is_some(), title);
+            } else if log.loading {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| ui.add(egui::Spinner::new().size(22.0).color(theme::FAINT)));
+            } else if !log.messages.is_empty() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    if ui.link(RichText::new("Load older messages").size(13.0).color(theme::LINK)).clicked() {
+                        action = Some(Action::LoadOlder);
+                    }
+                });
+            }
+            if let Some(error) = &log.error {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(error).color(theme::RED));
+                    if ui.link("Retry").clicked() {
+                        action = Some(Action::Retry);
+                    }
+                });
+            }
+
+            let guild = guild.and_then(|g| store.guild(g));
+            let mut previous: Option<&Message> = None;
+            for message in log.messages.values() {
+                if let Some(day) = day_of(message.id)
+                    && previous.and_then(|p| day_of(p.id)) != Some(day) {
+                        date_divider(ui, day);
+                        previous = None;
+                    }
+                let grouped = previous.is_some_and(|p| {
+                    p.author.id == message.author.id
+                        && message.id.timestamp_ms().saturating_sub(p.id.timestamp_ms()) < 7 * 60 * 1000
+                        && message.referenced_message.is_none()
+                        && is_regular(p)
+                        && is_regular(message)
+                });
+                message_view(ui, store, guild, message, grouped);
+                previous = Some(message);
+            }
+            for pending in &log.pending {
+                let me = store.me.clone().unwrap_or_default();
+                let fake = Message { author: me, content: pending.content.clone(), id: Id::now(), ..Default::default() };
+                let grouped = previous.is_some_and(|p| Some(p.author.id) == store.me_id());
+                let color = if pending.error.is_some() { theme::RED } else { theme::FAINT };
+                message_body(ui, store, guild, &fake, grouped, color);
+                if let Some(progress) = pending.progress.as_ref().filter(|_| pending.error.is_none()) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(72.0);
+                        fill(theme::EMBED).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+                            ui.set_width(380.0);
+                            ui.label(RichText::new(pending.files.join(", ")).size(13.0).color(theme::TEXT));
+                            ui.add(egui::ProgressBar::new(progress.fraction()).desired_height(6.0).fill(theme::ACCENT));
+                        });
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                if let Some(error) = &pending.error {
+                    ui.horizontal(|ui| {
+                        ui.add_space(72.0);
+                        ui.label(RichText::new(format!("Not sent: {error}")).size(12.0).color(theme::RED));
+                    });
+                }
+            }
+            ui.add_space(14.0);
+        });
+    match action {
+        Some(Action::LoadOlder) => app.load_older(channel),
+        Some(Action::Retry) => {
+            app.store.log(channel).error = None;
+            app.store.log(channel).loading = true;
+            app.send(crate::session::Command::LoadMessages { channel, before: None });
+        }
+        None => {}
+    }
+}
+
+fn is_regular(message: &Message) -> bool {
+    matches!(message.kind, 0 | 19 | 20)
+}
+
+fn channel_intro(ui: &mut Ui, in_guild: bool, title: &str) {
+    ui.add_space(24.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 34.0, theme::SELECTED);
+            let mark = if in_guild { "#" } else { "@" };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, mark, theme::bold(40.0), theme::BRIGHT);
+            ui.add_space(8.0);
+            let heading = if in_guild { format!("Welcome to #{title}!") } else { title.to_owned() };
+            ui.label(RichText::new(heading).font(theme::bold(28.0)).color(theme::BRIGHT));
+            let sub = if in_guild {
+                format!("This is the start of the #{title} channel.")
+            } else {
+                format!("This is the beginning of your direct message history with {title}.")
+            };
+            ui.label(RichText::new(sub).size(15.0).color(theme::MUTED));
+        });
+    });
+    ui.add_space(8.0);
+}
+
+fn date_divider(ui: &mut Ui, day: chrono::NaiveDate) {
+    ui.add_space(14.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+    let text = format!("{} {}, {}", month(day.month()), day.day(), day.year());
+    let galley = ui.painter().layout_no_wrap(text, theme::bold(12.0), theme::MUTED);
+    let center = rect.center();
+    let half = galley.size().x / 2.0 + 8.0;
+    let line = Stroke::new(1.0, theme::SELECTED);
+    ui.painter().hline((rect.left() + 16.0)..=(center.x - half), center.y, line);
+    ui.painter().hline((center.x + half)..=(rect.right() - 14.0), center.y, line);
+    ui.painter().galley(center - galley.size() / 2.0, galley, theme::MUTED);
+}
+
+fn month(n: u32) -> &'static str {
+    [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    ]
+    .get(n.saturating_sub(1) as usize)
+    .copied()
+    .unwrap_or("")
+}
+
+fn resolver<'a>(store: &'a Store, guild: Option<&'a Guild>, message: &'a Message) -> impl Fn(Ref) -> String + 'a {
+    move |r| match r {
+        Ref::User(id) => message
+            .mentions
+            .iter()
+            .find(|u| u.id == id)
+            .map(|u| format!("@{}", u.display_name()))
+            .unwrap_or_else(|| "@unknown-user".to_owned()),
+        Ref::Role(id) => guild
+            .and_then(|g| g.roles.iter().find(|r| r.id == id))
+            .map(|r| format!("@{}", r.name))
+            .unwrap_or_else(|| "@deleted-role".to_owned()),
+        Ref::Channel(id) => store
+            .channel(id)
+            .and_then(|c| c.name.clone())
+            .map(|n| format!("#{n}"))
+            .unwrap_or_else(|| "#unknown".to_owned()),
+    }
+}
+
+fn author_color(guild: Option<&Guild>, message: &Message) -> Color32 {
+    let (Some(guild), Some(member)) = (guild, message.member.as_ref()) else { return theme::BRIGHT };
+    guild
+        .roles
+        .iter()
+        .filter(|r| member.roles.contains(&r.id) && r.color != 0)
+        .max_by_key(|r| r.position)
+        .and_then(|r| theme::role_color(r.color))
+        .unwrap_or(theme::BRIGHT)
+}
+
+fn message_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool) {
+    message_body(ui, store, guild, message, grouped, theme::TEXT);
+}
+
+fn message_body(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool, text_color: Color32) {
+    if !grouped {
+        ui.add_space(14.0);
+    }
+    let top = ui.cursor().min;
+    // Painted under the message once its height is known.
+    let background = ui.painter().add(egui::Shape::Noop);
+    let width = ui.available_width();
+    let content_rect = Rect::from_min_size(pos2(top.x + 72.0, top.y), vec2((width - 72.0 - 24.0).max(100.0), f32::INFINITY));
+    let response = ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        if let Some(reply) = &message.referenced_message {
+            reply_line(ui, reply);
+        }
+        if !grouped {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(message.author_name()).font(theme::bold(15.5)).color(author_color(guild, message)));
+                if message.author.bot {
+                    ui.label(RichText::new(" APP ").font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
+                }
+                ui.label(RichText::new(time_label(message.id)).size(12.0).color(theme::FAINT));
+            });
+        }
+        if let Some(system) = system_text(message) {
+            ui.label(RichText::new(system).italics().color(theme::MUTED));
+        } else if !message.content.is_empty() {
+            let resolve = resolver(store, guild, message);
+            let blocks = markup::parse(&message.content, &resolve);
+            markup::show(ui, &blocks, text_color);
+            if message.edited_timestamp.is_some() {
+                ui.label(RichText::new("(edited)").size(11.0).color(theme::FAINT));
+            }
+        }
+        for attachment in &message.attachments {
+            attachment_view(ui, attachment);
+        }
+        for embed in &message.embeds {
+            embed_view(ui, store, guild, message, embed);
+        }
+        for sticker in &message.sticker_items {
+            sticker_view(ui, sticker);
+        }
+        if !message.reactions.is_empty() {
+            reactions_view(ui, &message.reactions);
+        }
+    });
+    let body = response.response.rect;
+    let row = Rect::from_min_max(pos2(top.x, top.y - if grouped { 1.0 } else { 2.0 }), pos2(top.x + width, body.bottom() + 2.0));
+    let hovered = ui.rect_contains_pointer(row);
+    if hovered {
+        ui.painter().set(background, egui::Shape::rect_filled(row, 0.0, Color32::from_rgb(0x2e, 0x30, 0x35)));
+    }
+    if !grouped {
+        let face = Rect::from_min_size(pos2(top.x + 16.0, top.y + 2.0 + if message.referenced_message.is_some() { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
+        egui::Image::from_uri(message.author.avatar_url(80)).corner_radius(20.0).show_loading_spinner(false).paint_at(ui, face);
+    } else if hovered
+        && let Some(time) = Local.timestamp_millis_opt(message.id.timestamp_ms() as i64).single() {
+            ui.painter().text(
+                pos2(top.x + 36.0, top.y + 10.0),
+                Align2::CENTER_CENTER,
+                time.format("%H:%M").to_string(),
+                FontId::proportional(11.0),
+                theme::FAINT,
+            );
+        }
+    // Reserve the height of the scoped content in the parent layout.
+    ui.allocate_rect(Rect::from_min_max(top, pos2(top.x + width, body.bottom().max(top.y + if grouped { 20.0 } else { 44.0 }))), Sense::hover());
+}
+
+fn system_text(message: &Message) -> Option<String> {
+    let who = message.author_name();
+    Some(match message.kind {
+        0 | 19 | 20 => return None,
+        1 => format!("{who} added someone to the group."),
+        2 => format!("{who} removed someone from the group."),
+        3 => format!("{who} started a call."),
+        4 => format!("{who} changed the channel name."),
+        5 => format!("{who} changed the channel icon."),
+        6 => format!("{who} pinned a message to this channel."),
+        7 => format!("{who} joined the server. Say hi!"),
+        8 => format!("{who} boosted the server!"),
+        9..=11 => format!("{who} boosted the server! The server reached a new level."),
+        18 => format!("{who} started a thread: {}", message.content),
+        _ => return if message.content.is_empty() { Some("System message".into()) } else { None },
+    })
+}
+
+fn reply_line(ui: &mut Ui, reply: &Message) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("↱").size(14.0).color(theme::FAINT));
+        ui.add(
+            egui::Image::from_uri(reply.author.avatar_url(32))
+                .fit_to_exact_size(vec2(16.0, 16.0))
+                .corner_radius(8.0)
+                .show_loading_spinner(false),
+        );
+        ui.label(RichText::new(format!("@{}", reply.author_name())).font(theme::bold(13.0)).color(theme::MUTED));
+        let snippet: String = reply.content.lines().next().unwrap_or("Click to see attachment").chars().take(120).collect();
+        ui.add(egui::Label::new(RichText::new(snippet).size(13.0).color(theme::MUTED)).truncate());
+    });
+}
+
+fn fit(width: Option<u32>, height: Option<u32>, max: Vec2) -> Vec2 {
+    let (w, h) = (width.unwrap_or(400) as f32, height.unwrap_or(300) as f32);
+    let scale = (max.x / w).min(max.y / h).min(1.0);
+    vec2((w * scale).max(16.0), (h * scale).max(16.0))
+}
+
+fn resized(url: &str, size: Vec2) -> String {
+    let joiner = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{joiner}width={}&height={}", size.x.round() as u32, size.y.round() as u32)
+}
+
+fn attachment_view(ui: &mut Ui, attachment: &Attachment) {
+    ui.add_space(4.0);
+    if attachment.is_image() {
+        let size = fit(attachment.width, attachment.height, vec2(400.0, 300.0));
+        let source = attachment.proxy_url.as_deref().unwrap_or(&attachment.url);
+        let uri = crate::media::attachment_animation(attachment).unwrap_or_else(|| resized(source, size));
+        let response = ui.add(
+            egui::Image::from_uri(uri)
+                .fit_to_exact_size(size)
+                .corner_radius(6.0)
+                .sense(Sense::click()),
+        );
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&attachment.url));
+        }
+    } else {
+        fill(theme::EMBED).corner_radius(6.0).stroke(Stroke::new(1.0, theme::RAIL)).inner_margin(12.0).show(ui, |ui| {
+            ui.set_max_width(420.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("📄").size(26.0));
+                ui.vertical(|ui| {
+                    ui.hyperlink_to(RichText::new(&attachment.filename).color(theme::LINK), &attachment.url);
+                    ui.label(RichText::new(human_size(attachment.size)).size(12.0).color(theme::FAINT));
+                });
+            });
+        });
+    }
+}
+
+fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, embed: &Embed) {
+    let kind = embed.kind.as_deref().unwrap_or("rich");
+    if matches!(kind, "image" | "gifv")
+        && let Some(media) = embed.thumbnail.as_ref().or(embed.image.as_ref()) {
+            let size = fit(media.width, media.height, vec2(400.0, 300.0));
+            let source = media.proxy_url.as_deref().unwrap_or(&media.url);
+            let uri = crate::media::gifv(embed)
+                .or_else(|| crate::media::embed_picture(&media.url, media.proxy_url.as_deref()))
+                .unwrap_or_else(|| resized(source, size));
+            ui.add_space(4.0);
+            ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).corner_radius(6.0));
+            return;
+        }
+    let accent = embed.color.and_then(theme::role_color).unwrap_or(theme::FAINT);
+    ui.add_space(4.0);
+    let response = fill(theme::EMBED)
+        .corner_radius(4.0)
+        .inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 12 })
+        .show(ui, |ui| {
+            ui.set_max_width(480.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
+            if let Some(author) = embed.author.as_ref().filter(|a| !a.name.is_empty()) {
+                ui.label(RichText::new(&author.name).font(theme::bold(13.0)).color(theme::BRIGHT));
+            }
+            if let Some(title) = &embed.title {
+                match &embed.url {
+                    Some(url) => {
+                        ui.hyperlink_to(RichText::new(title).font(theme::bold(15.0)).color(theme::LINK), url);
+                    }
+                    None => {
+                        ui.label(RichText::new(title).font(theme::bold(15.0)).color(theme::BRIGHT));
+                    }
+                }
+            }
+            let resolve = resolver(store, guild, message);
+            if let Some(description) = &embed.description {
+                markup::show(ui, &markup::parse(description, &resolve), theme::TEXT);
+            }
+            for field in &embed.fields {
+                ui.label(RichText::new(&field.name).font(theme::bold(13.5)).color(theme::BRIGHT));
+                markup::show(ui, &markup::parse(&field.value, &resolve), theme::TEXT);
+            }
+            if let Some(media) = embed.image.as_ref().or(embed.thumbnail.as_ref()) {
+                let size = fit(media.width, media.height, vec2(440.0, 260.0));
+                let source = media.proxy_url.as_deref().unwrap_or(&media.url);
+                let uri = crate::media::embed_picture(&media.url, media.proxy_url.as_deref()).unwrap_or_else(|| resized(source, size));
+                ui.add_space(4.0);
+                ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).corner_radius(4.0));
+            }
+            if let Some(footer) = embed.footer.as_ref().filter(|f| !f.name.is_empty()) {
+                ui.label(RichText::new(&footer.name).size(12.0).color(theme::MUTED));
+            }
+        });
+    let rect = response.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(rect.min, vec2(4.0, rect.height())),
+        CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 },
+        accent,
+    );
+}
+
+fn sticker_view(ui: &mut Ui, sticker: &StickerItem) {
+    // Lottie stickers (format 3) need a vector renderer; their name stands in.
+    let Some(url) = crate::media::sticker(sticker) else {
+        ui.label(RichText::new(format!("[sticker: {}]", sticker.name)).color(theme::MUTED));
+        return;
+    };
+    ui.add(egui::Image::from_uri(url).fit_to_exact_size(vec2(160.0, 160.0))).on_hover_text(&sticker.name);
+}
+
+fn reactions_view(ui: &mut Ui, reactions: &[Reaction]) {
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for reaction in reactions {
+            let (bg, border) = if reaction.me {
+                (theme::ACCENT.gamma_multiply(0.15), theme::ACCENT)
+            } else {
+                (theme::EMBED, theme::EMBED)
+            };
+            fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(8.0).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match crate::media::emoji(&reaction.emoji) {
+                        Some(url) => {
+                            ui.add(egui::Image::from_uri(url).fit_to_exact_size(vec2(16.0, 16.0)));
+                        }
+                        None => {
+                            ui.label(RichText::new(reaction.emoji.name.clone().unwrap_or_default()).size(15.0));
+                        }
+                    }
+                    let color = if reaction.me { theme::ACCENT } else { theme::MUTED };
+                    ui.label(RichText::new(reaction.count.to_string()).font(theme::bold(13.0)).color(color));
+                });
+            });
+        }
+    });
+}

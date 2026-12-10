@@ -1,0 +1,169 @@
+//! `--demo`: made-up servers and messages, with no network and no account, to check the
+//! interface without logging in.
+
+use crate::discord::model::*;
+use crate::state::{Guild, ReadMark, Store, View, build_tree};
+
+const EPOCH_MS: u64 = 1_420_070_400_000;
+
+fn id_minutes_ago(minutes: u64, salt: u64) -> Id {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    Id(((now - minutes * 60_000 - EPOCH_MS) << 22) | salt)
+}
+
+fn user(id: u64, name: &str, avatar_slot: u64) -> User {
+    // Ids chosen so `(id >> 22) % 6` picks the default avatar color.
+    User { id: Id((id << 22) | avatar_slot), username: name.to_lowercase(), global_name: Some(name.to_owned()), ..Default::default() }
+}
+
+fn text_channel(id: u64, name: &str, parent: Option<u64>, position: i32, kind: u8) -> Channel {
+    Channel {
+        id: Id(id),
+        kind,
+        name: Some(name.to_owned()),
+        parent_id: parent.map(Id),
+        position,
+        topic: (name == "general").then(|| "Talk about anything. Be nice.".to_owned()),
+        ..Default::default()
+    }
+}
+
+fn message(id: Id, channel: u64, author: &User, content: &str) -> Message {
+    Message {
+        id,
+        channel_id: Id(channel),
+        guild_id: Some(Id(10)),
+        author: author.clone(),
+        content: content.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// The demo account's own call: in the Lounge, with Ana talking.
+pub fn call() -> crate::app::Call {
+    crate::app::Call {
+        guild: Some(Id(10)),
+        channel: Id(111),
+        state: crate::voice::CallState::Connected,
+        speaking: [user(7, "Ana", 1).id].into_iter().collect(),
+    }
+}
+
+pub fn fill(store: &mut Store) -> View {
+    let me = user(6, "Ferris", 0);
+    let ana = user(7, "Ana", 1);
+    let leo = user(8, "Leo", 2);
+    let bot = User { bot: true, ..user(9, "Release Bot", 3) };
+
+    let everyone = Role { id: Id(10), name: "@everyone".into(), permissions: 1 << 10, ..Default::default() };
+    let mods = Role { id: Id(11), name: "mods".into(), color: 0x3ba55c, position: 2, ..Default::default() };
+    let mut general_guild = Guild {
+        id: Id(10),
+        name: "Rust Club".into(),
+        roles: vec![everyone, mods],
+        my_roles: Some(vec![]),
+        channels: vec![
+            text_channel(100, "Text channels", None, 0, channel_kind::CATEGORY),
+            text_channel(101, "general", Some(100), 0, channel_kind::TEXT),
+            text_channel(102, "announcements", Some(100), 1, channel_kind::ANNOUNCEMENT),
+            text_channel(103, "help", Some(100), 2, channel_kind::TEXT),
+            text_channel(104, "showcase", Some(100), 3, channel_kind::TEXT),
+            text_channel(110, "Voice", None, 1, channel_kind::CATEGORY),
+            text_channel(111, "Lounge", Some(110), 0, channel_kind::VOICE),
+        ],
+        ..Default::default()
+    };
+    general_guild.channels.iter_mut().for_each(|c| c.guild_id = Some(Id(10)));
+    general_guild.channels[3].last_message_id = Some(id_minutes_ago(3, 1));
+    general_guild.channels[4].last_message_id = Some(id_minutes_ago(2, 1));
+
+    let other = |id: u64, name: &str| Guild {
+        id: Id(id),
+        name: name.into(),
+        roles: vec![Role { id: Id(id), permissions: 1 << 10, ..Default::default() }],
+        my_roles: Some(vec![]),
+        channels: vec![Channel { id: Id(id + 1), guild_id: Some(Id(id)), name: Some("general".into()), ..Default::default() }],
+        ..Default::default()
+    };
+    store.guilds = vec![general_guild, other(20, "Design Lab"), other(30, "Night Owls Gaming"), other(40, "Open Source Café")];
+    for guild in &mut store.guilds {
+        guild.tree = build_tree(guild, me.id);
+    }
+
+    store.reads.insert(Id(103), ReadMark { last_read: Some(id_minutes_ago(60, 0)), mentions: 0 });
+    store.reads.insert(Id(104), ReadMark { last_read: Some(id_minutes_ago(60, 0)), mentions: 2 });
+
+    store.dms = vec![
+        Channel { id: Id(500), kind: channel_kind::DM, recipients: vec![ana.clone()], ..Default::default() },
+        Channel { id: Id(501), kind: channel_kind::DM, recipients: vec![leo.clone()], ..Default::default() },
+    ];
+
+    let mut reply = message(id_minutes_ago(30, 2), 101, &leo, "Is the new build out yet? 👀");
+    reply.reactions = vec![Reaction { emoji: Emoji { name: Some("👍".into()), ..Default::default() }, count: 3, me: true }];
+    let mut answer =
+        message(id_minutes_ago(29, 3), 101, &ana, &format!("Yes! <@{}> shipped it this morning. Notes: https://example.com/notes", me.id));
+    answer.referenced_message = Some(Box::new(reply.clone()));
+    answer.mentions = vec![me.clone()];
+    let mut release = message(id_minutes_ago(20, 4), 101, &bot, "");
+    release.embeds = vec![Embed {
+        title: Some("Chigocord 0.1.0".into()),
+        url: Some("https://example.com/release".into()),
+        description: Some("**Faster startup**: the window opens with cached content while the gateway connects.\n- QR login\n- zlib-stream gateway".into()),
+        color: Some(0x7385d8),
+        fields: vec![EmbedField { name: "Binary".into(), value: "`chigocord.exe`".into() }],
+        footer: Some(EmbedText { name: "Released just now".into() }),
+        ..Default::default()
+    }];
+    let mut gif = message(id_minutes_ago(3, 9), 101, &ana, "");
+    gif.embeds = vec![Embed {
+        kind: Some("gifv".into()),
+        url: Some("https://tenor.com/view/discord-uwu-oo-o-gif-19163518".into()),
+        thumbnail: Some(EmbedMedia {
+            url: "https://media.tenor.com/gu_pecZ_PLoAAAAd/discord-uwu.gif".into(),
+            width: Some(220),
+            height: Some(222),
+            ..Default::default()
+        }),
+        video: Some(EmbedMedia { url: "https://media.tenor.com/gu_pecZ_PLoAAAPo/discord-uwu.mp4".into(), ..Default::default() }),
+        ..Default::default()
+    }];
+    let messages = vec![
+        reply,
+        answer,
+        message(id_minutes_ago(29, 5), 101, &ana, "It opens before you can blink. ~~Electron~~ *native*, written in __Rust__."),
+        release,
+        message(id_minutes_ago(12, 6), 101, &me, "Here is the hot path:\n```rust\nfn main() {\n    println!(\"hello from chigocord\");\n}\n```"),
+        message(id_minutes_ago(11, 7), 101, &me, "> zero JavaScript\nand `0` Chromium processes"),
+        message(id_minutes_ago(5, 8), 101, &leo, "Ping the <@&11> when it lands in <#102> 🚀"),
+        gif,
+    ];
+    let log = store.log(Id(101));
+    log.messages = messages.into_iter().map(|m| (m.id, m)).collect();
+    log.reached_start = true;
+    log.fresh = true;
+
+    store.typing.insert(Id(101), vec![(ana.id, "Ana".into(), std::time::Instant::now() + std::time::Duration::from_secs(3600))]);
+
+    // Voice: three people in the Lounge (one streaming), and Leo calling.
+    let mia = user(12, "Mia", 4);
+    let in_lounge = |user: &User, self_mute: bool, self_stream: bool| VoiceState {
+        guild_id: Some(Id(10)),
+        channel_id: Some(Id(111)),
+        user_id: user.id,
+        self_mute,
+        self_stream,
+        ..Default::default()
+    };
+    for state in [in_lounge(&me, false, false), in_lounge(&ana, false, false), in_lounge(&mia, true, true)] {
+        store.voice_state_update(state);
+    }
+    for person in [&ana, &leo, &mia] {
+        store.people.insert(person.id, person.clone());
+    }
+    let leo_in_call = VoiceState { channel_id: Some(Id(501)), user_id: leo.id, ..Default::default() };
+    store.call_upsert(Call { channel_id: Id(501), ringing: vec![me.id], voice_states: vec![leo_in_call] });
+
+    store.me = Some(me);
+    store.reindex();
+    View::Guild { guild: Id(10), channel: Some(Id(101)) }
+}

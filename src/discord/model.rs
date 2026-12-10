@@ -1,0 +1,736 @@
+//! Discord API objects, parsed leniently: every field the client does not need is ignored and a
+//! `null` where a value is expected becomes the default, so a shape change on Discord's side
+//! degrades one field instead of failing a whole payload.
+
+use std::fmt;
+
+use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, Serialize, Serializer};
+
+/// Discord's epoch (2015-01-01) in Unix milliseconds.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+/// A snowflake id. Discord sends them as strings; the client keeps them as numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Id(pub u64);
+
+impl Id {
+    pub fn timestamp_ms(self) -> u64 {
+        (self.0 >> 22) + DISCORD_EPOCH_MS
+    }
+
+    /// A snowflake for "now", used as a message nonce the way the official clients do.
+    pub fn now() -> Id {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(DISCORD_EPOCH_MS);
+        Id(ms.saturating_sub(DISCORD_EPOCH_MS) << 22)
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for Id {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct IdVisitor;
+        impl Visitor<'_> for IdVisitor {
+            type Value = Id;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a snowflake")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Id, E> {
+                Ok(Id(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Id, E> {
+                Ok(Id(v.max(0) as u64))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Id, E> {
+                v.parse().map(Id).map_err(E::custom)
+            }
+        }
+        d.deserialize_any(IdVisitor)
+    }
+}
+
+/// `null` (or a missing field, with `#[serde(default)]`) becomes the type's default.
+pub fn nd<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Permission bit sets arrive as decimal strings (they no longer fit in a JSON number).
+fn permissions<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    struct PermVisitor;
+    impl Visitor<'_> for PermVisitor {
+        type Value = u64;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a permission bit set")
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+            Ok(v as u64)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<u64, E> {
+            Ok(v.parse().unwrap_or(0))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<u64, E> {
+            Ok(0)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<u64, E> {
+            Ok(0)
+        }
+    }
+    d.deserialize_any(PermVisitor)
+}
+
+/// Overwrite targets are `0`/`1` in current payloads and `"role"`/`"member"` in old ones.
+fn overwrite_kind<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    struct KindVisitor;
+    impl Visitor<'_> for KindVisitor {
+        type Value = u8;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an overwrite type")
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u8, E> {
+            Ok(v as u8)
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u8, E> {
+            Ok(v as u8)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<u8, E> {
+            Ok(if v == "member" { 1 } else { 0 })
+        }
+    }
+    d.deserialize_any(KindVisitor)
+}
+
+/// Nonces are strings from the official clients and numbers from some others.
+fn nonce<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+pub const CDN: &str = "https://cdn.discordapp.com";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct User {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default, deserialize_with = "nd")]
+    pub bot: bool,
+}
+
+impl User {
+    pub fn display_name(&self) -> &str {
+        self.global_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.username)
+    }
+
+    pub fn avatar_url(&self, size: u32) -> String {
+        match &self.avatar {
+            Some(hash) => format!("{CDN}/avatars/{}/{hash}.png?size={size}", self.id),
+            None => format!("{CDN}/embed/avatars/{}.png", (self.id.0 >> 22) % 6),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Role {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default, deserialize_with = "permissions")]
+    pub permissions: u64,
+    #[serde(default, deserialize_with = "nd")]
+    pub position: i32,
+    #[serde(default, deserialize_with = "nd")]
+    pub color: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Overwrite {
+    pub id: Id,
+    #[serde(rename = "type", default, deserialize_with = "overwrite_kind")]
+    pub kind: u8,
+    #[serde(default, deserialize_with = "permissions")]
+    pub allow: u64,
+    #[serde(default, deserialize_with = "permissions")]
+    pub deny: u64,
+}
+
+pub mod channel_kind {
+    pub const TEXT: u8 = 0;
+    pub const DM: u8 = 1;
+    pub const VOICE: u8 = 2;
+    pub const GROUP_DM: u8 = 3;
+    pub const CATEGORY: u8 = 4;
+    pub const ANNOUNCEMENT: u8 = 5;
+    pub const STAGE: u8 = 13;
+    pub const FORUM: u8 = 15;
+    pub const MEDIA: u8 = 16;
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Channel {
+    pub id: Id,
+    #[serde(rename = "type", default, deserialize_with = "nd")]
+    pub kind: u8,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "nd")]
+    pub position: i32,
+    #[serde(default)]
+    pub parent_id: Option<Id>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub last_message_id: Option<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub permission_overwrites: Vec<Overwrite>,
+    #[serde(default, deserialize_with = "nd")]
+    pub recipients: Vec<User>,
+    #[serde(default, deserialize_with = "nd")]
+    pub recipient_ids: Vec<Id>,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+impl Channel {
+    pub fn is_text(&self) -> bool {
+        use channel_kind::*;
+        matches!(self.kind, TEXT | ANNOUNCEMENT | DM | GROUP_DM)
+    }
+
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind, channel_kind::VOICE | channel_kind::STAGE)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Member {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub user_id: Option<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub roles: Vec<Id>,
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+impl Member {
+    pub fn id(&self) -> Option<Id> {
+        self.user_id.or(self.user.as_ref().map(|u| u.id))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GuildProperties {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<Id>,
+}
+
+/// A guild as READY and GUILD_CREATE send it, in either the flat or the `properties` layout.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawGuild {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub unavailable: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<Id>,
+    #[serde(default)]
+    pub properties: Option<GuildProperties>,
+    #[serde(default, deserialize_with = "nd")]
+    pub channels: Vec<Channel>,
+    #[serde(default, deserialize_with = "nd")]
+    pub roles: Vec<Role>,
+    #[serde(default, deserialize_with = "nd")]
+    pub members: Vec<Member>,
+    #[serde(default, deserialize_with = "nd")]
+    pub voice_states: Vec<VoiceState>,
+}
+
+/// Who is in which voice channel or call, and how.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct VoiceState {
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    pub user_id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub self_mute: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub self_deaf: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub mute: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub deaf: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub self_video: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub self_stream: bool,
+    #[serde(default)]
+    pub member: Option<Member>,
+}
+
+/// Where the voice connection for this account goes.
+#[derive(Clone, Debug, Deserialize)]
+pub struct VoiceServer {
+    pub token: String,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    /// `None` while Discord is still picking a server.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+/// A call in a direct message or group.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Call {
+    pub channel_id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub ringing: Vec<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub voice_states: Vec<VoiceState>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CallDelete {
+    pub channel_id: Id,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReadStateEntry {
+    pub id: Id,
+    #[serde(default)]
+    pub last_message_id: Option<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub mention_count: u32,
+    #[serde(default, deserialize_with = "nd")]
+    pub read_state_type: u8,
+}
+
+/// `read_state` is a plain list in old payloads and `{ entries, version, partial }` in new ones.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ReadState {
+    List(Vec<ReadStateEntry>),
+    Versioned {
+        #[serde(default, deserialize_with = "nd")]
+        entries: Vec<ReadStateEntry>,
+    },
+}
+
+impl ReadState {
+    pub fn into_entries(self) -> Vec<ReadStateEntry> {
+        match self {
+            ReadState::List(entries) | ReadState::Versioned { entries } => entries,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ChannelOverride {
+    pub channel_id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GuildSettings {
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub muted: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub channel_overrides: Vec<ChannelOverride>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum GuildSettingsList {
+    List(Vec<GuildSettings>),
+    Versioned {
+        #[serde(default, deserialize_with = "nd")]
+        entries: Vec<GuildSettings>,
+    },
+}
+
+impl GuildSettingsList {
+    pub fn into_entries(self) -> Vec<GuildSettings> {
+        match self {
+            GuildSettingsList::List(entries) | GuildSettingsList::Versioned { entries } => entries,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Ready {
+    pub user: User,
+    pub session_id: String,
+    #[serde(default)]
+    pub resume_gateway_url: Option<String>,
+    #[serde(default, deserialize_with = "nd")]
+    pub guilds: Vec<RawGuild>,
+    #[serde(default, deserialize_with = "nd")]
+    pub private_channels: Vec<Channel>,
+    #[serde(default, deserialize_with = "nd")]
+    pub users: Vec<User>,
+    #[serde(default, deserialize_with = "nd")]
+    pub merged_members: Vec<Vec<Member>>,
+    #[serde(default)]
+    pub read_state: Option<ReadState>,
+    #[serde(default)]
+    pub user_guild_settings: Option<GuildSettingsList>,
+    /// Sent to clients that do not ask for protobuf settings; only the folders are read.
+    #[serde(default)]
+    pub user_settings: Option<LegacyUserSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LegacyUserSettings {
+    #[serde(default, deserialize_with = "nd")]
+    pub guild_folders: Vec<DiscordFolder>,
+}
+
+/// A folder as Discord keeps it; one without an id is a lone server.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DiscordFolder {
+    #[serde(default)]
+    pub id: Option<Id>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default, deserialize_with = "nd")]
+    pub guild_ids: Vec<Id>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Attachment {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub filename: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default, deserialize_with = "nd")]
+    pub size: u64,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        match &self.content_type {
+            Some(kind) => kind.starts_with("image/"),
+            None => {
+                let name = self.filename.to_ascii_lowercase();
+                [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|ext| name.ends_with(ext))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct EmbedMedia {
+    #[serde(default, deserialize_with = "nd")]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct EmbedText {
+    #[serde(default, alias = "text", deserialize_with = "nd")]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct EmbedField {
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Embed {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default)]
+    pub author: Option<EmbedText>,
+    #[serde(default)]
+    pub footer: Option<EmbedText>,
+    #[serde(default)]
+    pub image: Option<EmbedMedia>,
+    #[serde(default)]
+    pub thumbnail: Option<EmbedMedia>,
+    #[serde(default)]
+    pub video: Option<EmbedMedia>,
+    #[serde(default, deserialize_with = "nd")]
+    pub fields: Vec<EmbedField>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Emoji {
+    #[serde(default)]
+    pub id: Option<Id>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "nd")]
+    pub animated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Reaction {
+    #[serde(default)]
+    pub emoji: Emoji,
+    #[serde(default, deserialize_with = "nd")]
+    pub count: u32,
+    #[serde(default, deserialize_with = "nd")]
+    pub me: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct StickerItem {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub format_type: u8,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Message {
+    pub id: Id,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub author: User,
+    #[serde(default, deserialize_with = "nd")]
+    pub content: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub timestamp: String,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default, deserialize_with = "nd")]
+    pub attachments: Vec<Attachment>,
+    #[serde(default, deserialize_with = "nd")]
+    pub embeds: Vec<Embed>,
+    #[serde(default, deserialize_with = "nd")]
+    pub mentions: Vec<User>,
+    #[serde(default, deserialize_with = "nd")]
+    pub mention_roles: Vec<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub mention_everyone: bool,
+    #[serde(rename = "type", default, deserialize_with = "nd")]
+    pub kind: u8,
+    #[serde(default)]
+    pub referenced_message: Option<Box<Message>>,
+    #[serde(default, deserialize_with = "nonce", skip_serializing)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub member: Option<Member>,
+    #[serde(default, deserialize_with = "nd")]
+    pub reactions: Vec<Reaction>,
+    #[serde(default, deserialize_with = "nd")]
+    pub sticker_items: Vec<StickerItem>,
+}
+
+impl Message {
+    pub fn author_name(&self) -> &str {
+        self.member.as_ref().and_then(|m| m.nick.as_deref()).unwrap_or_else(|| self.author.display_name())
+    }
+}
+
+/// MESSAGE_UPDATE carries only the fields that changed.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MessageUpdate {
+    pub id: Id,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub embeds: Option<Vec<Embed>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<Attachment>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MessageDelete {
+    #[serde(default)]
+    pub id: Option<Id>,
+    #[serde(default, deserialize_with = "nd")]
+    pub ids: Vec<Id>,
+    pub channel_id: Id,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReactionEvent {
+    pub user_id: Id,
+    pub channel_id: Id,
+    pub message_id: Id,
+    #[serde(default)]
+    pub emoji: Emoji,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TypingStart {
+    pub channel_id: Id,
+    pub user_id: Id,
+    #[serde(default)]
+    pub member: Option<Member>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MessageAck {
+    pub channel_id: Id,
+    #[serde(default)]
+    pub message_id: Option<Id>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GuildDelete {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub unavailable: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RoleEvent {
+    pub guild_id: Id,
+    #[serde(default)]
+    pub role: Option<Role>,
+    #[serde(default)]
+    pub role_id: Option<Id>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MemberUpdate {
+    pub guild_id: Id,
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default, deserialize_with = "nd")]
+    pub roles: Vec<Id>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GuildUpdate {
+    pub id: Id,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<Id>,
+    #[serde(default)]
+    pub roles: Option<Vec<Role>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::discord::model::*;
+
+    #[test]
+    fn ids_parse_from_strings_and_numbers() {
+        let a: Id = serde_json::from_str("\"175928847299117063\"").unwrap();
+        let b: Id = serde_json::from_str("175928847299117063").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(serde_json::to_string(&a).unwrap(), "\"175928847299117063\"");
+        assert_eq!(a.timestamp_ms(), 1_462_015_105_796);
+    }
+
+    #[test]
+    fn nulls_become_defaults() {
+        let channel: Channel = serde_json::from_str(
+            r#"{"id":"1","type":0,"name":null,"position":null,"permission_overwrites":null,
+                "recipients":null,"last_message_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(channel.position, 0);
+        assert!(channel.permission_overwrites.is_empty());
+    }
+
+    #[test]
+    fn overwrites_accept_both_type_spellings() {
+        let a: Overwrite = serde_json::from_str(r#"{"id":"1","type":1,"allow":"1024","deny":"0"}"#).unwrap();
+        let b: Overwrite = serde_json::from_str(r#"{"id":"1","type":"member","allow":1024,"deny":0}"#).unwrap();
+        assert_eq!((a.kind, a.allow), (1, 1024));
+        assert_eq!((b.kind, b.allow), (1, 1024));
+    }
+
+    #[test]
+    fn read_state_accepts_both_layouts() {
+        let list: ReadState = serde_json::from_str(r#"[{"id":"5","last_message_id":"9","mention_count":2}]"#).unwrap();
+        let versioned: ReadState =
+            serde_json::from_str(r#"{"version":3,"partial":false,"entries":[{"id":"5","last_message_id":"9"}]}"#).unwrap();
+        assert_eq!(list.into_entries()[0].mention_count, 2);
+        assert_eq!(versioned.into_entries()[0].last_message_id, Some(Id(9)));
+    }
+
+    #[test]
+    fn nonce_accepts_numbers() {
+        let m: Message =
+            serde_json::from_str(r#"{"id":"1","channel_id":"2","author":{"id":"3","username":"a"},"nonce":123}"#).unwrap();
+        assert_eq!(m.nonce.as_deref(), Some("123"));
+    }
+}

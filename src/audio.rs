@@ -1,0 +1,380 @@
+//! Microphone and speakers for calls. The voice driver speaks 48 kHz stereo f32; devices use
+//! whatever Windows gives them, so audio is converted on the way in and out.
+//!
+//! The microphone also runs a simple voice-activity gate, so silence is not transmitted and
+//! others see the speaking ring only while the person talks, as in Discord.
+
+use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use songbird::input::core::io::MediaSource;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub const RATE: u32 = 48_000;
+/// The most audio kept waiting in either direction; older samples are dropped beyond it.
+const MAX_BUFFERED: Duration = Duration::from_millis(200);
+/// How long the gate stays open after the voice drops below the threshold.
+const HANGOVER: Duration = Duration::from_millis(400);
+
+/// Shared state the UI changes during a call.
+#[derive(Debug, Default)]
+pub struct Controls {
+    pub muted: AtomicBool,
+    pub deafened: AtomicBool,
+    /// Gate threshold as RMS × 10 000 (default 100 ≈ −40 dBFS).
+    pub threshold: AtomicU32,
+}
+
+impl Controls {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { threshold: AtomicU32::new(100), ..Default::default() })
+    }
+
+    /// Nothing is transmitted while muted or deafened (deafening mutes too, as in Discord).
+    pub fn silenced(&self) -> bool {
+        self.muted.load(Ordering::Relaxed) || self.deafened.load(Ordering::Relaxed)
+    }
+}
+
+/// Interleaved f32 samples between a device callback and the voice driver.
+pub struct Buffer {
+    samples: Mutex<VecDeque<f32>>,
+    ready: Condvar,
+    channels: usize,
+    rate: AtomicU32,
+}
+
+impl Buffer {
+    pub fn new(channels: usize, rate: u32) -> Arc<Self> {
+        Arc::new(Self { samples: Mutex::new(VecDeque::new()), ready: Condvar::new(), channels, rate: AtomicU32::new(rate) })
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    fn limit(&self) -> usize {
+        (self.rate() as usize * MAX_BUFFERED.as_millis() as usize / 1000) * self.channels
+    }
+
+    pub fn push(&self, data: &[f32]) {
+        let mut samples = self.samples.lock().expect("audio buffer lock");
+        samples.extend(data);
+        let limit = self.limit();
+        if samples.len() > limit {
+            let extra = samples.len() - limit;
+            // Whole frames only, so channels never swap.
+            samples.drain(..extra - extra % self.channels);
+        }
+        self.ready.notify_one();
+    }
+
+    fn clear(&self) {
+        self.samples.lock().expect("audio buffer lock").clear();
+    }
+}
+
+/// The microphone as a byte stream for songbird's raw f32 input. Reads wait briefly for audio
+/// and fall back to silence, so a stalled device never ends the track.
+pub struct MicSource {
+    buffer: Arc<Buffer>,
+}
+
+impl MicSource {
+    pub fn new(buffer: Arc<Buffer>) -> Self {
+        Self { buffer }
+    }
+}
+
+impl Read for MicSource {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let wanted = (out.len() / 4).max(1);
+        let samples = self.buffer.samples.lock().expect("audio buffer lock");
+        let (mut samples, _) = self
+            .buffer
+            .ready
+            .wait_timeout_while(samples, Duration::from_millis(30), |s| s.is_empty())
+            .expect("audio buffer lock");
+        if samples.is_empty() {
+            // 10 ms of silence.
+            let silence = (RATE as usize / 100 * self.buffer.channels).min(wanted);
+            out[..silence * 4].fill(0);
+            return Ok(silence * 4);
+        }
+        let n = wanted.min(samples.len());
+        for (chunk, sample) in out.chunks_exact_mut(4).zip(samples.drain(..n)) {
+            chunk.copy_from_slice(&sample.to_le_bytes());
+        }
+        Ok(n * 4)
+    }
+}
+
+impl Seek for MicSource {
+    fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "live input"))
+    }
+}
+
+impl MediaSource for MicSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Linear resampling of interleaved frames, keeping its position across calls.
+pub struct Resampler {
+    /// Input frames per output frame.
+    step: f64,
+    position: f64,
+    channels: usize,
+    last: Vec<f32>,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32, channels: usize) -> Self {
+        Self { step: from as f64 / to as f64, position: 0.0, channels, last: vec![0.0; channels] }
+    }
+
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let ch = self.channels;
+        let frames = input.len() / ch;
+        if frames == 0 {
+            return;
+        }
+        if (self.step - 1.0).abs() < f64::EPSILON {
+            out.extend_from_slice(&input[..frames * ch]);
+            return;
+        }
+        // Frame 0 is the last one of the previous call, frames 1..=n are this input.
+        let frame = |i: usize, c: usize| if i == 0 { self.last[c] } else { input[(i - 1) * ch + c] };
+        while self.position + 1.0 <= frames as f64 {
+            let i = self.position as usize;
+            let t = (self.position - i as f64) as f32;
+            for c in 0..ch {
+                out.push(frame(i, c) * (1.0 - t) + frame(i + 1, c) * t);
+            }
+            self.position += self.step;
+        }
+        self.position -= frames as f64;
+        self.last.copy_from_slice(&input[(frames - 1) * ch..frames * ch]);
+    }
+}
+
+/// What the audio thread tells the call.
+#[derive(Debug)]
+pub enum Signal {
+    /// The voice gate opened or closed.
+    Speaking(bool),
+    Failed(String),
+}
+
+/// Open devices; dropping this closes them.
+pub struct Devices {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Opens the default microphone and speakers on their own thread (cpal streams must stay on
+/// the thread that made them). The mic feeds `mic` at 48 kHz stereo; `speaker` is drained at
+/// the output device's own rate, which is written into it.
+pub fn open(mic: Arc<Buffer>, speaker: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Devices {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || {
+            let host = cpal::default_host();
+            let input = host.default_input_device().ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
+                capture(&device, mic, controls.clone(), signals.clone())
+            });
+            let output = host.default_output_device().ok_or_else(|| "No speakers found.".to_owned()).and_then(|device| {
+                playback(&device, speaker, controls)
+            });
+            for error in [input.as_ref().err(), output.as_ref().err()].into_iter().flatten() {
+                let _ = signals.send(Signal::Failed(error.clone()));
+            }
+            // Keep the streams alive until the call ends.
+            let _ = stopped.recv();
+            drop(input);
+            drop(output);
+        })
+        .ok();
+    Devices { stop: Some(stop), thread }
+}
+
+fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Result<cpal::Stream, String> {
+    let supported = device.default_input_config().map_err(|e| format!("Microphone: {e}"))?;
+    let format = supported.sample_format();
+    let config = supported.config();
+    let channels = config.channels as usize;
+    let mut resampler = Resampler::new(config.sample_rate, RATE, 1);
+    let mut mono = Vec::new();
+    let mut resampled = Vec::new();
+    let mut stereo = Vec::new();
+    let mut gate_open = false;
+    let mut last_loud = Instant::now() - HANGOVER;
+    let mut on_samples = move |samples: &mut dyn Iterator<Item = f32>| {
+        mono.clear();
+        let mut frame_sum = 0.0;
+        for (i, sample) in samples.enumerate() {
+            frame_sum += sample;
+            if i % channels == channels - 1 {
+                mono.push(frame_sum / channels as f32);
+                frame_sum = 0.0;
+            }
+        }
+        let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len().max(1) as f32).sqrt();
+        let threshold = controls.threshold.load(Ordering::Relaxed) as f32 / 10_000.0;
+        if rms >= threshold {
+            last_loud = Instant::now();
+        }
+        let open = last_loud.elapsed() < HANGOVER && !controls.silenced();
+        if open != gate_open {
+            gate_open = open;
+            let _ = signals.send(Signal::Speaking(open));
+        }
+        resampled.clear();
+        resampler.process(&mono, &mut resampled);
+        stereo.clear();
+        for sample in &resampled {
+            let value = if open { *sample } else { 0.0 };
+            stereo.push(value);
+            stereo.push(value);
+        }
+        mic.push(&stereo);
+    };
+    let error = |e: cpal::Error| crate::cache::debug_log(&format!("microphone error: {e}"));
+    let stream = match format {
+        cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
+            config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| on_samples(&mut data.iter().copied()),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
+            config,
+            move |data: &[i16], _: &cpal::InputCallbackInfo| on_samples(&mut data.iter().map(|s| *s as f32 / 32_768.0)),
+            error,
+            None,
+        ),
+        other => return Err(format!("Microphone format {other:?} is not supported.")),
+    }
+    .map_err(|e| format!("Microphone: {e}"))?;
+    stream.play().map_err(|e| format!("Microphone: {e}"))?;
+    Ok(stream)
+}
+
+fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>) -> Result<cpal::Stream, String> {
+    let supported = device.default_output_config().map_err(|e| format!("Speakers: {e}"))?;
+    let format = supported.sample_format();
+    let config = supported.config();
+    let channels = config.channels as usize;
+    speaker.rate.store(config.sample_rate, Ordering::Relaxed);
+    // Wait for ~60 ms of audio after running dry, so playback does not crackle.
+    let prime = (config.sample_rate as usize * 60 / 1000) * 2;
+    let mut primed = false;
+    let mut next_frame = move |out: &mut dyn FnMut(usize, f32)| {
+        let mut samples = speaker.samples.lock().expect("audio buffer lock");
+        if controls.deafened.load(Ordering::Relaxed) {
+            samples.clear();
+        }
+        if !primed && samples.len() >= prime {
+            primed = true;
+        }
+        let (left, right) = if primed && samples.len() >= 2 {
+            (samples.pop_front().unwrap_or(0.0), samples.pop_front().unwrap_or(0.0))
+        } else {
+            primed = false;
+            (0.0, 0.0)
+        };
+        for c in 0..channels {
+            let value = match (channels, c) {
+                (1, _) => (left + right) / 2.0,
+                (_, 0) => left,
+                (_, 1) => right,
+                _ => 0.0,
+            };
+            out(c, value);
+        }
+    };
+    let error = |e: cpal::Error| crate::cache::debug_log(&format!("speaker error: {e}"));
+    let stream = match format {
+        cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
+            config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    next_frame(&mut |c, v| frame[c] = v);
+                }
+            },
+            error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
+            config,
+            move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    next_frame(&mut |c, v| frame[c] = (v.clamp(-1.0, 1.0) * 32_767.0) as i16);
+                }
+            },
+            error,
+            None,
+        ),
+        other => return Err(format!("Speaker format {other:?} is not supported.")),
+    }
+    .map_err(|e| format!("Speakers: {e}"))?;
+    stream.play().map_err(|e| format!("Speakers: {e}"))?;
+    Ok(stream)
+}
+
+/// Empties a buffer, e.g. when deafening so stale audio does not play on undeafen.
+pub fn flush(buffer: &Buffer) {
+    buffer.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::audio::*;
+
+    #[test]
+    fn resampler_keeps_the_rate_ratio() {
+        let mut resampler = Resampler::new(44_100, 48_000, 1);
+        let mut out = Vec::new();
+        let input = vec![0.5; 441];
+        for _ in 0..100 {
+            resampler.process(&input, &mut out);
+        }
+        // One second in, one second out (within a frame).
+        assert!((out.len() as i64 - 48_000).abs() <= 1, "{}", out.len());
+        // The first frames ease in from the silence before the stream started.
+        assert!(out.iter().skip(2).all(|s| (*s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn mic_source_never_ends() {
+        let buffer = Buffer::new(2, RATE);
+        let mut source = MicSource::new(buffer.clone());
+        let mut bytes = [1u8; 64];
+        let n = source.read(&mut bytes).unwrap();
+        assert!(n > 0 && bytes[..n].iter().all(|b| *b == 0), "silence when nothing was captured");
+        buffer.push(&[0.25, -0.25]);
+        let n = source.read(&mut bytes).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.25);
+    }
+}
