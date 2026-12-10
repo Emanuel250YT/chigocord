@@ -162,10 +162,21 @@ pub fn picture_items(ui: &mut Ui, picture: &Viewer) {
     }
 }
 
-/// Puts the picture's pixels on the clipboard (the first frame of an animation), from the bytes
+/// The picture's file, as downloaded for the chat.
+fn picture_file(ctx: &egui::Context, picture: &Viewer) -> Option<(Vec<u8>, Option<String>)> {
+    if let Some((bytes, mime)) = crate::images::stored(&picture.uri) {
+        return Some((bytes, mime.map(str::to_owned)));
+    }
+    match ctx.try_load_bytes(&picture.uri) {
+        Ok(egui::load::BytesPoll::Ready { bytes, mime, .. }) => Some((bytes.to_vec(), mime)),
+        _ => None,
+    }
+}
+
+/// Puts the picture's pixels on the clipboard (the first frame of an animation), from the file
 /// already downloaded for the chat.
 fn copy_picture(ctx: &egui::Context, picture: &Viewer) {
-    let Ok(egui::load::BytesPoll::Ready { bytes, .. }) = ctx.try_load_bytes(&picture.uri) else { return };
+    let Some((bytes, _)) = picture_file(ctx, picture) else { return };
     let Ok(image) = image::load_from_memory(&bytes) else { return };
     let image = image.to_rgba8();
     let data = arboard::ImageData {
@@ -178,7 +189,7 @@ fn copy_picture(ctx: &egui::Context, picture: &Viewer) {
 
 /// Asks where to save the picture's file, as downloaded.
 fn save_picture(ctx: &egui::Context, picture: &Viewer) {
-    let Ok(egui::load::BytesPoll::Ready { bytes, mime, .. }) = ctx.try_load_bytes(&picture.uri) else { return };
+    let Some((bytes, mime)) = picture_file(ctx, picture) else { return };
     let extension = match mime.as_deref() {
         Some("image/gif") => "gif",
         Some("image/webp") => "webp",
@@ -193,7 +204,6 @@ fn save_picture(ctx: &egui::Context, picture: &Viewer) {
         .filter(|name| !name.is_empty())
         .map(|name| if name.contains('.') { name.to_owned() } else { format!("{name}.{extension}") })
         .unwrap_or_else(|| format!("image.{extension}"));
-    let bytes = bytes.to_vec();
     std::thread::spawn(move || {
         if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() {
             let _ = std::fs::write(path, bytes);

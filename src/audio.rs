@@ -36,6 +36,8 @@ pub struct Prefs {
     pub output: Option<String>,
     /// The voice gate opens above this level, in dBFS.
     pub sensitivity: f32,
+    /// Background noise is taken out of the microphone (`Denoiser`).
+    pub noise_suppression: bool,
 }
 
 /// Shared state the UI changes during a call.
@@ -45,13 +47,23 @@ pub struct Controls {
     pub deafened: AtomicBool,
     /// The gate's RMS threshold (linear, as `f32` bits).
     pub threshold: AtomicU32,
+    /// Whether the microphone goes through the `Denoiser`.
+    suppress: AtomicBool,
     /// The microphone and speakers to open, as in `Prefs`.
     devices: Mutex<(Option<String>, Option<String>)>,
 }
 
 impl Controls {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { threshold: AtomicU32::new(linear(DEFAULT_SENSITIVITY).to_bits()), ..Default::default() })
+        Arc::new(Self {
+            threshold: AtomicU32::new(linear(DEFAULT_SENSITIVITY).to_bits()),
+            suppress: AtomicBool::new(true),
+            ..Default::default()
+        })
+    }
+
+    fn suppressing(&self) -> bool {
+        self.suppress.load(Ordering::Relaxed)
     }
 
     /// Nothing is transmitted while muted or deafened (deafening mutes too, as in Discord).
@@ -70,6 +82,7 @@ impl Controls {
     /// Takes the person's choices; `true` when the devices changed and must be reopened.
     pub fn apply(&self, prefs: &Prefs) -> bool {
         self.threshold.store(linear(prefs.sensitivity).to_bits(), Ordering::Relaxed);
+        self.suppress.store(prefs.noise_suppression, Ordering::Relaxed);
         let next = (prefs.input.clone(), prefs.output.clone());
         let mut devices = self.devices.lock().expect("devices lock");
         let changed = *devices != next;
@@ -390,14 +403,100 @@ fn input_stream(device: &cpal::Device, mut on_mono: impl FnMut(&[f32], u32) + Se
     Ok(stream)
 }
 
+/// Noise suppression: RNNoise, a small neural network that tells a voice from steady noise
+/// (fans, air conditioning, hum) and takes the noise out, on 10 ms frames of 48 kHz audio.
+pub struct Denoiser {
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    /// Samples waiting for a whole frame, at 16-bit scale as RNNoise wants them.
+    pending: Vec<f32>,
+    frame: Vec<f32>,
+    warmed: bool,
+    /// How sure RNNoise is that the last frames held a voice (0 to 1).
+    pub speech: f32,
+}
+
+/// From this speech probability on, the gate treats a frame as voice.
+const SPEECH: f32 = 0.75;
+
+const DENOISE_FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+
+impl Default for Denoiser {
+    fn default() -> Self {
+        Self {
+            state: nnnoiseless::DenoiseState::new(),
+            pending: Vec::with_capacity(DENOISE_FRAME * 2),
+            frame: vec![0.0; DENOISE_FRAME],
+            warmed: false,
+            speech: 0.0,
+        }
+    }
+}
+
+impl Denoiser {
+    /// Cleans 48 kHz mono `input` (−1 to 1) into `out`, whole frames at a time; what is left
+    /// (under 10 ms) waits for the next call. `speech` becomes the highest voice probability of
+    /// the frames done (unchanged when none was).
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        self.pending.extend(input.iter().map(|s| s * 32_768.0));
+        let mut start = 0;
+        let mut speech: Option<f32> = None;
+        while self.pending.len() - start >= DENOISE_FRAME {
+            let probability = self.state.process_frame(&mut self.frame, &self.pending[start..start + DENOISE_FRAME]);
+            speech = Some(speech.map_or(probability, |s| s.max(probability)));
+            start += DENOISE_FRAME;
+            if self.warmed {
+                out.extend(self.frame.iter().map(|s| (s / 32_768.0).clamp(-1.0, 1.0)));
+            } else {
+                // The first frame carries fade-in artifacts.
+                self.warmed = true;
+                out.extend(std::iter::repeat_n(0.0, DENOISE_FRAME));
+            }
+        }
+        self.pending.drain(..start);
+        if let Some(speech) = speech {
+            self.speech = speech;
+        }
+    }
+}
+
+/// The microphone as it would be sent: at 48 kHz, through the `Denoiser` when it is on.
+#[derive(Default)]
+struct Voice {
+    resampler: Option<Resampler>,
+    resampled: Vec<f32>,
+    denoiser: Option<Denoiser>,
+    clean: Vec<f32>,
+}
+
+impl Voice {
+    /// The block as it would be sent, and whether it is loud enough to send: above `threshold`,
+    /// and with noise suppression on, also a voice (a fan never is, however loud).
+    fn process(&mut self, mono: &[f32], rate: u32, suppress: bool, threshold: f32) -> (&[f32], bool) {
+        self.resampled.clear();
+        self.resampler.get_or_insert_with(|| Resampler::new(rate, RATE, 1)).process(mono, &mut self.resampled);
+        let loud = |samples: &[f32]| !samples.is_empty() && rms(samples) >= threshold;
+        if !suppress {
+            // Starts afresh when turned back on.
+            self.denoiser = None;
+            return (&self.resampled, loud(&self.resampled));
+        }
+        self.clean.clear();
+        let denoiser = self.denoiser.get_or_insert_with(Denoiser::default);
+        denoiser.process(&self.resampled, &mut self.clean);
+        let speaking = denoiser.speech >= SPEECH;
+        (&self.clean, speaking && loud(&self.clean))
+    }
+}
+
 fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, signals: UnboundedSender<Signal>) -> Result<cpal::Stream, String> {
-    let mut resampler: Option<Resampler> = None;
-    let mut resampled = Vec::new();
+    let mut voice = Voice::default();
     let mut stereo = Vec::new();
     let mut gate_open = false;
     let mut last_loud = Instant::now() - HANGOVER;
     input_stream(device, move |mono, rate| {
-        if rms(mono) >= controls.threshold() {
+        // The gate listens to what would be sent, so suppressed noise does not open it.
+        let (samples, loud) = voice.process(mono, rate, controls.suppressing(), controls.threshold());
+        if loud {
             last_loud = Instant::now();
         }
         let open = last_loud.elapsed() < HANGOVER && !controls.silenced();
@@ -405,10 +504,8 @@ fn capture(device: &cpal::Device, mic: Arc<Buffer>, controls: Arc<Controls>, sig
             gate_open = open;
             let _ = signals.send(Signal::Speaking(open));
         }
-        resampled.clear();
-        resampler.get_or_insert_with(|| Resampler::new(rate, RATE, 1)).process(mono, &mut resampled);
         stereo.clear();
-        for sample in &resampled {
+        for sample in samples {
             let value = if open { *sample } else { 0.0 };
             stereo.push(value);
             stereo.push(value);
@@ -423,6 +520,8 @@ pub struct Meter {
     /// The loudest block since the last read (linear RMS as `f32` bits; positive floats order
     /// like their bits, so `fetch_max` works).
     peak: Arc<AtomicU32>,
+    /// Whether the level is measured after noise suppression, as the voice would be sent.
+    suppress: Arc<AtomicBool>,
     shown: f32,
     failed: Arc<Mutex<Option<String>>>,
     _devices: Devices,
@@ -431,20 +530,25 @@ pub struct Meter {
 impl Meter {
     /// Opens the microphone `input` (Windows' default for `None`); `repaint` runs when there is
     /// a new level to draw.
-    pub fn open(input: Option<String>, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn open(input: Option<String>, suppress: bool, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let peak = Arc::new(AtomicU32::new(0));
+        let suppress = Arc::new(AtomicBool::new(suppress));
         let failed = Arc::new(Mutex::new(None));
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let thread = {
-            let (peak, failed) = (peak.clone(), failed.clone());
+            let (peak, failed, suppressing) = (peak.clone(), failed.clone(), suppress.clone());
             std::thread::Builder::new()
                 .name("mic-meter".into())
                 .spawn(move || {
                     let (device, note) = pick(true, input.as_deref());
                     let stream = device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
-                        input_stream(&device, move |mono, _| {
-                            peak.fetch_max(rms(mono).to_bits(), Ordering::Relaxed);
-                            repaint();
+                        let mut voice = Voice::default();
+                        input_stream(&device, move |mono, rate| {
+                            let (samples, _) = voice.process(mono, rate, suppressing.load(Ordering::Relaxed), 0.0);
+                            if !samples.is_empty() {
+                                peak.fetch_max(rms(samples).to_bits(), Ordering::Relaxed);
+                                repaint();
+                            }
                         })
                     });
                     if let Some(problem) = stream.as_ref().err().cloned().or(note) {
@@ -455,7 +559,12 @@ impl Meter {
                 })
                 .ok()
         };
-        Self { peak, shown: FLOOR_DB, failed, _devices: Devices { stop: Some(stop), thread } }
+        Self { peak, suppress, shown: FLOOR_DB, failed, _devices: Devices { stop: Some(stop), thread } }
+    }
+
+    /// Follows the noise suppression switch while the settings are open.
+    pub fn set_suppression(&self, on: bool) {
+        self.suppress.store(on, Ordering::Relaxed);
     }
 
     /// The level to draw now, in dBFS: it jumps up with the voice and falls back smoothly.
@@ -541,6 +650,58 @@ pub fn flush(buffer: &Buffer) {
 #[cfg(test)]
 mod tests {
     use crate::audio::*;
+
+    /// Steady hiss like a fan's, at about -30 dBFS (a fixed sequence, so the test is repeatable).
+    fn fan_noise(samples: usize) -> Vec<f32> {
+        let mut seed = 0x2545_f491_u32;
+        (0..samples)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1 << 24) as f32 * 0.11 - 0.055
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_denoiser_keeps_the_audio_length_in_whole_frames() {
+        let mut denoiser = Denoiser::default();
+        let mut out = Vec::new();
+        denoiser.process(&vec![0.0; 1000], &mut out);
+        assert_eq!(out.len(), 960, "two frames, 40 samples wait");
+        denoiser.process(&vec![0.0; 440], &mut out);
+        assert_eq!(out.len(), 1440, "the 40 waiting complete a frame");
+    }
+
+    #[test]
+    fn the_denoiser_takes_out_steady_noise() {
+        let noise = fan_noise(RATE as usize * 3);
+        let mut denoiser = Denoiser::default();
+        let mut out = Vec::new();
+        denoiser.process(&noise, &mut out);
+        // After it has learned the noise: the last second.
+        let tail = RATE as usize;
+        let before = decibels(rms(&noise[noise.len() - tail..]));
+        let after = decibels(rms(&out[out.len() - tail..]));
+        assert!(after < before - 10.0, "noise {before:.1} dBFS, after suppression {after:.1} dBFS");
+    }
+
+    #[test]
+    fn a_fan_never_opens_the_voice_gate() {
+        let noise = fan_noise(RATE as usize * 3);
+        let mut voice = Voice::default();
+        let mut opened = 0;
+        // In 10 ms blocks, as a microphone delivers them, with the gate at its most sensitive.
+        for (i, block) in noise.chunks(480).enumerate() {
+            let (_, loud) = voice.process(block, RATE, true, linear(FLOOR_DB));
+            if i >= 50 && loud {
+                opened += 1;
+            }
+        }
+        assert!(opened <= 5, "the gate opened {opened} times in 2.5 s of fan noise");
+        // Without suppression the same noise is loud enough.
+        let mut plain = Voice::default();
+        assert!(plain.process(&noise[..480], RATE, false, linear(DEFAULT_SENSITIVITY)).1);
+    }
 
     #[test]
     fn resampler_keeps_the_rate_ratio() {

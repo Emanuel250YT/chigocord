@@ -126,7 +126,8 @@ fn start_audio(app: &mut App, ctx: &egui::Context, input: &Option<String>) {
     }
     if !app.demo && app.mic_meter.as_ref().is_none_or(|(id, _)| id != input) {
         let ctx = ctx.clone();
-        let meter = audio::Meter::open(input.clone(), move || ctx.request_repaint_after(Duration::from_millis(30)));
+        let suppress = app.settings.noise_suppression;
+        let meter = audio::Meter::open(input.clone(), suppress, move || ctx.request_repaint_after(Duration::from_millis(30)));
         app.mic_meter = Some((input.clone(), meter));
     }
 }
@@ -220,7 +221,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     start_audio(app, ctx, &input);
     let devices = app.audio_devices.as_ref().and_then(|slot| slot.lock().ok().and_then(|list| list.clone()));
     let (level, problem) = match app.mic_meter.as_mut() {
-        Some((_, meter)) => (Some(meter.level()), meter.problem()),
+        Some((_, meter)) => {
+            meter.set_suppression(app.settings.noise_suppression);
+            (Some(meter.level()), meter.problem())
+        }
         None if app.demo => (Some(-28.0), None),
         None => (None, None),
     };
@@ -237,59 +241,71 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ui.label(RichText::new("Settings").font(theme::bold(20.0)).color(theme::BRIGHT));
         ui.add_space(14.0);
 
-        section(ui, "WINDOWS SETTINGS");
-        let tray_help = if has_tray {
-            "Closing the window keeps Chigocord running in the notification area. Quit from its icon there."
-        } else {
-            "The notification-area icon could not be created, so closing the window quits."
-        };
-        row(ui, "Minimize to tray", tray_help, &mut settings.close_to_tray, has_tray);
-        if row(ui, "Open Chigocord when Windows starts", "Signs in and connects as soon as you log in to Windows.", &mut autostart_on, !app.demo) {
-            match autostart::set(autostart_on) {
-                Ok(()) => {
-                    ctx.data_mut(|data| data.insert_temp(autostart_id, autostart_on));
-                }
-                Err(error) => {
-                    crate::cache::debug_log(&format!("autostart: {error}"));
-                    autostart_on = !autostart_on;
+        // Taller than small windows: the options scroll, the title and the buttons stay.
+        let room = (ctx.content_rect().height() - 170.0).max(200.0);
+        egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            section(ui, "WINDOWS SETTINGS");
+            let tray_help = if has_tray {
+                "Closing the window keeps Chigocord running in the notification area. Quit from its icon there."
+            } else {
+                "The notification-area icon could not be created, so closing the window quits."
+            };
+            row(ui, "Minimize to tray", tray_help, &mut settings.close_to_tray, has_tray);
+            if row(ui, "Open Chigocord when Windows starts", "Signs in and connects as soon as you log in to Windows.", &mut autostart_on, !app.demo) {
+                match autostart::set(autostart_on) {
+                    Ok(()) => {
+                        ctx.data_mut(|data| data.insert_temp(autostart_id, autostart_on));
+                    }
+                    Err(error) => {
+                        crate::cache::debug_log(&format!("autostart: {error}"));
+                        autostart_on = !autostart_on;
+                    }
                 }
             }
-        }
-        row(
-            ui,
-            "Start minimized",
-            "When Windows opens Chigocord, it waits in the notification area instead of showing its window.",
-            &mut settings.start_minimized,
-            autostart_on && has_tray,
-        );
-
-        section(ui, "APP SETTINGS");
-        row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
-
-        section(ui, "VOICE");
-        ui.columns(2, |columns| {
-            device_choice(
-                &mut columns[0],
-                "INPUT DEVICE",
-                "input-device",
-                devices.as_ref().map(|d| d.inputs.as_slice()),
-                devices.as_ref().and_then(|d| d.default_input.as_deref()),
-                &mut settings.input_device,
+            row(
+                ui,
+                "Start minimized",
+                "When Windows opens Chigocord, it waits in the notification area instead of showing its window.",
+                &mut settings.start_minimized,
+                autostart_on && has_tray,
             );
-            device_choice(
-                &mut columns[1],
-                "OUTPUT DEVICE",
-                "output-device",
-                devices.as_ref().map(|d| d.outputs.as_slice()),
-                devices.as_ref().and_then(|d| d.default_output.as_deref()),
-                &mut settings.output_device,
+
+            section(ui, "APP SETTINGS");
+            row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
+
+            section(ui, "VOICE");
+            ui.columns(2, |columns| {
+                device_choice(
+                    &mut columns[0],
+                    "INPUT DEVICE",
+                    "input-device",
+                    devices.as_ref().map(|d| d.inputs.as_slice()),
+                    devices.as_ref().and_then(|d| d.default_input.as_deref()),
+                    &mut settings.input_device,
+                );
+                device_choice(
+                    &mut columns[1],
+                    "OUTPUT DEVICE",
+                    "output-device",
+                    devices.as_ref().map(|d| d.outputs.as_slice()),
+                    devices.as_ref().and_then(|d| d.default_output.as_deref()),
+                    &mut settings.output_device,
+                );
+            });
+            ui.add_space(10.0);
+            row(
+                ui,
+                "Noise suppression",
+                "Takes steady background noise (fans, air conditioning, hum) out of your microphone before it is sent.",
+                &mut settings.noise_suppression,
+                true,
             );
+            ui.add_space(6.0);
+            sensitivity(ui, &mut settings.input_sensitivity, level, problem);
+
+            section(ui, "SCREEN SHARING");
+            encoder_choice(ui, &mut settings.stream_encoder);
         });
-        ui.add_space(14.0);
-        sensitivity(ui, &mut settings.input_sensitivity, level, problem);
-
-        section(ui, "SCREEN SHARING");
-        encoder_choice(ui, &mut settings.stream_encoder);
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {

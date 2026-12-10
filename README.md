@@ -56,6 +56,8 @@ to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
   requires. A voice-activity gate sends audio only while you talk, and the people talking get a
   green ring. There is no echo cancellation, so use headphones. Settings pick the microphone and
   the speakers and set the input sensitivity against a live meter of your voice.
+- Noise suppression (on by default): RNNoise, through the pure Rust `nnnoiseless`, takes steady
+  noise such as a fan out of the microphone, and with it on the voice gate opens only for speech.
 - Clicking a voice channel joins it and shows its view: a tile for everyone in it (talking, muted,
   deafened, live) and the call's buttons.
 - Screen sharing (Go Live) in voice channels and calls, of one screen or several at once: the
@@ -67,6 +69,15 @@ to `%LOCALAPPDATA%\Chigocord\startup.log` and exits.
   channel's view, the call and the stream panel.
 - Runs in the notification area: closing the window keeps it connected (optional), and it can
   start with Windows, minimized. Settings live in `settings.json`.
+- Light on memory: only the pictures on screen are loaded, and those not drawn for 20 seconds
+  leave memory (the disk cache keeps them); animations are decoded at the size they are drawn
+  with one texture each, and big GIFs a frame at a time as they play; messages far off screen
+  are not laid out; only the 12 channels opened last keep their messages; screens are scaled
+  straight from the graphics card's staging texture; and the segment heap hands freed memory
+  back to Windows. Hidden in the notification area, or 30 seconds in the background (outside
+  calls), unused memory goes back to Windows. On the author's PC: about 100 MB with the window
+  open, most of it the OpenGL driver (Chigocord's own data is about 10 MB), and about 15 MB in
+  the background.
 
 Not yet: watching other people's streams, camera video, threads and forums, editing or deleting
 your own messages, adding reactions, notifications.

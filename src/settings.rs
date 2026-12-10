@@ -28,6 +28,8 @@ pub struct Settings {
     pub output_device: Option<String>,
     /// The microphone sends above this level, in dBFS.
     pub input_sensitivity: f32,
+    /// Steady background noise (fans, air conditioning, hum) is taken out of the microphone.
+    pub noise_suppression: bool,
 }
 
 impl Settings {
@@ -36,6 +38,7 @@ impl Settings {
             input: self.input_device.clone(),
             output: self.output_device.clone(),
             sensitivity: self.input_sensitivity,
+            noise_suppression: self.noise_suppression,
         }
     }
 }
@@ -51,6 +54,7 @@ impl Default for Settings {
             input_device: None,
             output_device: None,
             input_sensitivity: crate::audio::DEFAULT_SENSITIVITY,
+            noise_suppression: true,
         }
     }
 }

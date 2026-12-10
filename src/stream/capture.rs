@@ -110,7 +110,8 @@ struct Taps {
 }
 
 impl Taps {
-    fn new(source: (u32, u32), target: (u32, u32)) -> Self {
+    /// For a `source` picture whose rows are `stride` bytes apart, shrunk to `target`.
+    fn new(source: (u32, u32), target: (u32, u32), stride: u32) -> Self {
         let axis = |from: u32, to: u32, stride: u32| -> (Vec<u32>, usize) {
             let to = to.max(1);
             let factor = from as f32 / to as f32;
@@ -125,7 +126,7 @@ impl Taps {
             (offsets, per)
         };
         let (x, per_x) = axis(source.0, target.0, 4);
-        let (y, per_y) = axis(source.1, target.1, source.0 * 4);
+        let (y, per_y) = axis(source.1, target.1, stride);
         let samples = (per_x * per_y) as u32;
         Self { x, y, per_x, per_y, inverse: 65536_u32.div_ceil(samples) }
     }
@@ -145,25 +146,29 @@ impl Taps {
     }
 }
 
-/// One duplicated monitor and its last frame (BGRA, tightly packed).
+/// One duplicated monitor and its last frame.
 struct Source {
     monitor: Monitor,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
+    /// The newest frame (BGRA) where the CPU can read it; it is scaled straight from there, with
+    /// no copy of the full-size screen in the process's memory.
     staging: Option<ID3D11Texture2D>,
-    pixels: Vec<u8>,
+    /// The staging texture's size.
+    size: (u32, u32),
     /// Where it goes in the scaled picture.
     target: Place,
     taps: Taps,
+    /// The frame size and row pitch `taps` were made for.
+    taps_for: (u32, u32, u32),
 }
 
 impl Source {
     fn open(factory: &IDXGIFactory1, monitor: &Monitor, devices: &mut Vec<Device>) -> anyhow::Result<Self> {
         let (adapter, (_, device, context)) = device_for(factory, monitor.id.0, devices)?;
         let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(monitor.id.1) }.context("output")?.cast()?;
-        let pixels = vec![0; monitor.width as usize * monitor.height as usize * 4];
         Ok(Self {
             monitor: monitor.clone(),
             device,
@@ -171,13 +176,15 @@ impl Source {
             output,
             duplication: None,
             staging: None,
-            pixels,
+            size: (0, 0),
             target: (0, 0, 0, 0),
             taps: Taps::default(),
+            taps_for: (0, 0, 0),
         })
     }
 
-    /// Copies the newest frame into `pixels`; `Ok(false)` when the screen did not change.
+    /// Copies the newest frame into the staging texture; `Ok(false)` when the screen did not
+    /// change.
     fn poll(&mut self) -> anyhow::Result<bool> {
         if self.duplication.is_none() {
             // Fails while a secure desktop (UAC, lock screen) is shown; tried again next frame.
@@ -212,6 +219,11 @@ impl Source {
         let texture: ID3D11Texture2D = resource.ok_or_else(|| anyhow!("no frame"))?.cast()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
+        if self.size != (desc.Width, desc.Height) {
+            // First frame, or the screen's mode changed.
+            self.staging = None;
+            self.size = (desc.Width, desc.Height);
+        }
         if self.staging.is_none() {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 BindFlags: 0,
@@ -228,16 +240,25 @@ impl Source {
         }
         let staging = self.staging.as_ref().expect("just set");
         unsafe { self.context.CopyResource(staging, &texture) };
+        Ok(())
+    }
+
+    /// Scales the newest frame into its place in `nv12`, reading the staging texture in place.
+    fn scale(&mut self, nv12: &mut [u8], width: u32) -> anyhow::Result<()> {
+        let Some(staging) = self.staging.clone() else { return Ok(()) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.context("map")?;
-        let (width, height) = (desc.Width.min(self.monitor.width) as usize, desc.Height.min(self.monitor.height) as usize);
-        let row = width * 4;
-        for y in 0..height {
-            let source = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row) };
-            let start = y * self.monitor.width as usize * 4;
-            self.pixels[start..start + row].copy_from_slice(source);
+        unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.context("map")?;
+        let (w, h) = self.size;
+        let pitch = mapped.RowPitch;
+        if self.taps_for != (w, h, pitch) {
+            self.taps = Taps::new((w, h), (self.target.2, self.target.3), pitch);
+            self.taps_for = (w, h, pitch);
         }
-        unsafe { self.context.Unmap(staging, 0) };
+        // SAFETY: the texture stays mapped for reading until the Unmap below, and a mapped 2D
+        // texture is `RowPitch` bytes per row for each of its `h` rows.
+        let pixels = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch as usize * h as usize) };
+        scale_into_nv12(self.target, &self.taps, pixels, nv12, width);
+        unsafe { self.context.Unmap(&staging, 0) };
         Ok(())
     }
 }
@@ -285,7 +306,7 @@ impl Capturer {
         let fresh = std::mem::take(&mut self.fresh);
         for source in &mut self.sources {
             if source.poll()? || fresh {
-                scale_into_nv12(source, &mut self.nv12, self.width);
+                source.scale(&mut self.nv12, self.width)?;
             }
         }
         self.out.copy_from_slice(&self.nv12);
@@ -376,7 +397,8 @@ fn layout(sources: &mut [Source], max: (u32, u32)) -> (u32, u32) {
     let (size, targets) = grid(&sizes, max);
     for (source, target) in sources.iter_mut().zip(targets) {
         source.target = target;
-        source.taps = Taps::new((source.monitor.width, source.monitor.height), (target.2, target.3));
+        // Made for the frame once its size and row pitch are known.
+        source.taps_for = (0, 0, 0);
     }
     size
 }
@@ -433,12 +455,11 @@ fn chroma(b: u32, g: u32, r: u32) -> (u8, u8) {
 
 /// Area-averaged downscale of one monitor into its place in the NV12 picture, two output rows
 /// (one chroma row) at a time, spread over a few threads.
-fn scale_into_nv12(source: &Source, nv12: &mut [u8], width: u32) {
-    let (tx, ty, tw, th) = source.target;
-    if tw < 2 || th < 2 || source.taps.x.is_empty() {
+fn scale_into_nv12(target: Place, taps: &Taps, pixels: &[u8], nv12: &mut [u8], width: u32) {
+    let (tx, ty, tw, th) = target;
+    if tw < 2 || th < 2 || taps.x.is_empty() {
         return;
     }
-    let (taps, pixels) = (&source.taps, &source.pixels);
     let (tx, tw) = (tx as usize, tw as usize);
     let height = nv12.len() * 2 / 3 / width as usize;
     let (luma_plane, chroma_plane) = nv12.split_at_mut(width as usize * height);
@@ -535,8 +556,24 @@ mod tests {
             pixels[(y * 4 + x) * 4..(y * 4 + x) * 4 + 3].copy_from_slice(&[255, 255, 255]);
         }
         pixels[(2 * 4) + 2] = 200;
-        let taps = Taps::new((4, 2), (2, 1));
+        let taps = Taps::new((4, 2), (2, 1), 16);
         assert_eq!(taps.sample(&pixels, 0, 0), (255, 255, 255));
         assert_eq!(taps.sample(&pixels, 1, 0), (0, 0, 50));
+    }
+
+    #[test]
+    fn padded_rows_from_the_graphics_card_sample_the_same() {
+        // The same 4×2 picture with each row padded to 24 bytes, as a mapped texture may be.
+        let mut tight = vec![0u8; 4 * 2 * 4];
+        let mut padded = vec![0xee_u8; 24 * 2];
+        for (i, value) in (0..32u8).enumerate() {
+            let (y, x) = (i / 16, i % 16);
+            tight[i] = value * 7;
+            padded[y * 24 + x] = value * 7;
+        }
+        let (a, b) = (Taps::new((4, 2), (2, 1), 16), Taps::new((4, 2), (2, 1), 24));
+        for ox in 0..2 {
+            assert_eq!(a.sample(&tight, ox, 0), b.sample(&padded, ox, 0));
+        }
     }
 }
