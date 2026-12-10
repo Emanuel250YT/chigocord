@@ -15,7 +15,7 @@ No Electron, no Chromium, no JavaScript: one executable that opens in millisecon
 ![Rust](https://img.shields.io/badge/Rust-1.95%2B-CE422B?logo=rust&logoColor=white)
 
 [**Download for Windows**](https://github.com/Emanuel250YT/chigocord/releases/latest) ·
-[Website](https://emanuel250.dev.ar/chigocord/) ·
+[Website](https://chigocord.dev.ar/) ·
 [Build from source](#build-from-source) ·
 [Changelog](CHANGELOG.md)
 
@@ -41,14 +41,16 @@ No Electron, no Chromium, no JavaScript: one executable that opens in millisecon
 
 Measured on one Windows 11 PC (RTX 3080 Ti) with the same account logged in to both:
 
-|  | Chigocord | Discord app |
-|---|---:|---:|
-| Memory with the window open | **82 MB** | 1,690 MB |
-| Size on disk | **25 MB** | 524 MB |
-| Processes | **1** | 6 |
-| Threads | **14** | 254 |
-| Window on screen with your last session | **0.27 s** | not measured |
-| Connected to Discord (READY) | **1.4 s** | not measured |
+**21× less memory and 21× less disk space than the Discord app.**
+
+|  | Chigocord | Discord app | Chigocord uses |
+|---|---:|---:|---:|
+| Memory with the window open | **82 MB** | 1,690 MB | **21× less** (−95%) |
+| Size on disk | **25 MB** | 524 MB | **21× less** (−95%) |
+| Processes | **1** | 6 | **6× fewer** (−83%) |
+| Threads | **14** | 254 | **18× fewer** (−94%) |
+| Window on screen with your last session | **0.27 s** | not measured | |
+| Connected to Discord (READY) | **1.4 s** | not measured | |
 
 Memory is the private memory summed over each app's processes: Chigocord a minute after it opened
 with a channel on screen, the Discord app (1.0.9272) after four days open. Size on disk compares

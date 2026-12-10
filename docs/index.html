@@ -8,14 +8,14 @@
 <meta name="site-kind" content="software">
 <meta name="page-type" content="software">
 <meta name="theme-color" content="#111214">
-<link rel="canonical" href="https://emanuel250.dev.ar/chigocord/">
+<link rel="canonical" href="https://chigocord.dev.ar/">
 <link rel="icon" type="image/png" href="img/icon-64.png">
 <link rel="apple-touch-icon" href="img/apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Chigocord: a native Discord client for Windows">
 <meta property="og:description" content="Chat, voice calls and Go Live screen sharing in one 25 MB program written in Rust. Free and open source.">
-<meta property="og:url" content="https://emanuel250.dev.ar/chigocord/">
-<meta property="og:image" content="https://emanuel250.dev.ar/chigocord/img/social.png">
+<meta property="og:url" content="https://chigocord.dev.ar/">
+<meta property="og:image" content="https://chigocord.dev.ar/img/social.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
@@ -85,18 +85,22 @@
   .compare__row:last-child { border-bottom: 0; padding-bottom: 0; }
   .compare__head { display: flex; justify-content: space-between; gap: var(--s-4); }
   .compare__head h3 { font: 500 var(--t-lead)/1.4 var(--font-text); letter-spacing: 0; margin: 0; }
-  .compare__head span { color: var(--muted); font-size: var(--t-small); }
+  .compare__head { align-items: center; }
+  /* how many times less, and the cut in per cent */
+  .gain { flex: none; display: inline-flex; align-items: baseline; gap: var(--s-2); padding: 3px 10px; border-radius: 999px; background: color-mix(in oklab, #2b5bd1 14%, transparent); color: #1d43a3; font: 600 var(--t-small)/1.3 var(--font-text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .gain small { font: inherit; font-weight: 500; opacity: .8; }
   .bar { margin: 0; display: grid; grid-template-columns: 96px minmax(0, 1fr); align-items: center; gap: var(--s-4); }
   .bar dt { font-size: var(--t-small); color: var(--muted); }
   .bar dd { margin: 0; display: flex; align-items: center; gap: var(--s-3); min-width: 0; }
   .bar dd i { display: block; height: 12px; min-width: 4px; border-radius: 6px; background: color-mix(in oklab, var(--ink) 28%, transparent); width: var(--v); }
   .bar--us dd i { background: #2b5bd1; }
   .bar dd b { font: 500 var(--t-body)/1 var(--font-text); white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .stat-pair { display: grid; gap: var(--s-6); align-content: start; }
+  .stat-pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-6) var(--gutter); align-content: start; }
   .stat-pair p { margin: 0; }
-  .stat-pair > .section-head { margin-bottom: 0; }
-  @media (min-width: 640px) and (max-width: 1023px) { .compare { gap: var(--s-5); } .compare__row { padding-bottom: var(--s-5); } }
-  @media (max-width: 1023px) { .stat-pair { grid-template-columns: 1fr 1fr; column-gap: var(--gutter); } .stat-pair > .section-head, .stat-pair > .note { grid-column: 1 / -1; } }
+  /* the two ratios lead the section, in the colour of Chigocord's bars */
+  .stat-pair .t-stat--impact { font-size: var(--t-h2); line-height: 1; color: #1d43a3; margin-bottom: var(--s-2); }
+  .stat-pair > .section-head, .stat-pair > .note { grid-column: 1 / -1; margin-bottom: 0; }
+  @media (min-width: 640px) and (max-width: 1023px) { .stat-pair { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: var(--s-5); } .stat-pair .note { margin-top: 0; } .compare__row { gap: var(--s-2); } .compare { gap: var(--s-5); } .compare__row { padding-bottom: var(--s-5); } }
   /* a phone: the heading, start times and footnote spread over the first screen, the bars on the second */
   @media (max-width: 639px) {
     #compare .grid { display: contents; }
@@ -281,28 +285,30 @@
           <div class="section-head">
             <h2 id="compare-h">Chigocord next to the Discord app<sup>1</sup></h2>
           </div>
+          <div><p class="t-stat t-stat--impact">21&times;</p><p class="muted">less memory than the Discord app</p></div>
+          <div><p class="t-stat t-stat--impact">21&times;</p><p class="muted">less disk space than the Discord app</p></div>
           <div><p class="t-stat">0.27 s</p><p class="muted">to open with your last session on screen</p></div>
           <div><p class="t-stat">1.4 s</p><p class="muted">to be connected to Discord</p></div>
-          <p class="note"><sup>1</sup> Measured on 10 December 2026 on one Windows 11 PC (RTX 3080 Ti), same account. Memory: private bytes over all of each app's processes, Chigocord a minute after opening, Discord 1.0.9272 after four days open. Install size: chigocord.exe against Discord's app folder. Start times: median of seven <code>chigocord --bench</code> runs.</p>
+          <p class="note"><sup>1</sup> Measured on 10 December 2026 on one Windows 11 PC (RTX 3080 Ti), same account. Memory: private bytes over all of each app's processes, Chigocord a minute after opening, Discord 1.0.9272 after four days open. Install size: chigocord.exe against Discord's app folder. Start times: median of seven <code>chigocord --bench</code> runs; the Discord app's were not measured.</p>
         </div>
         <div class="span-6 start-7 compare" role="table" aria-label="Memory, processes and size of Chigocord and the Discord app">
           <div class="compare__row" role="row">
-            <div class="compare__head"><h3 role="rowheader">Memory with the window open</h3></div>
+            <div class="compare__head"><h3 role="rowheader">Memory with the window open</h3><span class="gain">21&times; less<small>&minus;95%</small></span></div>
             <dl class="bar bar--us"><dt role="cell">Chigocord</dt><dd role="cell"><i style="--v: 3.9%"></i><b>82 MB</b></dd></dl>
             <dl class="bar"><dt role="cell">Discord</dt><dd role="cell"><i style="--v: 80%"></i><b>1,690 MB</b></dd></dl>
           </div>
           <div class="compare__row" role="row">
-            <div class="compare__head"><h3 role="rowheader">Install size on Windows</h3></div>
+            <div class="compare__head"><h3 role="rowheader">Install size on Windows</h3><span class="gain">21&times; smaller<small>&minus;95%</small></span></div>
             <dl class="bar bar--us"><dt role="cell">Chigocord</dt><dd role="cell"><i style="--v: 3.8%"></i><b>25 MB</b></dd></dl>
             <dl class="bar"><dt role="cell">Discord</dt><dd role="cell"><i style="--v: 80%"></i><b>524 MB</b></dd></dl>
           </div>
           <div class="compare__row" role="row">
-            <div class="compare__head"><h3 role="rowheader">Processes</h3></div>
+            <div class="compare__head"><h3 role="rowheader">Processes</h3><span class="gain">6&times; fewer<small>&minus;83%</small></span></div>
             <dl class="bar bar--us"><dt role="cell">Chigocord</dt><dd role="cell"><i style="--v: 13.3%"></i><b>1</b></dd></dl>
             <dl class="bar"><dt role="cell">Discord</dt><dd role="cell"><i style="--v: 80%"></i><b>6</b></dd></dl>
           </div>
           <div class="compare__row" role="row">
-            <div class="compare__head"><h3 role="rowheader">Threads</h3></div>
+            <div class="compare__head"><h3 role="rowheader">Threads</h3><span class="gain">18&times; fewer<small>&minus;94%</small></span></div>
             <dl class="bar bar--us"><dt role="cell">Chigocord</dt><dd role="cell"><i style="--v: 4.4%"></i><b>14</b></dd></dl>
             <dl class="bar"><dt role="cell">Discord</dt><dd role="cell"><i style="--v: 80%"></i><b>254</b></dd></dl>
           </div>
