@@ -83,6 +83,18 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // `--sign-release <zip>`: the release workflow's signature (see `update::sign_release`).
+    // Release builds have no console, so the outcome is the exit code.
+    if let Some(zip) = args.iter().position(|a| a == "--sign-release").and_then(|i| args.get(i + 1)) {
+        match update::sign_release(std::path::Path::new(zip)) {
+            Ok(path) => println!("signed: {}", path.display()),
+            Err(error) => {
+                eprintln!("signing failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // `--probe-update <version>`: updates this executable as if it were <version>.
     if let Some(pretend) = args.iter().position(|a| a == "--probe-update").and_then(|i| args.get(i + 1)) {
         let exe = std::env::current_exe().expect("current executable");

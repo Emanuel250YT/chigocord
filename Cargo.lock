@@ -565,6 +565,7 @@ dependencies = [
  "chrono",
  "cpal",
  "davey 0.2.0",
+ "ed25519-dalek",
  "eframe",
  "egui",
  "egui_extras",
