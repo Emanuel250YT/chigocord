@@ -20,8 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetMessageW,
     GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINEVENT_OUTOFCONTEXT,
-    WM_HOTKEY, WM_QUIT, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    PostThreadMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WINEVENT_OUTOFCONTEXT, WM_HOTKEY, WM_QUIT, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::HSTRING;
 
@@ -314,6 +314,11 @@ pub fn place(title: &str, corner: Corner, screen: [i32; 4], size: egui::Vec2, ma
     // SAFETY: plain Win32 calls on a window handle found just before.
     unsafe {
         let window = FindWindowW(None, &HSTRING::from(title)).ok().filter(|w| !w.is_invalid())?;
+        // Screen sharing and recordings leave the overlay out, so the messages in it never reach
+        // the people watching. Windows before 10 (2004) lacks that; there it is captured black.
+        if SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            let _ = SetWindowDisplayAffinity(window, WDA_MONITOR);
+        }
         let scale = match GetDpiForWindow(window) {
             0 => 1.0,
             dpi => dpi as f32 / 96.0,

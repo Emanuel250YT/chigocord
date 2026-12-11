@@ -211,9 +211,10 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 - Settings as a full page in categories, as in Discord.
 - An overlay for playing on one screen (Settings > Overlay, off by default): a small
   see-through window over the game shows who is in your call, lit while they talk, and new
-  messages for a few seconds. It never takes the focus and lets clicks through, and only shows
-  over full-screen programs if you like. A key (Ctrl+Shift+O, or your own) opens the chat in it
-  to read and answer without leaving the game; the key again or Escape goes back. It is a
+  messages for a few seconds. It never takes the focus, lets clicks through, stays out of screen
+  sharing and recordings, and only shows over full-screen programs if you like. A key
+  (Ctrl+Shift+O, or your own) opens the chat in it to read and answer without leaving the game;
+  the key again or Escape goes back. It is a
   window of its own, never injected into the game, so it shows over borderless and windowed
   games but not over exclusive full screen. While it is off nothing of it runs, and while it
   has nothing to show it has no window.
