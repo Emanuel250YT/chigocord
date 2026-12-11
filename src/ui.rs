@@ -75,6 +75,14 @@ impl eframe::App for App {
         }
         notice(self, ui);
         zoom::note(self, &ui.ctx().clone());
+        // Links come from other people's messages and embeds: only web links are opened, never
+        // `file:`, `search-ms:`, `ms-msdt:` or any other scheme Windows would hand to a program.
+        ui.ctx().output_mut(|output| {
+            output.commands.retain(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => is_web_link(&open.url),
+                _ => true,
+            });
+        });
         if !self.store.typing.is_empty() {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -1203,6 +1211,12 @@ fn chat_header(app: &App, ui: &mut Ui, icon: &str, title: &str, topic: Option<&s
     }
 }
 
+/// An `http` or `https` link, the only kind Chigocord opens.
+pub fn is_web_link(url: &str) -> bool {
+    let url = url.trim_start();
+    ["https://", "http://"].iter().any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
+}
+
 /// A dialog, the picture viewer or settings is over the chat: a paste is not for the composer.
 fn overlay_open(app: &App) -> bool {
     app.viewer.is_some()
@@ -1837,3 +1851,20 @@ fn sticker_view(ui: &mut Ui, sticker: &StickerItem) {
     sized_picture(ui, egui::Image::from_uri(url), vec2(160.0, 160.0), Sense::hover()).on_hover_text(&sticker.name);
 }
 
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::is_web_link;
+
+    #[test]
+    fn only_web_links_open() {
+        assert!(is_web_link("https://discord.com/invite/x"));
+        assert!(is_web_link("HTTP://example.com"));
+        assert!(!is_web_link("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_web_link("search-ms:query=x&crumb=location:\\\\host\\share"));
+        assert!(!is_web_link("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_web_link("javascript:alert(1)"));
+        assert!(!is_web_link("https"));
+        assert!(!is_web_link("ñ"));
+    }
+}
