@@ -549,6 +549,9 @@ pub struct UserProfile {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ProfileDetails {
+    /// Set on a server profile: the server it belongs to (its banner lives under it).
+    #[serde(default)]
+    pub guild_id: Option<Id>,
     #[serde(default)]
     pub banner: Option<String>,
     #[serde(default)]
@@ -586,9 +589,13 @@ impl UserProfile {
     /// The banner picture, the server one first.
     pub fn banner_url(&self, user: Id, size: u32) -> Option<String> {
         let details = [self.guild_member_profile.as_ref(), self.user_profile.as_ref(), Some(&self.user)];
-        let hash = details.into_iter().flatten().find_map(|d| d.banner.clone().filter(|b| !b.is_empty()))?;
-        // Animated banners ("a_" hashes) as their still frame, to keep memory low.
-        Some(format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size={size}"))
+        let (hash, guild) = details.into_iter().flatten().find_map(|d| d.banner.clone().filter(|b| !b.is_empty()).map(|b| (b, d.guild_id)))?;
+        // Animated banners ("a_" hashes) as their still frame, to keep memory low. A server
+        // profile's banner lives under the server.
+        Some(match guild {
+            Some(guild) => format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.png?size={size}"),
+            None => format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size={size}"),
+        })
     }
 
     pub fn accent_color(&self) -> Option<u32> {

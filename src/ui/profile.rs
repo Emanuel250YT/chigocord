@@ -135,7 +135,7 @@ pub fn interact(response: &Response, user: &User, guild: Option<Id>, me: Option<
 
 /// The menu of a person.
 pub fn items(ui: &mut Ui, user: &User, guild: Option<Id>, me: Option<Id>, anchor: Rect) {
-    ui.set_min_width(180.0);
+    crate::ui::menus::look(ui);
     if ui.button("Profile").clicked() {
         request(ui.ctx(), Action::Profile { user: user.clone(), guild, anchor });
     }
@@ -170,7 +170,7 @@ pub fn items(ui: &mut Ui, user: &User, guild: Option<Id>, me: Option<Id>, anchor
         let name = user.display_name().to_owned();
         match facts.relationships.get(&user.id).copied() {
             Some(relationship_kind::FRIEND) => {
-                if ui.button("Remove Friend").clicked() {
+                if ui.button(RichText::new("Remove Friend").color(theme::RED)).clicked() {
                     request(ui.ctx(), Action::AskRemoveFriend { user: user.id, name });
                 }
             }
@@ -417,7 +417,8 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
 /// The banner (the person's picture, else their accent or role color) and their picture over its
 /// bottom edge, with their status. Returns whether the picture was clicked.
 fn header(ui: &mut Ui, user: &User, details: Option<&UserProfile>, role_color: Option<Color32>, status: crate::discord::model::Status, width: f32, face_radius: f32) -> bool {
-    let banner_url = details.and_then(|d| d.banner_url(user.id, 600));
+    // Big enough to stay sharp on the full profile (600 points wide) at 150% scaling.
+    let banner_url = details.and_then(|d| d.banner_url(user.id, if width > 400.0 { 1024 } else { 600 }));
     let banner_height = if banner_url.is_some() { width * 0.35 } else { face_radius };
     let (top, _) = ui.allocate_exact_size(vec2(width, banner_height + face_radius * 0.75), Sense::hover());
     let banner_rect = Rect::from_min_size(top.min, vec2(width, banner_height));
@@ -425,7 +426,7 @@ fn header(ui: &mut Ui, user: &User, details: Option<&UserProfile>, role_color: O
     let corner = egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
     ui.painter().rect_filled(banner_rect, corner, color);
     if let Some(url) = banner_url {
-        egui::Image::from_uri(url).corner_radius(corner).show_loading_spinner(false).paint_at(ui, banner_rect);
+        crate::ui::paint_cover(ui, &url, banner_rect, corner);
     }
     let face = Rect::from_center_size(pos2(top.left() + 16.0 + face_radius * 0.7, banner_rect.bottom()), vec2(face_radius * 1.35, face_radius * 1.35));
     ui.painter().circle_filled(face.center(), face.width() / 2.0 + 6.0, theme::RAIL);

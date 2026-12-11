@@ -11,7 +11,9 @@ mod cache;
 mod captcha;
 mod demo;
 mod folders;
+mod downloads;
 mod gifs;
+mod highlight;
 mod discord;
 mod images;
 mod markup;
@@ -99,7 +101,7 @@ fn main() -> eframe::Result {
     // `--probe-update <version>`: updates this executable as if it were <version>.
     if let Some(pretend) = args.iter().position(|a| a == "--probe-update").and_then(|i| args.get(i + 1)) {
         let exe = std::env::current_exe().expect("current executable");
-        match runtime.block_on(update::update(pretend, &exe, |version| println!("downloading {version}"))) {
+        match runtime.block_on(update::update(pretend, &exe, |status| println!("{status:?}"))) {
             Ok(Some(version)) => println!("update ok: installed {version} at {}", exe.display()),
             Ok(None) => println!("update ok: {pretend} is the latest"),
             Err(error) => {
@@ -153,9 +155,12 @@ fn main() -> eframe::Result {
         "--demo-stickers",
         "--demo-emoji",
         "--demo-settings-gifs",
+        "--demo-whats-new",
+        "--demo-update",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
+    let settings_existed = settings::exists();
     let settings = settings::load();
     // Started by Windows at sign-in: stay in the notification area if the person wants that.
     let start_hidden = !demo && settings.start_minimized && args.iter().any(|a| a == settings::AUTOSTART_FLAG);
@@ -194,6 +199,7 @@ fn main() -> eframe::Result {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::install(&cc.egui_ctx);
             images::install(&cc.egui_ctx, handle.clone(), http.clone());
+            downloads::install(&cc.egui_ctx, handle.clone(), http.clone());
             // The demo keeps screenshots at 100% unless `--zoom <level>` asks otherwise.
             let zoom = args.iter().position(|a| a == "--zoom").and_then(|i| args.get(i + 1)).and_then(|z| z.parse().ok());
             ui::zoom::install(&cc.egui_ctx, zoom.unwrap_or(if demo { 1.0 } else { settings.zoom }));
@@ -208,6 +214,9 @@ fn main() -> eframe::Result {
             } else if demo {
                 app.settings.zoom = 1.0;
             }
+            if !demo && !bench {
+                ui::whats_new::check(&mut app, settings_existed);
+            }
             if demo {
                 app.enter_demo();
                 // The demo rings with a call from Leo; the other screens and `--demo-quiet`
@@ -221,10 +230,21 @@ fn main() -> eframe::Result {
                         let monitors = ui::share::Picker::demo().monitors;
                         app.go_live(monitors, stream::Quality::P1080Smooth);
                     }
-                    Some("--demo-settings") => app.settings_open = true,
+                    Some("--demo-settings") => {
+                        app.settings_open = true;
+                        let page = args.iter().position(|a| a == "--settings-page").and_then(|i| args.get(i + 1));
+                        if let Some(page) = page.and_then(|name| ui::settings::Page::from_name(name)) {
+                            app.settings_page = page;
+                        }
+                    }
+                    Some("--demo-update") => {
+                        let arg = args.iter().position(|a| a == "--demo-update").and_then(|i| args.get(i + 1)).map_or("ready", String::as_str);
+                        app.updater = Some(update::Updater::fixed(ui::updating::demo_status(arg)));
+                    }
+                    Some("--demo-whats-new") => app.whats_new = Some(ui::whats_new::of(env!("CARGO_PKG_VERSION"))),
                     Some("--demo-settings-gifs") => {
                         app.settings_open = true;
-                        app.settings_to_gifs = true;
+                        app.settings_page = ui::settings::Page::Chat;
                     }
                     Some("--demo-stage") => {
                         let monitors = ui::share::Picker::demo().monitors;
@@ -300,7 +320,9 @@ fn main() -> eframe::Result {
             } else {
                 app.tray = tray::Tray::new(&cc.egui_ctx);
             }
-            app.updater = updater;
+            if updater.is_some() {
+                app.updater = updater;
+            }
             app.start_hidden = start_hidden && app.tray.is_some();
             app.screenshot = screenshot;
             Ok(Box::new(app))

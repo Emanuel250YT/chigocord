@@ -168,8 +168,12 @@ pub struct App {
     pub deafened: bool,
     pub settings: Settings,
     pub settings_open: bool,
-    /// Scroll the settings to their GIF search section once (from the GIF picker).
-    pub settings_to_gifs: bool,
+    /// The update toast's stage hidden with its X (`ui::updating`).
+    pub update_toast_hidden: Option<String>,
+    /// What changed in the versions since the last one opened, shown once after an update.
+    pub whats_new: Option<Vec<crate::ui::whats_new::Release>>,
+    /// The settings page open (when `settings_open`).
+    pub settings_page: crate::ui::settings::Page,
     /// Ctrl+V was down in the last frame's input (see `ui::clipboard`).
     pub paste_key_held: bool,
     /// This frame's paste came from Ctrl+Shift+V: plain text, even when the clipboard also holds
@@ -261,7 +265,9 @@ impl App {
             settings,
             settings_open: false,
             paste_key_held: false,
-            settings_to_gifs: false,
+            settings_page: crate::ui::settings::Page::default(),
+            whats_new: None,
+            update_toast_hidden: None,
             paste_plain: false,
             last_paste: HashMap::new(),
             expressions: None,

@@ -66,7 +66,7 @@ with a channel on screen, the Discord app (1.0.9272) after four days open. Size 
   </tr>
   <tr>
     <td><img src="docs/screenshots/profile.png" alt="A profile card with status, activity and roles"></td>
-    <td><img src="docs/screenshots/settings.png" alt="Settings with device pickers, noise suppression and input sensitivity"></td>
+    <td><img src="docs/screenshots/settings.png" alt="The settings page: categories at the left, Voice &amp; Video with device pickers, input sensitivity and noise suppression"></td>
   </tr>
 </table>
 
@@ -85,7 +85,9 @@ installed. Your login is kept in Windows Credential Manager and the cache in
 
 From 0.2.0 on, Chigocord updates itself: it checks the GitHub releases, downloads a newer zip,
 installs it only if it carries a valid ed25519 signature by the release key built into Chigocord
-(and matches its SHA-256), and puts the new `chigocord.exe` in place for the next start (a green download mark in the server rail restarts into it now). It can be
+(and matches its SHA-256), and puts the new `chigocord.exe` in place for the next start. A toast
+shows the download's percentage and then offers to restart (so does a green mark in the server
+rail), and the first start of a new version lists what changed. It can be
 turned off in **Settings > Updates**. The folder has to be writable, so keep it out of
 `Program Files`.
 
@@ -99,9 +101,11 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   badges; direct messages and group DMs.
 - Message history with infinite "load older", live messages, edits, deletions, reactions and
   typing indicators; sending messages with optimistic display.
-- Discord markdown: bold, italics, underline, strikethrough, spoilers, inline code, code
-  blocks, quotes, headings, links, user/role/channel mentions, custom emojis (jumbo when alone),
+- Discord markdown: bold, italics, underline, strikethrough, spoilers (click to show), inline
+  code, code blocks with syntax colors, quotes and `>>>` quotes, headings, `-#` subtext, lists,
+  links and masked links, user/role/channel mentions, custom emojis (jumbo when alone),
   timestamps. Replies, image attachments, files, embeds and stickers.
+- Files and pictures download to the Downloads folder from a button on them, with progress.
 - GIFs play: Tenor, Giphy, Imgur and Klipy links (Klipy through its animated WebP), GIF
   attachments, animated emojis and animated stickers (APNG and GIF; Lottie stickers show their
   name). Pictures are fetched only from Discord's CDN and proxy and the GIF hosts, with size and
@@ -179,6 +183,7 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 
 - Runs in the notification area: closing the window keeps it connected (optional), and it can
   start with Windows, minimized. Settings live in `settings.json`.
+- Settings as a full page in categories, as in Discord.
 - Zoom from 50% to 200%, at Discord's levels: Ctrl+mouse wheel or Ctrl+Plus and Ctrl+Minus,
   Ctrl+0 to reset, or the settings; it is remembered.
 - Light on memory: only the pictures on screen are loaded, and those not drawn for 20 seconds
@@ -225,7 +230,7 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings, --demo-profile, --demo-quiet
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-quiet
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo test
@@ -258,14 +263,15 @@ Every push and pull request runs Clippy, the tests and a build on Windows
 - `src/settings.rs`, `src/tray.rs`: options, start with Windows, the notification-area icon.
 - `src/update.rs`: automatic updates from the GitHub releases (ed25519 signature and SHA-256
   checks, executable swap).
-- `src/uploads.rs`, `src/media.rs`, `src/folders.rs`: file uploads, GIF and sticker URLs, and
-  the server folder layout.
+- `src/uploads.rs`, `src/downloads.rs`, `src/media.rs`, `src/folders.rs`: file uploads, downloads
+  to the Downloads folder, GIF and sticker URLs, and the server folder layout.
 - `src/captcha.rs`: the hCaptcha window Discord asks for at some logins, in a WebView2 child
   process.
 - `src/state.rs`: servers, channels, read marks and messages; permission checks and sidebar order.
-- `src/app.rs`, `src/ui.rs`, `src/markup.rs`, `src/theme.rs`: the interface; `src/ui/` holds
-  calls and voice channel views, the member list, friends, profile cards, menus, the picture
-  viewer, settings and the screen picker.
+- `src/app.rs`, `src/ui.rs`, `src/markup.rs`, `src/highlight.rs`, `src/theme.rs`: the interface
+  (`theme.rs` holds the colors and the spacing and radius scales); `src/ui/` holds calls and voice
+  channel views, the member list, friends, profile cards, menus, the picture viewer, settings,
+  the update toast, "What's new" and the screen picker.
 - `src/cache.rs`, `src/images.rs`, `src/secrets.rs`: the startup snapshot, pictures (disk cache,
   texture cache, GIF player) and the token in Credential Manager.
 

@@ -46,6 +46,8 @@ pub struct Settings {
     pub gif_provider: String,
     /// Image boards added in the settings, after the built-in sites.
     pub gif_providers: Vec<crate::gifs::Provider>,
+    /// The version last opened: a newer one shows what changed since.
+    pub last_version: Option<String>,
 }
 
 impl Settings {
@@ -86,12 +88,18 @@ impl Default for Settings {
             zoom: 1.0,
             gif_provider: "KLIPY".to_owned(),
             gif_providers: Vec::new(),
+            last_version: None,
         }
     }
 }
 
 fn file() -> std::path::PathBuf {
     data_dir().join("settings.json")
+}
+
+/// Whether `settings.json` is there (a first start has none).
+pub fn exists() -> bool {
+    file().exists()
 }
 
 pub fn load() -> Settings {

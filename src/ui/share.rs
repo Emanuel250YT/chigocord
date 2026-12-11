@@ -114,7 +114,7 @@ pub fn picker(app: &mut App, ctx: &egui::Context) {
     let mut go = false;
     let mut cancel = false;
     let encoder_line = encoder_summary(app.settings.stream_encoder);
-    let modal = egui::Modal::new(egui::Id::unique("share-picker")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("share-picker")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(540.0);
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
         ui.label(RichText::new("Share Your Screen").font(theme::bold(20.0)).color(theme::BRIGHT));

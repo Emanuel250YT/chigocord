@@ -164,6 +164,15 @@ pub fn fill(store: &mut Store) -> View {
         video: Some(EmbedMedia { url: "https://media.tenor.com/gu_pecZ_PLoAAAPo/discord-uwu.mp4".into(), ..Default::default() }),
         ..Default::default()
     }];
+    let mut notes = message(id_minutes_ago(9, 11), 101, &leo, "Startup numbers from last night's run:");
+    notes.attachments = vec![Attachment {
+        id: Id(9001),
+        filename: "startup-benchmarks.pdf".into(),
+        url: "https://cdn.discordapp.com/attachments/101/9001/startup-benchmarks.pdf".into(),
+        content_type: Some("application/pdf".into()),
+        size: 2_516_582,
+        ..Default::default()
+    }];
     let messages = vec![
         reply,
         answer,
@@ -171,6 +180,13 @@ pub fn fill(store: &mut Store) -> View {
         release,
         message(id_minutes_ago(12, 6), 101, &me, "Here is the hot path:\n```rust\nfn main() {\n    println!(\"hello from chigocord\");\n}\n```"),
         message(id_minutes_ago(11, 7), 101, &me, "> zero JavaScript\nand `0` Chromium processes"),
+        notes,
+        message(
+            id_minutes_ago(8, 12),
+            101,
+            &ana,
+            "Release checklist:\n- CI green\n- signed zip\n  - sha256 next to it\n1. tag it\n2. publish\n-# goes out with the automatic update\nThe ||startup time|| is in [the changelog](https://github.com/Emanuel250YT/chigocord/blob/main/CHANGELOG.md).",
+        ),
         Message {
             reactions: vec![
                 Reaction { emoji: Emoji { id: None, name: Some("🚀".into()), animated: false }, count: 3, me: true },
