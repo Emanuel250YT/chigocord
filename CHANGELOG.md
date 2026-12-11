@@ -12,7 +12,8 @@ All notable changes to Chigocord are listed here. The format follows
   the game shows who is in your call, lit while they talk, and new messages for a few seconds,
   without taking the focus or catching clicks. Its key (Ctrl+Shift+O, or one you choose) opens
   the chat in it to read and answer without leaving the game. It shows over games in
-  borderless or windowed mode.
+  borderless or windowed mode. Screen sharing and recordings leave it out, so the messages in
+  it stay private.
 
 ### Fixed
 
