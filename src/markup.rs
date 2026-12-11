@@ -208,7 +208,7 @@ fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
             '`' => {
                 if let Some(end) = rest[1..].find('`') {
                     flush!();
-                    out.push(Inline::Code(rest[1..1 + end].to_owned()));
+                    out.push(covered(Inline::Code(rest[1..1 + end].to_owned()), style));
                     i += end + 2;
                     continue;
                 }
@@ -217,7 +217,7 @@ fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
                 if let Some(end) = rest.find('>')
                     && let Some(item) = parse_angle(&rest[1..end], resolve) {
                         flush!();
-                        out.push(item);
+                        out.push(covered(item, style));
                         i += end + 1;
                         continue;
                     }
@@ -225,19 +225,25 @@ fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
             '[' => {
                 if let Some((label, url, used)) = masked_link(rest) {
                     flush!();
-                    out.push(Inline::Link { label: label.to_owned(), url: url.to_owned() });
+                    out.push(covered(Inline::Link { label: label.to_owned(), url: url.to_owned() }, style));
                     i += used;
                     continue;
                 }
             }
             'h' if !prev.is_alphanumeric() && (rest.starts_with("https://") || rest.starts_with("http://")) => {
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                // `||https://…||`: the closing marker ends the address.
+                if style.spoiler
+                    && let Some(close) = rest[..end].find("||")
+                {
+                    end = close;
+                }
                 let mut url = &rest[..end];
                 while url.ends_with(['.', ',', ')', '!', '?', ':', ';', '"', '\'']) {
                     url = &url[..url.len() - 1];
                 }
                 flush!();
-                out.push(Inline::Link { label: url.to_owned(), url: url.to_owned() });
+                out.push(covered(Inline::Link { label: url.to_owned(), url: url.to_owned() }, style));
                 i += url.len();
                 continue;
             }
@@ -254,6 +260,22 @@ fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
     }
     flush!();
     out
+}
+
+/// Inside a spoiler, code, mentions, links and emoji are covered like its text: they become text
+/// in the spoiler's style, hidden until clicked (a link stops being one).
+fn covered(item: Inline, style: Style) -> Inline {
+    if !style.spoiler {
+        return item;
+    }
+    let text = match item {
+        Inline::Code(code) => code,
+        Inline::Mention(label) => label,
+        Inline::Link { label, .. } => label,
+        Inline::Emoji { name, .. } => name,
+        other => return other,
+    };
+    Inline::Text(text, style)
 }
 
 /// `[label](https://…)` at the start of `rest`: its label, address and length.
@@ -347,7 +369,8 @@ fn relative(delta: i64) -> String {
 }
 
 /// A message made only of up to 27 emojis is drawn large, as Discord does.
-/// The text alone, on one line: mentions and links as they read, emoji by name, code as typed.
+/// The text alone, on one line: mentions and links as they read, emoji by name, code as typed,
+/// and spoilers still covered.
 pub fn plain(blocks: &[Block]) -> String {
     let mut text = String::new();
     for block in blocks {
@@ -366,6 +389,11 @@ pub fn plain(blocks: &[Block]) -> String {
         }
         for inline in inlines {
             match inline {
+                Inline::Text(_, style) if style.spoiler => {
+                    if !text.ends_with(SPOILER) {
+                        text.push_str(SPOILER);
+                    }
+                }
                 Inline::Text(part, _) | Inline::Code(part) | Inline::Mention(part) => text.push_str(part),
                 Inline::Link { label, .. } => text.push_str(label),
                 Inline::Emoji { name, .. } => {
@@ -379,6 +407,9 @@ pub fn plain(blocks: &[Block]) -> String {
     }
     text.trim().to_owned()
 }
+
+/// What a spoiler reads as in plain text.
+const SPOILER: &str = "▒▒▒";
 
 pub fn is_emoji_only(blocks: &[Block]) -> bool {
     let [Block::Paragraph(items)] = blocks else { return false };
@@ -547,6 +578,14 @@ mod tests {
         assert_eq!(items[1], Inline::Text("there".into(), Style { bold: true, ..Default::default() }));
         assert_eq!(items[3], Inline::Text("you".into(), Style { italic: true, ..Default::default() }));
         assert_eq!(items[5], Inline::Code("x".into()));
+    }
+
+    #[test]
+    fn spoilers_cover_code_mentions_and_links() {
+        let items = texts(&parse("||`key` <@1> https://x.dev/secret [docs](https://x.dev)||", &resolve));
+        assert!(items.iter().all(|item| matches!(item, Inline::Text(_, style) if style.spoiler)), "{items:?}");
+        assert_eq!(plain(&parse("hi ||secret <@1> https://x.dev/a|| bye", &resolve)), "hi ▒▒▒ bye");
+        assert_eq!(plain(&parse("||a **b** c||", &resolve)), "▒▒▒");
     }
 
     #[test]
