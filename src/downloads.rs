@@ -113,6 +113,7 @@ async fn save(http: &reqwest::Client, url: &str, name: &str, progress: impl Fn(u
         return Err(error);
     }
     tokio::fs::rename(&partial, &path).await?;
+    mark_of_the_web(&path, url);
     Ok(path)
 }
 
@@ -159,9 +160,27 @@ fn expand(raw: &str) -> String {
 
 /// A file name Windows accepts: no folders, reserved characters or trailing dots and spaces.
 fn clean_name(name: &str) -> String {
-    let name: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+    let name: String = without_hidden(name).chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     let name = name.trim().trim_end_matches(['.', ' ']).to_owned();
     if name.is_empty() { "download".to_owned() } else { name }
+}
+
+/// `text` without the invisible formatting characters (direction overrides, zero-width
+/// characters) that can disguise a name: `invoice\u{202E}fdp.exe` shows as `invoiceexe.pdf`.
+pub fn without_hidden(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
+        .collect()
+}
+
+/// Marks a downloaded file as coming from the internet (the Mark of the Web), as browsers do,
+/// so Windows warns before it runs and Office opens it protected.
+fn mark_of_the_web(path: &Path, url: &str) {
+    let host_url = url.split(['?', '#']).next().unwrap_or(url);
+    let stream = format!("{}:Zone.Identifier", path.display());
+    if let Err(error) = std::fs::write(stream, format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={host_url}\r\n")) {
+        crate::cache::debug_log(&format!("download: no Zone.Identifier on the file: {error}"));
+    }
 }
 
 /// `name`, or `name (1)`, `name (2)`… when the folder already has it.
@@ -188,11 +207,26 @@ mod tests {
     use crate::downloads::*;
 
     #[test]
+    fn downloads_carry_the_mark_of_the_web() {
+        let path = std::env::temp_dir().join(format!("chigocord-motw-{}.txt", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        mark_of_the_web(&path, "https://cdn.discordapp.com/attachments/1/2/a.txt?ex=1&hm=2");
+        let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", path.display()));
+        let _ = std::fs::remove_file(&path);
+        let mark = mark.unwrap();
+        assert!(mark.contains("ZoneId=3"));
+        assert!(mark.contains("HostUrl=https://cdn.discordapp.com/attachments/1/2/a.txt\r\n"));
+    }
+
+    #[test]
     fn names_are_safe_for_windows() {
         assert_eq!(clean_name("..\\..\\evil.exe"), ".._.._evil.exe");
         assert_eq!(clean_name("a/b:c?.txt"), "a_b_c_.txt");
         assert_eq!(clean_name("report.pdf. "), "report.pdf");
         assert_eq!(clean_name("   "), "download");
+        // A direction override would show `invoiceexe.pdf` for an executable.
+        assert_eq!(clean_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(clean_name("a\u{200B}b\u{2066}.txt"), "ab.txt");
     }
 
     #[test]
