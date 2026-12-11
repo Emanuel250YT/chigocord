@@ -165,12 +165,50 @@ fn clean_name(name: &str) -> String {
     if name.is_empty() { "download".to_owned() } else { name }
 }
 
-/// `text` without the invisible formatting characters (direction overrides, zero-width
-/// characters) that can disguise a name: `invoice\u{202E}fdp.exe` shows as `invoiceexe.pdf`.
+/// `text` without the characters that draw nothing or reorder what follows (Unicode's format
+/// characters and default-ignorable code points), and with every kind of space as a plain one.
+/// They can disguise a name: `invoice\u{202E}fdp.exe` shows as `invoiceexe.pdf`.
 pub fn without_hidden(text: &str) -> String {
-    text.chars()
-        .filter(|c| !matches!(c, '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
-        .collect()
+    text.chars().filter(|&c| !is_hidden(c)).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
+}
+
+fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// A file name split before its extension (`report`, `.pdf`), so the extension can always be
+/// shown when the rest is cut.
+pub fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= 12 => name.split_at(dot),
+        _ => (name, ""),
+    }
 }
 
 /// Marks a downloaded file as coming from the internet (the Mark of the Web), as browsers do,
@@ -227,6 +265,9 @@ mod tests {
         // A direction override would show `invoiceexe.pdf` for an executable.
         assert_eq!(clean_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
         assert_eq!(clean_name("a\u{200B}b\u{2066}.txt"), "ab.txt");
+        assert_eq!(clean_name("a\u{3164}\u{00A0}b\u{E0041}.txt"), "a b.txt");
+        assert_eq!(split_extension("report.final.pdf"), ("report.final", ".pdf"));
+        assert_eq!(split_extension(".env"), (".env", ""));
     }
 
     #[test]

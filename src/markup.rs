@@ -272,15 +272,21 @@ fn masked_link(rest: &str) -> Option<(&str, &str, usize)> {
     (web && !url.contains(char::is_whitespace) && !looks_like_address(label)).then_some((label, url, close + 2 + end + 1))
 }
 
-/// Whether a link's label could pass for an address (`x.com`, `https://…`, `www.…`).
+/// Whether a link's label could pass for an address (`x.com`, `https://…`, `www.…`), also when
+/// written with hidden characters or other scripts' dots (`discord．com`). A first line of defense:
+/// masked links still ask before they open (`ui::leaving`).
 fn looks_like_address(label: &str) -> bool {
+    let label: String = crate::downloads::without_hidden(label)
+        .chars()
+        .map(|c| if matches!(c, '\u{FF0E}' | '\u{3002}' | '\u{FF61}' | '\u{FE52}' | '\u{2024}') { '.' } else { c })
+        .collect::<String>()
+        .to_lowercase();
     label.contains("://")
-        || label.split_whitespace().any(|word| word.to_ascii_lowercase().starts_with("www."))
-        || label.split(|c: char| c.is_whitespace() || c == '/').any(|word| {
-            let mut parts = word.split('.');
-            let first = parts.next().unwrap_or_default();
-            let rest: Vec<&str> = parts.collect();
-            !first.is_empty() && rest.last().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+        || label.contains("www.")
+        || label.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-')).any(|word| {
+            let pieces: Vec<&str> = word.split('.').filter(|piece| !piece.is_empty()).collect();
+            pieces.len() >= 2
+                && pieces.last().is_some_and(|tld| tld.starts_with("xn--") || (tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)))
         })
 }
 
@@ -453,9 +459,17 @@ fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: 
                     ui.label(RichText::new(label).size(size).color(theme::MENTION_TEXT).background_color(theme::MENTION_BG));
                 }
                 Inline::Link { label, url } => {
-                    // The address the link opens, on hover, whatever its label says.
-                    let link = ui.hyperlink_to(RichText::new(label).size(size).color(theme::LINK), url);
-                    let link = if label != url { link.on_hover_text(url) } else { link };
+                    // A plain address opens straight away; a masked one names its real site on
+                    // hover and asks before it opens, whatever its label says.
+                    let link = if label == url {
+                        ui.hyperlink_to(RichText::new(label).size(size).color(theme::LINK), url)
+                    } else {
+                        let link = ui.link(RichText::new(label).size(size).color(theme::LINK)).on_hover_text(url);
+                        if link.clicked() {
+                            crate::ui::leaving::ask(ui.ctx(), url);
+                        }
+                        link
+                    };
                     if link.secondary_clicked() {
                         right_clicked = Some(url.clone());
                     }
@@ -547,6 +561,11 @@ mod tests {
         // A label that passes for an address: never a masked link, so every link shown reads as
         // the address it opens.
         for spoof in ["[discord.com](https://x.dev)", "[https://a.dev](https://x.dev)", "[go to www.a](https://x.dev)", "[see steam.com/gift](https://x.dev)"] {
+            let items = texts(&parse(spoof, &resolve));
+            assert!(!items.iter().any(|item| matches!(item, Inline::Link { label, url } if label != url)), "{spoof}: {items:?}");
+        }
+        // Other scripts' dots and hidden characters do not get past.
+        for spoof in ["[discord\u{FF0E}com](https://x.dev)", "[disc\u{200B}ord.com](https://x.dev)", "[steam。com](https://x.dev)", "[пример.рф](https://x.dev)"] {
             let items = texts(&parse(spoof, &resolve));
             assert!(!items.iter().any(|item| matches!(item, Inline::Link { label, url } if label != url)), "{spoof}: {items:?}");
         }
