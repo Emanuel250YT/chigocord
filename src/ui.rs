@@ -23,6 +23,7 @@ pub mod friends;
 pub mod reactions;
 pub mod servers;
 pub mod zoom;
+pub mod leaving;
 mod members;
 mod menus;
 pub mod profile;
@@ -77,6 +78,7 @@ impl eframe::App for App {
             viewer::show(self, &ctx);
             share::picker(self, &ctx);
             whats_new::show(self, &ctx);
+            leaving::show(&ctx);
             updating::toast(self, &ctx);
         } else if self.auth == Auth::LoggedOut {
             login_view(self, ui);
@@ -1273,6 +1275,7 @@ fn overlay_open(app: &App) -> bool {
         || app.emoji_picker.is_some()
         || app.expressions.is_some()
         || app.share.is_some()
+        || app.whats_new.is_some()
 }
 
 /// What a paste into the message box brought, handled once the box is drawn.
@@ -1954,7 +1957,19 @@ fn file_card(ui: &mut Ui, attachment: &Attachment) {
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width() - 48.0);
                 ui.spacing_mut().item_spacing.y = theme::space::XS;
-                ui.add(egui::Label::new(RichText::new(crate::downloads::without_hidden(&attachment.filename)).font(theme::bold(14.5)).color(theme::LINK)).truncate());
+                // A long name is cut before its extension, so the real one always shows.
+                let name = crate::downloads::without_hidden(&attachment.filename);
+                let (stem, extension) = crate::downloads::split_extension(&name);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let font = theme::bold(14.5);
+                    let extension_width = ui.painter().layout_no_wrap(extension.to_owned(), font.clone(), theme::LINK).size().x;
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - extension_width).max(24.0));
+                        ui.add(egui::Label::new(RichText::new(stem).font(font.clone()).color(theme::LINK)).truncate());
+                    });
+                    ui.label(RichText::new(extension).font(font).color(theme::LINK));
+                });
                 match &state {
                     Some(state @ State::Running { done, total }) => {
                         let fraction = state.fraction().unwrap_or(0.0);
