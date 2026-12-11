@@ -15,6 +15,13 @@ use crate::discord::model::{Emoji, Id, nd};
 /// The longest a sound plays; Discord keeps them to about five seconds.
 const LONGEST_SECONDS: usize = 8;
 
+/// Sample rates a sound may have: anything else is a broken or hostile file, refused before
+/// its size could follow from it.
+const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+
+/// The biggest sound file fetched; Discord takes uploads up to 512 KB.
+pub const LARGEST_FILE: usize = 1024 * 1024;
+
 /// A sound of the soundboard.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Sound {
@@ -65,7 +72,8 @@ pub fn decode(bytes: Vec<u8>, volume: f32) -> Result<Vec<f32>, String> {
     let track = format.default_track().ok_or("no audio in the file")?;
     let track_id = track.id;
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
-    let mut rate = track.codec_params.sample_rate.unwrap_or(crate::audio::RATE);
+    let volume = volume.clamp(0.0, 1.0);
+    let mut rate: Option<u32> = None;
     let mut stereo = Vec::new();
     let mut buffer: Option<SampleBuffer<f32>> = None;
     while let Ok(packet) = format.next_packet() {
@@ -79,7 +87,11 @@ pub fn decode(bytes: Vec<u8>, volume: f32) -> Result<Vec<f32>, String> {
             Err(error) => return Err(error.to_string()),
         };
         let spec = *decoded.spec();
-        rate = spec.rate;
+        // One rate for the whole sound, and a sane one.
+        if !RATES.contains(&spec.rate) || rate.is_some_and(|rate| rate != spec.rate) {
+            return Err(format!("unusable sample rate {}", spec.rate));
+        }
+        rate = Some(spec.rate);
         let channels = spec.channels.count().max(1);
         let samples = buffer.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
         if samples.capacity() < decoded.capacity() * channels {
@@ -90,14 +102,16 @@ pub fn decode(bytes: Vec<u8>, volume: f32) -> Result<Vec<f32>, String> {
             let (left, right) = if channels == 1 { (frame[0], frame[0]) } else { (frame[0], frame[1]) };
             stereo.extend([left * volume, right * volume]);
         }
-        if stereo.len() > rate as usize * 2 * LONGEST_SECONDS {
+        let longest = spec.rate as usize * 2 * LONGEST_SECONDS;
+        if stereo.len() >= longest {
+            stereo.truncate(longest);
             break;
         }
     }
-    if stereo.is_empty() {
-        return Err("the sound is empty".into());
+    match rate {
+        Some(rate) if !stereo.is_empty() => Ok(to_rate(&stereo, rate, crate::audio::RATE)),
+        _ => Err("the sound is empty".into()),
     }
-    Ok(to_rate(&stereo, rate, crate::audio::RATE))
 }
 
 /// Stereo samples from one rate to another, the tail included.
@@ -179,5 +193,18 @@ mod tests {
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.2 && peak < 0.3, "{peak}");
         assert!(decode(b"not a sound".to_vec(), 1.0).is_err());
+    }
+
+    #[test]
+    fn hostile_files_are_refused_or_cut() {
+        // A sample rate no sound has is refused before anything is sized from it.
+        let mut fake = wav(24_000, 0.1);
+        fake[24..28].copy_from_slice(&4_000_000_000u32.to_le_bytes());
+        assert!(decode(fake, 1.0).is_err());
+        // A long sound stops at the longest a sound plays, and the volume stays at most full.
+        let samples = decode(wav(8_000, 12.0), 50.0).unwrap();
+        let seconds = samples.len() as f32 / 2.0 / crate::audio::RATE as f32;
+        assert!((7.9..8.2).contains(&seconds), "{seconds}");
+        assert!(samples.iter().all(|s| s.abs() <= 1.0));
     }
 }
