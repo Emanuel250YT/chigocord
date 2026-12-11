@@ -159,7 +159,8 @@ fn expand(raw: &str) -> String {
 }
 
 /// A file name Windows accepts: no folders, reserved characters or trailing dots and spaces.
-fn clean_name(name: &str) -> String {
+/// The name a file is saved under, safe for Windows; the file card shows the same.
+pub fn clean_name(name: &str) -> String {
     let name: String = without_hidden(name).chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     let name = name.trim().trim_end_matches(['.', ' ']).to_owned();
     if name.is_empty() { "download".to_owned() } else { name }
@@ -202,13 +203,18 @@ fn is_hidden(c: char) -> bool {
     )
 }
 
-/// A file name split before its extension (`report`, `.pdf`), so the extension can always be
-/// shown when the rest is cut.
-pub fn split_extension(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 && name.len() - dot <= 12 => name.split_at(dot),
-        _ => (name, ""),
-    }
+/// A file name split so its end can always be shown when the rest is cut: before the extension
+/// (`report`, `.pdf`), or, for a long extension, before the last twelve characters (what Windows
+/// goes by is at the end). The two parts together are the whole name.
+pub fn split_extension(name: &str) -> (String, String) {
+    const LONGEST: usize = 12;
+    let at = match name.rfind('.') {
+        Some(dot) if dot > 0 && name[dot..].chars().count() <= LONGEST => dot,
+        Some(dot) if dot > 0 => name.char_indices().rev().nth(LONGEST - 1).map_or(0, |(at, _)| at),
+        _ => return (name.to_owned(), String::new()),
+    };
+    let (head, tail) = name.split_at(at);
+    (head.to_owned(), tail.to_owned())
 }
 
 /// Marks a downloaded file as coming from the internet (the Mark of the Web), as browsers do,
@@ -266,8 +272,12 @@ mod tests {
         assert_eq!(clean_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
         assert_eq!(clean_name("a\u{200B}b\u{2066}.txt"), "ab.txt");
         assert_eq!(clean_name("a\u{3164}\u{00A0}b\u{E0041}.txt"), "a b.txt");
-        assert_eq!(split_extension("report.final.pdf"), ("report.final", ".pdf"));
-        assert_eq!(split_extension(".env"), (".env", ""));
+        assert_eq!(split_extension("report.final.pdf"), ("report.final".into(), ".pdf".into()));
+        assert_eq!(split_extension(".env"), (".env".into(), String::new()));
+        // A long extension shows its end, which is what Windows goes by.
+        let (head, tail) = split_extension("a.pdfpdfpdfpdfexe");
+        assert_eq!(tail, "fpdfpdfpdfexe".chars().skip(1).collect::<String>());
+        assert_eq!(format!("{head}{tail}"), "a.pdfpdfpdfpdfexe");
     }
 
     #[test]
