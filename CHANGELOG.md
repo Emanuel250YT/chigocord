@@ -14,6 +14,11 @@ All notable changes to Chigocord are listed here. The format follows
   the chat in it to read and answer without leaving the game. It shows over games in
   borderless or windowed mode.
 
+### Fixed
+
+- Code, mentions, links and emoji inside a spoiler showed uncovered, and a link right before a
+  spoiler's closing `||` kept the spoiler open to the end of the message.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
