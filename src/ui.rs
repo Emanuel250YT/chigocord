@@ -17,9 +17,11 @@ use crate::state::{Guild, Store, TreeItem, View};
 use crate::theme;
 
 mod call;
+pub mod clipboard;
 pub mod friends;
 pub mod reactions;
 pub mod servers;
+pub mod zoom;
 mod members;
 mod menus;
 pub mod profile;
@@ -41,10 +43,12 @@ impl eframe::App for App {
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(MAX_TEXTURE_SIDE, |side| side.min(MAX_TEXTURE_SIDE)));
+        clipboard::restore_paste_key(&mut self.paste_key_held, raw_input);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.record_first_frame();
+        zoom::handle(self, &ui.ctx().clone());
         self.screenshot_tick(&ui.ctx().clone());
         self.finish_bench_if_done(&ui.ctx().clone());
         let has_content = self.store.me.is_some() && self.auth != Auth::LoggedOut;
@@ -70,6 +74,7 @@ impl eframe::App for App {
             splash(ui);
         }
         notice(self, ui);
+        zoom::note(self, &ui.ctx().clone());
         if !self.store.typing.is_empty() {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -1198,12 +1203,16 @@ fn chat_header(app: &App, ui: &mut Ui, icon: &str, title: &str, topic: Option<&s
     }
 }
 
-fn is_paste(event: &egui::Event) -> bool {
-    match event {
-        egui::Event::Paste(_) => true,
-        egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command,
-        _ => false,
-    }
+/// A dialog, the picture viewer or settings is over the chat: a paste is not for the composer.
+fn overlay_open(app: &App) -> bool {
+    app.viewer.is_some()
+        || app.settings_open
+        || app.join.is_some()
+        || app.full_profile.is_some()
+        || app.confirm.is_some()
+        || app.group_picker.is_some()
+        || app.emoji_picker.is_some()
+        || app.share.is_some()
 }
 
 /// The round "+" at the left of the composer.
@@ -1261,6 +1270,8 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     let mut pick = false;
     let mut pasted = false;
     let mut remove = None;
+    // Ctrl+V with nothing focused still lands in the composer, as in Discord.
+    let loose_paste = !overlay_open(app) && ui.ctx().memory(|memory| memory.focused().is_none());
     fill(theme::INPUT).corner_radius(8.0).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
         if let Some(files) = app.attachments.get(&channel).filter(|f| !f.is_empty()) {
             remove = attachment_cards(ui, files);
@@ -1295,17 +1306,33 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
                 send = Some(std::mem::take(draft));
                 response.request_focus();
             }
-            // Ctrl+V with a picture on the clipboard attaches it (text pastes as usual).
-            if response.has_focus() && ui.input(|i| i.events.iter().any(is_paste)) {
-                pasted = true;
+            // Ctrl+V: text goes into the box (egui does that while it has focus); a picture or
+            // files copied in File Explorer are attached.
+            if response.has_focus() || loose_paste {
+                match ui.input(|i| clipboard::paste(&i.events)) {
+                    Some(clipboard::Paste::Media) => pasted = true,
+                    Some(clipboard::Paste::Text(text)) if !response.has_focus() => {
+                        draft.push_str(&text);
+                        let mut state = TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                        let end = egui::text::CCursor::new(draft.chars().count());
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                        state.store(ui.ctx(), response.id);
+                        response.request_focus();
+                        typed = true;
+                    }
+                    _ => {}
+                }
             }
         });
     });
     if pick {
         app.send(crate::session::Command::PickFiles(channel));
     }
-    if pasted && let Some(image) = crate::uploads::OutgoingFile::from_clipboard_image() {
-        app.attach(channel, vec![image]);
+    if pasted {
+        let files = crate::uploads::OutgoingFile::from_clipboard();
+        if !files.is_empty() {
+            app.attach(channel, files);
+        }
     }
     if let Some(index) = remove
         && let Some(files) = app.attachments.get_mut(&channel)

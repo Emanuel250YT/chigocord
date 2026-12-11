@@ -196,7 +196,7 @@ fn picture_file(ctx: &egui::Context, picture: &Viewer) -> Option<(Vec<u8>, Optio
 
 /// Puts the picture's pixels on the clipboard (the first frame of an animation), from the file
 /// already downloaded for the chat.
-fn copy_picture(ctx: &egui::Context, picture: &Viewer) {
+pub fn copy_picture(ctx: &egui::Context, picture: &Viewer) {
     let Some((bytes, _)) = picture_file(ctx, picture) else { return };
     let Ok(image) = image::load_from_memory(&bytes) else { return };
     let image = image.to_rgba8();

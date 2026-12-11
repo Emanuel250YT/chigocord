@@ -6,6 +6,22 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Zoom from 50% to 200% at Discord's levels: Ctrl+mouse wheel, Ctrl+Plus and Ctrl+Minus,
+  Ctrl+0 to go back to 100%, or Zoom level in the settings. It is kept in `settings.json`, and a
+  short note shows the new level.
+- Ctrl+V of files copied in File Explorer attaches them, and Ctrl+C in the picture viewer copies
+  the picture. A paste with no text box focused goes to the message box, as in Discord.
+
+### Fixed
+
+- Ctrl+C, Ctrl+X and Ctrl+V did nothing with the Windows clipboard, and neither did the menus'
+  Copy Text, Copy Link and Copy ID: eframe was built without its clipboard support. Copying
+  selected message text works too now.
+- Links (in messages, Open in Browser) did not open: eframe was built without its links support.
+- Pasting a picture with Ctrl+V into the message box.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

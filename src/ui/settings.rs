@@ -11,7 +11,7 @@ use crate::audio::{self, Device, DeviceList, FLOOR_DB};
 use crate::settings::autostart;
 use crate::stream::encoder::{self, Choice};
 use crate::theme;
-use crate::ui::paint_text;
+use crate::ui::{paint_text, zoom};
 use crate::update::Status;
 
 /// The gear in the user panel.
@@ -103,6 +103,33 @@ fn updates(app: &mut App, ui: &mut Ui) {
     if restart {
         app.restart_for_update(ui.ctx());
     }
+}
+
+/// The zoom level, with buttons a step down and up.
+fn zoom_row(ui: &mut Ui, level: &mut f32) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width() - 150.0);
+            ui.label(RichText::new("Zoom level").size(15.5).color(theme::BRIGHT));
+            let help = "Ctrl+Plus and Ctrl+Minus or Ctrl+mouse wheel change it anywhere; Ctrl+0 goes back to 100%.";
+            ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let last = zoom::LEVELS[zoom::LEVELS.len() - 1];
+            if ui.add_enabled(*level < last, egui::Button::new(RichText::new("+").size(16.0)).min_size(vec2(30.0, 28.0))).on_hover_text("Zoom in").clicked() {
+                *level = zoom::step(*level, 1);
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::hover());
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("{}%", (*level * 100.0).round()), theme::bold(14.0), theme::BRIGHT);
+            if ui.add_enabled(*level > zoom::LEVELS[0], egui::Button::new(RichText::new("−").size(16.0)).min_size(vec2(30.0, 28.0))).on_hover_text("Zoom out").clicked() {
+                *level = zoom::step(*level, -1);
+            }
+        });
+    });
+    ui.add_space(6.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::SELECTED));
+    ui.add_space(14.0);
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -314,6 +341,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
             section(ui, "APP SETTINGS");
             row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
+            zoom_row(ui, &mut settings.zoom);
 
             section(ui, "VOICE");
             ui.columns(2, |columns| {
@@ -380,6 +408,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
     });
+    if settings.zoom != app.settings.zoom {
+        zoom::set(app, ctx, settings.zoom);
+    }
     app.set_settings(settings);
     if done || log_out || modal.should_close() {
         app.settings_open = false;

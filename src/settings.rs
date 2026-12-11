@@ -40,6 +40,8 @@ pub struct Settings {
     pub muted_users: BTreeSet<u64>,
     /// New versions are downloaded from GitHub and installed for the next start.
     pub check_updates: bool,
+    /// The interface's zoom (1.0 = 100%), one of `ui::zoom::LEVELS`.
+    pub zoom: f32,
 }
 
 impl Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             user_volumes: BTreeMap::new(),
             muted_users: BTreeSet::new(),
             check_updates: true,
+            zoom: 1.0,
         }
     }
 }

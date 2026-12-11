@@ -28,9 +28,21 @@ impl OutgoingFile {
         Some(Self { name, size: metadata.len(), source: Source::Path(path.to_owned()) })
     }
 
-    /// The clipboard's image, as a PNG, if it holds one.
-    pub fn from_clipboard_image() -> Option<Self> {
-        let image = arboard::Clipboard::new().ok()?.get_image().ok()?;
+    /// What a paste attaches: the files copied in File Explorer (folders are left out), or else
+    /// the clipboard's picture as a PNG (a screenshot, an image copied in a browser).
+    pub fn from_clipboard() -> Vec<Self> {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else { return Vec::new() };
+        if let Ok(paths) = clipboard.get().file_list() {
+            let files: Vec<Self> = paths.iter().filter_map(|path| Self::from_path(path)).collect();
+            if !files.is_empty() {
+                return files;
+            }
+        }
+        Self::clipboard_image(&mut clipboard).into_iter().collect()
+    }
+
+    fn clipboard_image(clipboard: &mut arboard::Clipboard) -> Option<Self> {
+        let image = clipboard.get_image().ok()?;
         let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())?;
         let mut png = Vec::new();
         buffer.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;

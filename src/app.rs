@@ -140,6 +140,8 @@ pub struct App {
     pub deafened: bool,
     pub settings: Settings,
     pub settings_open: bool,
+    /// Ctrl+V was down in the last frame's input (see `ui::clipboard`).
+    pub paste_key_held: bool,
     /// While the settings are open: the microphone level meter (with the device it measures)
     /// and the device lists, filled in by a background thread.
     pub mic_meter: Option<(Option<String>, crate::audio::Meter)>,
@@ -212,6 +214,7 @@ impl App {
         Self {
             settings,
             settings_open: false,
+            paste_key_held: false,
             mic_meter: None,
             audio_devices: None,
             tray: None,
