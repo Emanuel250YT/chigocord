@@ -55,7 +55,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         let picture = Rect::from_center_size(rect.center() - vec2(0.0, 12.0), size);
         let image = ui.put(picture, egui::Image::from_uri(&viewer.uri).fit_to_exact_size(size).corner_radius(4.0).sense(Sense::click()));
         image.context_menu(|ui| {
-            ui.set_min_width(170.0);
+            menus::look(ui);
             menus::picture_items(ui, &viewer);
         });
         let link_rect = Rect::from_min_size(pos2(picture.left(), picture.bottom() + 8.0), vec2(160.0, 20.0));

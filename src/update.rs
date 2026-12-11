@@ -7,6 +7,10 @@
 //! The signature is what makes an update trusted: the SHA-256 only proves the download is whole,
 //! since whoever can publish a zip can publish its hash. The signing key's private half never
 //! goes in the repository; the release workflow reads it from the `UPDATE_SIGNING_KEY` secret.
+//!
+//! GitHub's API answers 60 requests an hour per address without an account, which a shared
+//! network can use up; then the release page's redirect names the latest tag instead, and the
+//! files are fetched by their names (the signature still decides).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +27,9 @@ use sha2::{Digest, Sha256};
 use crate::cache::debug_log;
 
 const LATEST: &str = "https://api.github.com/repos/Emanuel250YT/chigocord/releases/latest";
+/// Redirects to the latest release's page, `…/releases/tag/v1.2.3`; not rate limited.
+const LATEST_PAGE: &str = "https://github.com/Emanuel250YT/chigocord/releases/latest";
+const DOWNLOADS: &str = "https://github.com/Emanuel250YT/chigocord/releases/download";
 /// The public half of the ed25519 key that signs release zips.
 const RELEASE_KEY: [u8; 32] = [
     201, 181, 169, 221, 15, 41, 242, 78, 86, 53, 139, 148, 4, 192, 182, 139, 57, 232, 94, 90, 154, 42, 169, 200, 238, 188, 212, 243, 58, 165, 229, 141,
@@ -42,7 +49,10 @@ pub enum Status {
     Idle,
     Checking,
     UpToDate,
-    Downloading(String),
+    /// Downloading a version: bytes so far, and of how many when the server says.
+    Downloading { version: String, done: u64, total: Option<u64> },
+    /// Downloaded: checking the signature and putting the executable in place.
+    Installing(String),
     /// Installed: it runs from the next start.
     Ready(String),
     Failed(String),
@@ -63,6 +73,11 @@ impl Updater {
         let task = updater.clone();
         runtime.spawn(async move { task.run().await });
         updater
+    }
+
+    /// An updater that only shows `status` and never checks (demo screenshots).
+    pub fn fixed(status: Status) -> Arc<Self> {
+        Arc::new(Updater { status: Mutex::new(status), enabled: AtomicBool::new(false), check_now: tokio::sync::Notify::new(), ctx: Arc::default() })
     }
 
     pub fn status(&self) -> Status {
@@ -97,7 +112,7 @@ impl Updater {
         loop {
             if asked || self.enabled.load(Ordering::Relaxed) {
                 self.set(Status::Checking);
-                let status = match update(env!("CARGO_PKG_VERSION"), &exe, |version| self.set(Status::Downloading(version.to_owned()))).await {
+                let status = match update(env!("CARGO_PKG_VERSION"), &exe, |status| self.set(status)).await {
                     Ok(Some(version)) => {
                         debug_log(&format!("update: installed {version}, runs from the next start"));
                         Status::Ready(version)
@@ -145,29 +160,49 @@ struct Release {
     assets: Vec<Asset>,
 }
 
+impl Release {
+    /// A release known only by its tag: its files, by the names the release workflow gives them.
+    fn from_tag(tag: &str) -> Release {
+        let version = tag.trim_start_matches('v');
+        let zip = format!("Chigocord-{version}-windows-x64.zip");
+        let assets = [format!("{zip}.sha256"), format!("{zip}.sig"), zip]
+            .into_iter()
+            .map(|name| Asset { browser_download_url: format!("{DOWNLOADS}/{tag}/{name}"), name })
+            .collect();
+        Release { tag_name: tag.to_owned(), assets }
+    }
+}
+
+/// The latest release, from GitHub's API or, when that is rate limited, the release page.
+async fn latest_release(http: &reqwest::Client) -> anyhow::Result<Release> {
+    let response = http.get(LATEST).header("Accept", "application/vnd.github+json").send().await?;
+    if !matches!(response.status().as_u16(), 403 | 429) {
+        return Ok(response.error_for_status().context("asking GitHub for the latest release")?.json().await?);
+    }
+    debug_log("update: GitHub's API is rate limited here; reading the release page instead");
+    let page = http.head(LATEST_PAGE).send().await?.error_for_status().context("opening the latest release's page")?;
+    let tag = page.url().path_segments().and_then(|mut segments| segments.next_back()).unwrap_or_default();
+    if tag.strip_prefix('v').and_then(parse).is_none() {
+        bail!("the latest release's page went to {}", page.url().path());
+    }
+    Ok(Release::from_tag(tag))
+}
+
 #[derive(Deserialize)]
 struct Asset {
     name: String,
     browser_download_url: String,
 }
 
-/// Checks for a release newer than `current` and installs it over `exe`. Returns the version
-/// installed, or `None` when `current` is the latest.
-pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> anyhow::Result<Option<String>> {
+/// Checks for a release newer than `current` and installs it over `exe`, telling `report` how the
+/// download goes. Returns the version installed, or `None` when `current` is the latest.
+pub async fn update(current: &str, exe: &Path, report: impl Fn(Status)) -> anyhow::Result<Option<String>> {
     let http = reqwest::Client::builder()
         .user_agent(concat!("Chigocord/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
         .build()?;
-    let release: Release = http
-        .get(LATEST)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await?
-        .error_for_status()
-        .context("asking GitHub for the latest release")?
-        .json()
-        .await?;
+    let release = latest_release(&http).await?;
     let latest = release.tag_name.trim_start_matches('v').to_owned();
     if !newer(&latest, current) {
         return Ok(None);
@@ -181,18 +216,38 @@ pub async fn update(current: &str, exe: &Path, downloading: impl Fn(&str)) -> an
         .iter()
         .find(|a| a.name == signature_name)
         .ok_or_else(|| anyhow!("release {latest} has no {signature_name}, so it is not installed"))?;
-    downloading(&latest);
+    report(Status::Downloading { version: latest.clone(), done: 0, total: None });
     let signature = http.get(&signature.browser_download_url).send().await?.error_for_status()?.text().await?;
     let expected = http.get(&sum.browser_download_url).send().await?.error_for_status()?.text().await?;
     let expected = expected.split_whitespace().next().unwrap_or_default().to_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sum_name} holds no SHA-256");
     }
-    let bytes = http.get(&zip.browser_download_url).send().await?.error_for_status()?.bytes().await?;
-    if bytes.len() > MOST_BYTES {
-        bail!("{} is {} bytes", zip.name, bytes.len());
+    // Streamed, so the percentage shows while it comes and the hash is ready when it ends.
+    let mut response = http.get(&zip.browser_download_url).send().await?.error_for_status()?;
+    let total = response.content_length().filter(|&n| n > 0);
+    if total.is_some_and(|n| n > MOST_BYTES as u64) {
+        bail!("{} is {} bytes", zip.name, total.unwrap_or_default());
     }
-    let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let mut bytes = Vec::with_capacity(total.unwrap_or_default() as usize);
+    let mut hasher = Sha256::new();
+    let mut shown = None;
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > MOST_BYTES {
+            bail!("{} is over {MOST_BYTES} bytes", zip.name);
+        }
+        hasher.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+        let done = bytes.len() as u64;
+        // A repaint per percent (or per megabyte when the size is unknown), not per chunk.
+        let step = total.map_or(done >> 20, |total| done * 100 / total);
+        if shown != Some(step) {
+            shown = Some(step);
+            report(Status::Downloading { version: latest.clone(), done, total });
+        }
+    }
+    report(Status::Installing(latest.clone()));
+    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if actual != expected {
         bail!("{} does not match its SHA-256 (got {actual}, expected {expected})", zip.name);
     }
@@ -380,7 +435,7 @@ fn extract(zip: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use std::io::Write;
 
-    use crate::update::{extract, install, manifest, newer, sibling, sign, verify};
+    use crate::update::{Release, extract, install, manifest, newer, sibling, sign, verify};
 
     /// A zip as `Compress-Archive` writes one: a folder, then the files, deflated or stored.
     fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -453,6 +508,22 @@ mod tests {
         let signed = sign(&seed, &manifest("0.2.0", &hash)).unwrap();
         assert!(verify(&public, &manifest("0.2.0", &hash), &signed).is_ok());
         assert!(verify(&public, &manifest("0.9.0", &hash), &signed).is_err());
+    }
+
+    #[test]
+    fn a_tag_alone_names_the_release_files() {
+        let release = Release::from_tag("v1.2.3");
+        let urls: Vec<&str> = release.assets.iter().map(|a| a.browser_download_url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://github.com/Emanuel250YT/chigocord/releases/download/v1.2.3/Chigocord-1.2.3-windows-x64.zip.sha256",
+                "https://github.com/Emanuel250YT/chigocord/releases/download/v1.2.3/Chigocord-1.2.3-windows-x64.zip.sig",
+                "https://github.com/Emanuel250YT/chigocord/releases/download/v1.2.3/Chigocord-1.2.3-windows-x64.zip",
+            ]
+        );
+        // `update` finds them as it finds the API's.
+        assert!(release.assets.iter().any(|a| a.name.ends_with("-windows-x64.zip")));
     }
 
     #[test]

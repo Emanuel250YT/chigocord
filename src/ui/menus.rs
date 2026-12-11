@@ -28,6 +28,25 @@ pub fn set_target(ui: &Ui, message: Id, target: Target) {
     ui.ctx().data_mut(|data| data.insert_temp(target_id(message), (target, frame)));
 }
 
+/// The menu look, called first in every menu and submenu: roomy rows, a soft highlight on hover
+/// and faint separators, instead of egui's tight defaults.
+pub fn look(ui: &mut Ui) {
+    ui.set_min_width(200.0);
+    let style = ui.style_mut();
+    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.interact_size.y = 32.0;
+    style.spacing.item_spacing = egui::vec2(8.0, 2.0);
+    let widgets = &mut style.visuals.widgets;
+    for state in [&mut widgets.hovered, &mut widgets.open] {
+        state.weak_bg_fill = crate::theme::MENU_HOVER;
+        state.bg_stroke = egui::Stroke::NONE;
+        state.expansion = 0.0;
+    }
+    widgets.active.weak_bg_fill = crate::theme::SELECTED;
+    widgets.active.expansion = 0.0;
+    widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, crate::theme::MENU_BORDER);
+}
+
 fn ctrl(key: &str) -> String {
     format!("Ctrl+{key}")
 }
@@ -39,6 +58,7 @@ pub fn text_box(response: &Response, text: &mut String) -> bool {
     let id = response.id;
     let mut picture = false;
     response.context_menu(|ui| {
+        look(ui);
         let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
         let length = text.chars().count();
         let selection = state.cursor.char_range().map(|r| r.as_sorted_char_range()).map(|r| r.start.0..r.end.0).unwrap_or(length..length);
@@ -105,7 +125,7 @@ pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Op
     }
     let target = ctx.data(|data| data.get_temp::<(Target, u64)>(id)).map(|(target, _)| target);
     response.container_context_menu(|ui| {
-        ui.set_min_width(190.0);
+        look(ui);
         if let Some(Target::User(user, anchor)) = &target {
             // A right-click on the author: the person's menu, as in Discord.
             crate::ui::profile::items(ui, user, guild, me, *anchor);

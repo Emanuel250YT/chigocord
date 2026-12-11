@@ -12,8 +12,9 @@ use crate::discord::model::{Emoji, Id, Sticker};
 use crate::gifs::{Engine, Gif, Query};
 use crate::theme;
 
-/// Room the three buttons take at the right of the message box.
-pub const BUTTONS_WIDTH: f32 = 8.0 + 3.0 * 32.0;
+/// Room the three buttons take at the right of the message box: the item spacing after the text
+/// box and the extra gap (8 each), three 32-point buttons and the two 8-point gaps between them.
+pub const BUTTONS_WIDTH: f32 = 8.0 + 8.0 + 3.0 * 32.0 + 2.0 * 8.0;
 const SIZE: Vec2 = vec2(440.0, 480.0);
 const GAP: f32 = 6.0;
 /// A pause in typing this long before a GIF site is asked.
@@ -283,7 +284,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Some(Chosen::MoreGifs) => app.more_gifs(),
         Some(Chosen::OpenSettings) => {
             app.settings_open = true;
-            app.settings_to_gifs = true;
+            app.settings_page = crate::ui::settings::Page::Chat;
             close = true;
         }
         None => {}
@@ -338,6 +339,7 @@ fn provider_choice(ui: &mut Ui, providers: &[crate::gifs::Provider], current: &s
         .selected_text(RichText::new(current).size(13.0).color(theme::TEXT))
         .truncate()
         .show_ui(ui, |ui| {
+            crate::ui::menus::look(ui);
             for provider in providers {
                 let allowed = !provider.adult || adult_ok;
                 let label = if allowed { provider.name.clone() } else { format!("{} (18+ channels)", provider.name) };

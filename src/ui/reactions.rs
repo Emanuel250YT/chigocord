@@ -55,7 +55,7 @@ pub struct Picker {
 pub fn strip(ui: &mut Ui, message: &Message) {
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for reaction in &message.reactions {
             let response = chip(ui, message.id, reaction);
             let name = reaction.emoji.name.clone().unwrap_or_default();
@@ -67,10 +67,10 @@ pub fn strip(ui: &mut Ui, message: &Message) {
                 );
             }
         }
-        let (rect, response) = ui.allocate_exact_size(vec2(34.0, 24.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
         let response = response.on_hover_text("Add Reaction").on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() {
-            ui.painter().rect_filled(rect, 8.0, theme::EMBED);
+            ui.painter().rect_filled(rect, theme::radius::MEDIUM, theme::EMBED);
         }
         smiley(ui, rect.center(), 8.0, if response.hovered() { theme::BRIGHT } else { theme::MUTED });
         if response.clicked() {
@@ -81,16 +81,21 @@ pub fn strip(ui: &mut Ui, message: &Message) {
 
 fn chip(ui: &mut Ui, message: Id, reaction: &Reaction) -> egui::Response {
     let (background, border) = if reaction.me { (theme::ACCENT.gamma_multiply(0.15), theme::ACCENT) } else { (theme::EMBED, theme::EMBED) };
-    let inner = fill(background).stroke(Stroke::new(1.0, border)).corner_radius(8.0).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+    let inner = fill(background).stroke(Stroke::new(1.0, border)).corner_radius(theme::radius::MEDIUM).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            emoji(ui, &reaction.emoji, 16.0);
+            ui.spacing_mut().item_spacing.x = theme::space::S;
+            emoji(ui, &reaction.emoji, 18.0);
             let color = if reaction.me { theme::ACCENT } else { theme::MUTED };
-            ui.label(RichText::new(reaction.count.to_string()).font(theme::bold(13.0)).color(color));
+            ui.label(RichText::new(reaction.count.to_string()).font(theme::bold(13.5)).color(color));
         });
     });
-    ui.interact(inner.response.rect, egui::Id::unique(("reaction", message, reaction.emoji.id, reaction.emoji.name.clone())), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
+    let response = ui
+        .interact(inner.response.rect, egui::Id::unique(("reaction", message, reaction.emoji.id, reaction.emoji.name.clone())), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if response.hovered() && !reaction.me {
+        ui.painter().rect_stroke(inner.response.rect, theme::radius::MEDIUM, Stroke::new(1.0, theme::FAINT), egui::StrokeKind::Inside);
+    }
+    response
 }
 
 /// An emoji at `size`: the picture of a custom one, the color font for the others.
@@ -126,7 +131,7 @@ pub fn smiley(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
 
 /// The reaction button over a hovered message, at its top right.
 pub fn hover_button(ui: &mut Ui, row: Rect, message: &Message) {
-    let rect = Rect::from_min_size(pos2(row.right() - 52.0, row.top() + 2.0), vec2(36.0, 26.0));
+    let rect = Rect::from_min_size(pos2(row.right() - theme::GUTTER - 36.0, row.top() + 2.0), vec2(36.0, 26.0));
     let response = ui
         .interact(rect, egui::Id::unique(("react-button", message.id)), Sense::click())
         .on_hover_text("Add Reaction")
@@ -139,7 +144,7 @@ pub fn hover_button(ui: &mut Ui, row: Rect, message: &Message) {
 }
 
 const PICKER: egui::Vec2 = vec2(372.0, 420.0);
-const CELL: f32 = 42.0;
+const CELL: f32 = 44.0;
 
 /// The emoji picker: search, the server's own emojis, then the common ones by group.
 pub fn picker(app: &mut App, ctx: &egui::Context) {
@@ -209,7 +214,7 @@ pub fn emoji_grid(ui: &mut Ui, store: &crate::state::Store, here: Option<Id>, se
                 let response = cell(ui, rect, (salt, "custom", emoji.id), usable);
                 if let Some(url) = crate::media::emoji(emoji) {
                     let tint = if usable { Color32::WHITE } else { Color32::from_white_alpha(70) };
-                    crate::ui::paint_visible(ui, egui::Image::from_uri(url).tint(tint).show_loading_spinner(false), rect.shrink(7.0));
+                    crate::ui::paint_visible(ui, egui::Image::from_uri(url).tint(tint).show_loading_spinner(false), rect.shrink(9.0));
                 }
                 let name = format!(":{}:", emoji.name.as_deref().unwrap_or_default());
                 let tip = match (usable, emoji.animated) {
@@ -273,7 +278,7 @@ fn cell(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, usa
     }
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if response.hovered() {
-        ui.painter().rect_filled(rect.shrink(2.0), 6.0, theme::HOVER);
+        ui.painter().rect_filled(rect.shrink(3.0), theme::radius::MEDIUM, theme::HOVER);
     }
     response
 }

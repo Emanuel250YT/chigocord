@@ -154,20 +154,22 @@ fn list(app: &mut App, ui: &mut Ui, tab: Tab) {
     let mut commands = Vec::new();
     let mut open = None;
     egui::ScrollArea::vertical().id_salt(("friends", tab as u8)).auto_shrink([false, false]).show_rows(ui, ROW, people.len(), |ui, rows| {
-        for relationship in &people[rows] {
+        let first = rows.start;
+        for (offset, relationship) in people[rows].iter().enumerate() {
             let Some(user) = relationship.user.as_ref() else { continue };
             let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, theme::SELECTED));
             let row = rect.shrink2(vec2(0.0, 1.0));
-            if response.hovered() {
-                ui.painter().rect_filled(row.expand2(vec2(10.0, 0.0)), 8.0, theme::HOVER);
+            let resting = if (first + offset) % 2 == 1 { theme::striped(theme::CHAT) } else { theme::CHAT };
+            let background = if response.hovered() { theme::HOVER } else { resting };
+            if background != theme::CHAT {
+                ui.painter().rect_filled(row.expand2(vec2(10.0, 0.0)), theme::radius::MEDIUM, background);
             }
             let status = app.store.presences.get(&user.id);
             let face = Rect::from_center_size(pos2(row.left() + 16.0, row.center().y), vec2(32.0, 32.0));
             egui::Image::from_uri(user.avatar_url(64)).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face);
             let presence = status.map(|s| s.status).unwrap_or_default();
             if presence != Status::Offline && relationship.kind == kind::FRIEND {
-                let background = if response.hovered() { theme::HOVER } else { theme::CHAT };
                 members::status_mark(ui, face.right_bottom() - vec2(4.0, 4.0), 5.0, presence, background);
             }
             let name = relationship.nickname.as_deref().filter(|n| !n.is_empty()).unwrap_or(user.display_name());
@@ -332,7 +334,7 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         ),
     };
     let mut answer = None;
-    let modal = egui::Modal::new(egui::Id::unique("confirm-removal")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("confirm-removal")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(380.0);
         ui.label(RichText::new(title).font(theme::bold(18.0)).color(theme::BRIGHT));
         ui.add_space(10.0);
@@ -396,7 +398,7 @@ pub fn group_picker(app: &mut App, ctx: &egui::Context) {
         .cloned()
         .collect();
     let mut done = None;
-    let modal = egui::Modal::new(egui::Id::unique("group-picker")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("group-picker")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(420.0);
         ui.label(RichText::new("Add Friends to Group").font(theme::bold(18.0)).color(theme::BRIGHT));
         ui.add_space(4.0);

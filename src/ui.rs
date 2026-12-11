@@ -26,9 +26,11 @@ pub mod zoom;
 mod members;
 mod menus;
 pub mod profile;
-mod settings;
+pub mod settings;
 pub mod share;
+pub mod updating;
 mod viewer;
+pub mod whats_new;
 
 /// The widest and tallest texture. egui's text atlas is as wide as the graphics card allows
 /// (16,384 px on most), grows in height as new letters, sizes and emoji are drawn, and starts
@@ -55,7 +57,12 @@ impl eframe::App for App {
         let has_content = self.store.me.is_some() && self.auth != Auth::LoggedOut;
         if has_content {
             profile::publish(self, &ui.ctx().clone());
-            main_view(self, ui);
+            // The settings take the whole window; the chat behind them is not drawn.
+            if self.settings_open {
+                settings::page(self, ui);
+            } else {
+                main_view(self, ui);
+            }
             let ctx = ui.ctx().clone();
             friends::confirm_dialog(self, &ctx);
             friends::group_picker(self, &ctx);
@@ -68,8 +75,9 @@ impl eframe::App for App {
             profile::card(self, &ctx);
             profile::full_profile(self, &ctx);
             viewer::show(self, &ctx);
-            settings::show(self, &ctx);
             share::picker(self, &ctx);
+            whats_new::show(self, &ctx);
+            updating::toast(self, &ctx);
         } else if self.auth == Auth::LoggedOut {
             login_view(self, ui);
         } else {
@@ -101,7 +109,7 @@ impl eframe::App for App {
 
 // ---- Shared helpers ------------------------------------------------------------------------
 
-fn fill(color: Color32) -> Frame {
+pub fn fill(color: Color32) -> Frame {
     Frame::new().fill(color)
 }
 
@@ -136,6 +144,38 @@ pub fn sized_picture(ui: &mut Ui, image: egui::Image<'_>, size: Vec2, sense: Sen
 pub fn paint_visible(ui: &Ui, image: egui::Image<'_>, rect: Rect) {
     if ui.is_rect_visible(rect) {
         image.paint_at(ui, rect);
+    }
+}
+
+/// Paints a picture so it covers `rect` (as CSS `object-fit: cover`): scaled to fill it, centered,
+/// the overflow cropped. Banners use it, so any picture's shape fills the frame.
+pub fn paint_cover(ui: &Ui, uri: &str, rect: Rect, corner: egui::CornerRadius) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let pixels = (rect.size() * ui.pixels_per_point()).round();
+    let hint = egui::SizeHint::Size { width: pixels.x.max(1.0) as u32, height: pixels.y.max(1.0) as u32, maintain_aspect_ratio: true };
+    if let Ok(egui::load::TexturePoll::Ready { texture }) = ui.ctx().try_load_texture(uri, egui::TextureOptions::default(), hint) {
+        let uv = cover_uv(texture.size, rect.size());
+        ui.painter().add(egui::epaint::RectShape::filled(rect, corner, Color32::WHITE).with_texture(texture.id, uv));
+    }
+}
+
+/// The part of a picture of size `picture` that covers a frame of size `frame`, centered.
+pub fn cover_uv(picture: Vec2, frame: Vec2) -> Rect {
+    if picture.x <= 0.0 || picture.y <= 0.0 || frame.x <= 0.0 || frame.y <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let (picture_ratio, frame_ratio) = (picture.x / picture.y, frame.x / frame.y);
+    if picture_ratio > frame_ratio {
+        // Wider than the frame: the sides go.
+        let width = frame_ratio / picture_ratio;
+        let left = (1.0 - width) / 2.0;
+        Rect::from_min_max(pos2(left, 0.0), pos2(left + width, 1.0))
+    } else {
+        let height = picture_ratio / frame_ratio;
+        let top = (1.0 - height) / 2.0;
+        Rect::from_min_max(pos2(0.0, top), pos2(1.0, top + height))
     }
 }
 
@@ -578,6 +618,7 @@ fn guild_item(
     }
     drop_target(ui, &response, Spot::Guild(guild.id), actions);
     response.context_menu(|ui| {
+        menus::look(ui);
         if in_folder.is_none() && ui.button("New folder").clicked() {
             actions.push(RailAction::NewFolder(guild.id));
             ui.close();
@@ -585,6 +626,7 @@ fn guild_item(
         let others: Vec<&(u64, String)> = folders.iter().filter(|(id, _)| Some(*id) != in_folder).collect();
         if !others.is_empty() {
             ui.menu_button("Move to folder", |ui| {
+                menus::look(ui);
                 for (id, name) in others {
                     if ui.button(name).clicked() {
                         actions.push(RailAction::MoveToFolder(guild.id, *id));
@@ -641,11 +683,13 @@ fn folder_item(ui: &mut Ui, store: &Store, view: &View, folder: &Folder, folders
     }
     drop_target(ui, &response, Spot::Folder(folder.id), actions);
     response.context_menu(|ui| {
+        menus::look(ui);
         if ui.button("Rename folder").clicked() {
             actions.push(RailAction::Rename(folder.id));
             ui.close();
         }
         ui.menu_button("Color", |ui| {
+            menus::look(ui);
             for (value, name) in crate::folders::COLORS {
                 let swatch = RichText::new("⬤ ").color(theme::role_color(value).unwrap_or(theme::ACCENT));
                 let mut job = LayoutJob::default();
@@ -749,7 +793,7 @@ fn paint_folder_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
 fn rename_folder_dialog(app: &mut App, ui: &Ui) {
     let Some((folder, mut name)) = app.folder_rename.take() else { return };
     let mut done = None;
-    let modal = egui::Modal::new(egui::Id::unique("rename-folder")).show(ui.ctx(), |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("rename-folder")).frame(theme::dialog()).show(ui.ctx(), |ui| {
         ui.set_width(300.0);
         ui.label(RichText::new("Folder name").font(theme::bold(16.0)).color(theme::BRIGHT));
         ui.add_space(8.0);
@@ -957,7 +1001,7 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
 /// Mark As Read, Copy Channel Link and Copy Channel ID.
 fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel, unread: bool, muted: bool, mark_read: &mut Option<Id>, mute: &mut Option<(Id, bool)>) {
     response.context_menu(|ui| {
-        ui.set_min_width(180.0);
+        menus::look(ui);
         if ui.add_enabled(unread, egui::Button::new("Mark As Read")).clicked() {
             *mark_read = Some(channel.id);
         }
@@ -995,16 +1039,16 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     let mut open = None;
     let mut mark_read = None;
     let mut mute = None;
-    for channel in &app.store.dms {
+    for (index, channel) in app.store.dms.iter().enumerate() {
         let name = app.store.dm_name(channel);
         let is_selected = selected == Some(channel.id);
         let unread = app.store.is_unread(channel);
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
         let row = rect.shrink2(vec2(8.0, 1.0));
-        if is_selected {
-            ui.painter().rect_filled(row, 4.0, theme::SELECTED);
-        } else if response.hovered() {
-            ui.painter().rect_filled(row, 4.0, theme::HOVER);
+        let resting = if index % 2 == 1 { theme::striped(theme::SIDEBAR) } else { theme::SIDEBAR };
+        let background = if is_selected { theme::SELECTED } else if response.hovered() { theme::HOVER } else { resting };
+        if background != theme::SIDEBAR {
+            ui.painter().rect_filled(row, theme::radius::SMALL, background);
         }
         let face = Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), vec2(32.0, 32.0));
         match app.store.dm_icon(channel) {
@@ -1017,7 +1061,6 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
         if let [person] = channel.recipients.as_slice() {
             let status = app.store.status(person.id);
             if status != Status::Offline {
-                let background = if is_selected { theme::SELECTED } else if response.hovered() { theme::HOVER } else { theme::SIDEBAR };
                 members::status_mark(ui, face.right_bottom() - vec2(4.0, 4.0), 5.0, status, background);
             }
         }
@@ -1114,7 +1157,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
         egui::Panel::top("chat-header")
             .exact_size(48.0)
             .show_separator_line(false)
-            .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0)))
+            .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(theme::GUTTER as i8, 0)))
             .show(ui, |ui| chat_header(app, ui, icon, &title, None, 0.0));
         egui::CentralPanel::no_frame().show(ui, |ui| call::stage(app, ui, guild, channel_id));
         return;
@@ -1126,7 +1169,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("chat-header")
         .exact_size(48.0)
         .show_separator_line(false)
-        .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(16, 0)))
+        .frame(fill(theme::CHAT).inner_margin(Margin::symmetric(theme::GUTTER as i8, 0)))
         .show(ui, |ui| {
             let buttons = usize::from(is_dm) + usize::from(has_members) + usize::from(is_group);
             chat_header(app, ui, icon, &title, topic.as_deref(), 40.0 * buttons as f32);
@@ -1163,7 +1206,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
 
     egui::Panel::bottom("composer")
         .show_separator_line(false)
-        .frame(fill(theme::CHAT).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 2 }))
+        .frame(fill(theme::CHAT).inner_margin(Margin { left: theme::GUTTER as i8, right: theme::GUTTER as i8, top: 0, bottom: 2 }))
         .show(ui, |ui| composer(app, ui, channel_id, icon, &title));
 
     egui::CentralPanel::no_frame().show(ui, |ui| messages(app, ui, channel_id, &title));
@@ -1201,7 +1244,7 @@ fn chat_header(app: &App, ui: &mut Ui, icon: &str, title: &str, topic: Option<&s
         let first_line = topic.lines().next().unwrap_or_default();
         paint_text(ui, pos2(x + 12.0, y), first_line, FontId::proportional(14.0), theme::MUTED, rect.right() - x - 24.0);
     }
-    ui.painter().hline(full.x_range().expand(16.0), full.bottom(), Stroke::new(1.0, theme::RAIL));
+    ui.painter().hline(full.x_range().expand(theme::GUTTER), full.bottom(), Stroke::new(1.0, theme::RAIL));
     match &app.connection {
         Connection::Reconnecting(reason) => {
             ui.interact(rect, egui::Id::unique("conn"), Sense::hover()).on_hover_text(reason);
@@ -1433,7 +1476,7 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     if !line.is_empty() {
-        paint_text(ui, pos2(rect.left() + 4.0, rect.center().y), &line, theme::bold(12.5), theme::TEXT, rect.width());
+        paint_text(ui, pos2(rect.left(), rect.center().y), &line, theme::bold(12.5), theme::TEXT, rect.width());
     }
 }
 
@@ -1526,7 +1569,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                 message_body(ui, store, guild, &fake, grouped, color, viewer);
                 if let Some(progress) = pending.progress.as_ref().filter(|_| pending.error.is_none()) {
                     ui.horizontal(|ui| {
-                        ui.add_space(72.0);
+                        ui.add_space(TEXT_LEFT);
                         fill(theme::EMBED).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
                             ui.set_width(380.0);
                             ui.label(RichText::new(pending.files.join(", ")).size(13.0).color(theme::TEXT));
@@ -1537,7 +1580,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                 }
                 if let Some(error) = &pending.error {
                     ui.horizontal(|ui| {
-                        ui.add_space(72.0);
+                        ui.add_space(TEXT_LEFT);
                         ui.label(RichText::new(format!("Not sent: {error}")).size(12.0).color(theme::RED));
                     });
                 }
@@ -1571,7 +1614,7 @@ fn is_regular(message: &Message) -> bool {
 fn channel_intro(ui: &mut Ui, in_guild: bool, title: &str) {
     ui.add_space(24.0);
     ui.horizontal(|ui| {
-        ui.add_space(16.0);
+        ui.add_space(theme::GUTTER);
         ui.vertical(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 34.0, theme::SELECTED);
@@ -1599,8 +1642,8 @@ fn date_divider(ui: &mut Ui, day: chrono::NaiveDate) {
     let center = rect.center();
     let half = galley.size().x / 2.0 + 8.0;
     let line = Stroke::new(1.0, theme::SELECTED);
-    ui.painter().hline((rect.left() + 16.0)..=(center.x - half), center.y, line);
-    ui.painter().hline((center.x + half)..=(rect.right() - 14.0), center.y, line);
+    ui.painter().hline((rect.left() + theme::GUTTER)..=(center.x - half), center.y, line);
+    ui.painter().hline((center.x + half)..=(rect.right() - theme::GUTTER), center.y, line);
     ui.painter().galley(center - galley.size() / 2.0, galley, theme::MUTED);
 }
 
@@ -1667,6 +1710,9 @@ fn author_click(ui: &Ui, response: &egui::Response, message: &Message, guild: Op
     }
 }
 
+/// Where message text starts: the margin, the 40-point picture and the gap after it.
+const TEXT_LEFT: f32 = theme::GUTTER + 56.0;
+
 fn message_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool, viewer: &mut Option<Viewer>) {
     let response = message_body(ui, store, guild, message, grouped, theme::TEXT, viewer);
     if ui.rect_contains_pointer(response.rect) {
@@ -1700,7 +1746,7 @@ fn message_body(
     // Painted under the message once its height is known.
     let background = ui.painter().add(egui::Shape::Noop);
     let width = ui.available_width();
-    let content_rect = Rect::from_min_size(pos2(top.x + 72.0, top.y), vec2((width - 72.0 - 24.0).max(100.0), f32::INFINITY));
+    let content_rect = Rect::from_min_size(pos2(top.x + TEXT_LEFT, top.y), vec2((width - TEXT_LEFT - theme::GUTTER).max(100.0), f32::INFINITY));
     let response = ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         if let Some(reply) = &message.referenced_message {
@@ -1750,14 +1796,14 @@ fn message_body(
         ui.painter().set(background, egui::Shape::rect_filled(row, 0.0, Color32::from_rgb(0x2e, 0x30, 0x35)));
     }
     if !grouped {
-        let face = Rect::from_min_size(pos2(top.x + 16.0, top.y + 2.0 + if message.referenced_message.is_some() { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
+        let face = Rect::from_min_size(pos2(top.x + theme::GUTTER, top.y + 2.0 + if message.referenced_message.is_some() { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
         paint_visible(ui, egui::Image::from_uri(message.author.avatar_url(80)).corner_radius(20.0).show_loading_spinner(false), face);
         let response = ui.interact(face, egui::Id::unique(("author-face", message.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         author_click(ui, &response, message, guild);
     } else if hovered
         && let Some(time) = Local.timestamp_millis_opt(message.id.timestamp_ms() as i64).single() {
             ui.painter().text(
-                pos2(top.x + 36.0, top.y + 10.0),
+                pos2(top.x + theme::GUTTER + 20.0, top.y + 10.0),
                 Align2::CENTER_CENTER,
                 time.format("%H:%M").to_string(),
                 FontId::proportional(11.0),
@@ -1811,15 +1857,126 @@ fn resized(url: &str, size: Vec2) -> String {
     format!("{url}{joiner}width={}&height={}", size.x.round() as u32, size.y.round() as u32)
 }
 
-/// A picture in a message: clicking opens it large, right-clicking offers to copy or save it.
-fn picture(ui: &mut Ui, message: Id, uri: String, size: Vec2, corner: f32, open: impl Fn() -> Viewer, viewer: &mut Option<Viewer>) {
-    let response = sized_picture(ui, egui::Image::from_uri(uri).corner_radius(corner), size, Sense::click());
+/// A picture in a message: a click opens the viewer, a right-click offers to copy or save it, and
+/// on hover a button saves the file given in `save` (its address and name) to Downloads.
+fn picture(ui: &mut Ui, message: Id, image: egui::Image<'_>, size: Vec2, open: impl Fn() -> Viewer, viewer: &mut Option<Viewer>, save: Option<(&str, &str)>) {
+    let response = sized_picture(ui, image, size, Sense::click());
     if response.secondary_clicked() {
         menus::set_target(ui, message, menus::Target::Picture(open()));
     }
-    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let running = save.is_some_and(|(url, _)| crate::downloads::state(url).is_some());
+    let mut over_button = false;
+    if let Some((url, name)) = save
+        && (response.hovered() || running || ui.rect_contains_pointer(response.rect))
+    {
+        let rect = Rect::from_min_size(pos2(response.rect.right() - 40.0, response.rect.top() + 8.0), vec2(32.0, 32.0));
+        let button = download_button(ui, rect, url, name, true);
+        over_button = button.hovered();
+    }
+    if !over_button && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         *viewer = Some(open());
     }
+}
+
+/// The file name at the end of an address, without its query; `image` when it has none.
+fn file_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or_default();
+    if name.is_empty() { "image".to_owned() } else { name.to_owned() }
+}
+
+/// The download button of a file or picture: a download arrow, the progress while it saves, a
+/// folder once saved (a click shows it in File Explorer) and a retry arrow if it failed.
+/// `floating` draws it on a dark tile, for use over pictures.
+fn download_button(ui: &mut Ui, rect: Rect, url: &str, name: &str, floating: bool) -> egui::Response {
+    use crate::downloads::State;
+    let state = crate::downloads::state(url);
+    let tip = match &state {
+        None => "Download".to_owned(),
+        Some(State::Running { .. }) => "Downloading…".to_owned(),
+        Some(State::Done(path)) => format!("Saved as {}. Click to show it in File Explorer.", path.display()),
+        Some(State::Failed(error)) => format!("The download failed: {error}. Click to try again."),
+    };
+    let response = ui
+        .interact(rect, egui::Id::unique(("download", url)), Sense::click())
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let fill = match (floating, hovered) {
+        (true, false) => Color32::from_black_alpha(170),
+        (true, true) => Color32::from_black_alpha(220),
+        (false, true) => theme::SELECTED,
+        (false, false) => Color32::TRANSPARENT,
+    };
+    ui.painter().rect_filled(rect, theme::radius::MEDIUM, fill);
+    let color = if hovered || floating { theme::BRIGHT } else { theme::MUTED };
+    match &state {
+        Some(state @ State::Running { .. }) => match state.fraction() {
+            Some(fraction) => {
+                let text = format!("{}%", (fraction * 100.0).round() as u32);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::bold(11.0), color);
+            }
+            None => {
+                ui.put(Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), egui::Spinner::new().size(16.0).color(color));
+            }
+        },
+        Some(State::Done(_)) => {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, theme::glyph::FOLDER, theme::icon(16.0), theme::GREEN);
+        }
+        Some(State::Failed(_)) => {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, theme::glyph::RETRY, theme::icon(16.0), theme::RED);
+        }
+        None => {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, theme::glyph::DOWNLOAD, theme::icon(16.0), color);
+        }
+    }
+    if response.clicked() {
+        match &state {
+            Some(State::Done(path)) => crate::downloads::show_in_folder(path),
+            Some(State::Running { .. }) => {}
+            None | Some(State::Failed(_)) => crate::downloads::start(url, name),
+        }
+    }
+    response
+}
+
+/// A file that is not a picture: its icon, name and size, and the download button; the progress
+/// shows under the name while it saves.
+fn file_card(ui: &mut Ui, attachment: &Attachment) {
+    use crate::downloads::State;
+    let state = crate::downloads::state(&attachment.url);
+    fill(theme::EMBED).corner_radius(theme::radius::MEDIUM).stroke(Stroke::new(1.0, theme::RAIL)).inner_margin(Margin::same(theme::space::M as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(432.0));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::space::M;
+            let (icon, _) = ui.allocate_exact_size(vec2(32.0, 40.0), Sense::hover());
+            ui.painter().text(icon.center(), Align2::CENTER_CENTER, theme::glyph::DOCUMENT, theme::icon(28.0), theme::MUTED);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 48.0);
+                ui.spacing_mut().item_spacing.y = theme::space::XS;
+                ui.add(egui::Label::new(RichText::new(&attachment.filename).font(theme::bold(14.5)).color(theme::LINK)).truncate());
+                match &state {
+                    Some(state @ State::Running { done, total }) => {
+                        let fraction = state.fraction().unwrap_or(0.0);
+                        ui.add(egui::ProgressBar::new(fraction).desired_height(4.0).fill(theme::ACCENT).corner_radius(2.0));
+                        let of = total.map(|t| format!(" of {}", human_size(t))).unwrap_or_default();
+                        ui.label(RichText::new(format!("{}{of}", human_size(*done))).size(12.0).color(theme::FAINT));
+                    }
+                    Some(State::Done(_)) => {
+                        ui.label(RichText::new(format!("{} · Saved to Downloads", human_size(attachment.size))).size(12.0).color(theme::GREEN));
+                    }
+                    Some(State::Failed(_)) => {
+                        ui.label(RichText::new("The download failed").size(12.0).color(theme::RED));
+                    }
+                    None => {
+                        ui.label(RichText::new(human_size(attachment.size)).size(12.0).color(theme::FAINT));
+                    }
+                }
+            });
+            let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+            download_button(ui, rect, &attachment.url, &attachment.filename, false);
+        });
+    });
 }
 
 fn attachment_view(ui: &mut Ui, message: Id, attachment: &Attachment, viewer: &mut Option<Viewer>) {
@@ -1828,18 +1985,11 @@ fn attachment_view(ui: &mut Ui, message: Id, attachment: &Attachment, viewer: &m
         let size = fit(attachment.width, attachment.height, vec2(400.0, 300.0));
         let source = attachment.proxy_url.as_deref().unwrap_or(&attachment.url);
         let uri = crate::media::attachment_animation(attachment).unwrap_or_else(|| resized(source, size));
-        picture(ui, message, uri, size, 6.0, || viewer::for_attachment(attachment), viewer);
+        let save = Some((attachment.url.as_str(), attachment.filename.as_str()));
+        let image = egui::Image::from_uri(uri).corner_radius(theme::radius::MEDIUM);
+        picture(ui, message, image, size, || viewer::for_attachment(attachment), viewer, save);
     } else {
-        fill(theme::EMBED).corner_radius(6.0).stroke(Stroke::new(1.0, theme::RAIL)).inner_margin(12.0).show(ui, |ui| {
-            ui.set_max_width(420.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("📄").size(26.0));
-                ui.vertical(|ui| {
-                    ui.hyperlink_to(RichText::new(&attachment.filename).color(theme::LINK), &attachment.url);
-                    ui.label(RichText::new(human_size(attachment.size)).size(12.0).color(theme::FAINT));
-                });
-            });
-        });
+        file_card(ui, attachment);
     }
 }
 
@@ -1854,7 +2004,12 @@ fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Messa
         let uri = animation.clone().unwrap_or_else(|| resized(source, size));
         ui.add_space(4.0);
         let open = || viewer::for_media(media, animation.clone(), embed.url.as_deref());
-        picture(ui, message.id, uri, size, 6.0, open, viewer);
+        // A GIF from a site saves as its video, the file Discord keeps of it.
+        let file = embed.video.as_ref().filter(|_| kind == "gifv").unwrap_or(media);
+        let file_url = file.proxy_url.as_deref().unwrap_or(&file.url);
+        let name = file_name(&file.url);
+        let image = egui::Image::from_uri(uri).corner_radius(theme::radius::MEDIUM);
+        picture(ui, message.id, image, size, open, viewer, Some((file_url, &name)));
         return;
     }
     let accent = embed.color.and_then(theme::role_color).unwrap_or(theme::FAINT);
@@ -1893,7 +2048,9 @@ fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Messa
                 let uri = animation.clone().unwrap_or_else(|| resized(source, size));
                 ui.add_space(4.0);
                 let open = || viewer::for_media(media, animation.clone(), None);
-                picture(ui, message.id, uri, size, 4.0, open, viewer);
+                let name = file_name(&media.url);
+                let image = egui::Image::from_uri(uri).corner_radius(theme::radius::SMALL);
+                picture(ui, message.id, image, size, open, viewer, Some((source, &name)));
             }
             if let Some(footer) = embed.footer.as_ref().filter(|f| !f.name.is_empty()) {
                 ui.label(RichText::new(&footer.name).size(12.0).color(theme::MUTED));
@@ -1919,7 +2076,22 @@ fn sticker_view(ui: &mut Ui, sticker: &StickerItem) {
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::is_web_link;
+    use crate::ui::{cover_uv, is_web_link};
+    use egui::vec2;
+
+    #[test]
+    fn covers_frames_of_any_shape() {
+        // Same shape: the whole picture.
+        let uv = cover_uv(vec2(680.0, 240.0), vec2(340.0, 120.0));
+        assert!((uv.min.x).abs() < 1e-4 && (uv.max.x - 1.0).abs() < 1e-4);
+        // A square in a wide frame: the middle band, full width.
+        let uv = cover_uv(vec2(500.0, 500.0), vec2(300.0, 100.0));
+        assert!((uv.width() - 1.0).abs() < 1e-4);
+        assert!((uv.height() - 1.0 / 3.0).abs() < 1e-4 && (uv.center().y - 0.5).abs() < 1e-4);
+        // A very wide picture: the middle part, full height.
+        let uv = cover_uv(vec2(1200.0, 100.0), vec2(300.0, 100.0));
+        assert!((uv.height() - 1.0).abs() < 1e-4 && (uv.width() - 0.25).abs() < 1e-4);
+    }
 
     #[test]
     fn only_web_links_open() {

@@ -25,6 +25,46 @@ pub const MENTION_TEXT: Color32 = Color32::from_rgb(0xc9, 0xcd, 0xfb);
 pub const RED: Color32 = Color32::from_rgb(0xf2, 0x3f, 0x43);
 pub const GREEN: Color32 = Color32::from_rgb(0x23, 0xa5, 0x5a);
 pub const YELLOW: Color32 = Color32::from_rgb(0xf0, 0xb2, 0x32);
+/// Menus and tooltips: darker than every panel, so they read as floating above them.
+pub const MENU: Color32 = Color32::from_rgb(0x11, 0x12, 0x14);
+pub const MENU_HOVER: Color32 = Color32::from_rgb(0x2a, 0x2c, 0x31);
+pub const MENU_BORDER: Color32 = Color32::from_rgb(0x2b, 0x2d, 0x31);
+/// Every other row of a list: a shade lighter than the panel under it, enough to follow a row
+/// across, not enough to notice.
+pub const fn striped(base: Color32) -> Color32 {
+    Color32::from_rgb(base.r().saturating_add(4), base.g().saturating_add(4), base.b().saturating_add(5))
+}
+
+/// The spacing scale: every gap, margin and padding in the app is one of these.
+pub mod space {
+    pub const XS: f32 = 4.0;
+    pub const S: f32 = 8.0;
+    pub const M: f32 = 12.0;
+    pub const L: f32 = 16.0;
+    pub const XL: f32 = 24.0;
+    pub const XXL: f32 = 32.0;
+}
+
+/// The corner radius scale.
+pub mod radius {
+    pub const SMALL: u8 = 4;
+    pub const MEDIUM: u8 = 8;
+    pub const LARGE: u8 = 12;
+}
+
+/// The one look of dialogs: the sidebar's color, large corners and room inside.
+pub fn dialog() -> egui::Frame {
+    egui::Frame::new()
+        .fill(SIDEBAR)
+        .corner_radius(radius::LARGE)
+        .inner_margin(egui::Margin::same(space::XL as i8))
+        .stroke(egui::Stroke::new(1.0, MENU_BORDER))
+        .shadow(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(120) })
+}
+
+/// The chat's side margin: the header, the messages and the message box all keep this much room
+/// on both sides, so their left and right edges line up.
+pub const GUTTER: f32 = space::XL;
 
 pub const BOLD: &str = "bold";
 
@@ -52,6 +92,9 @@ pub mod glyph {
     pub const MORE: &str = "\u{E712}";
     pub const ADD_FRIEND: &str = "\u{E8FA}";
     pub const DOWNLOAD: &str = "\u{E896}";
+    pub const FOLDER: &str = "\u{E838}";
+    pub const RETRY: &str = "\u{E72C}";
+    pub const DOCUMENT: &str = "\u{E8A5}";
 }
 
 pub fn icon(size: f32) -> FontId {
@@ -103,6 +146,11 @@ pub fn install(ctx: &egui::Context) {
     let mut icon_family: Vec<String> = icons.map(|_| ICONS.to_owned()).into_iter().collect();
     icon_family.extend(proportional);
     fonts.families.insert(FontFamily::Name(ICONS.into()), icon_family);
+    // Consolas runs small and sits high next to Segoe UI: a touch bigger and lower, inline code
+    // lines up with the words around it.
+    if let Some(data) = fonts.font_data.get_mut("consolas") {
+        Arc::make_mut(data).tweak = egui::FontTweak { scale: 1.06, y_offset_factor: 0.08, ..Default::default() };
+    }
     ctx.set_fonts(fonts);
 
     ctx.global_style_mut(|style| {
@@ -118,7 +166,7 @@ pub fn install(ctx: &egui::Context) {
         visuals.dark_mode = true;
         visuals.override_text_color = Some(TEXT);
         visuals.panel_fill = CHAT;
-        visuals.window_fill = PANEL;
+        visuals.window_fill = MENU;
         visuals.extreme_bg_color = INPUT;
         visuals.hyperlink_color = LINK;
         visuals.selection.bg_fill = ACCENT.gamma_multiply(0.5);
@@ -128,6 +176,18 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8.0, 4.0);
         style.spacing.scroll.bar_width = 8.0;
         style.spacing.scroll.floating = true;
+        // Menus, combo boxes and tooltips: a dark floating card with room around its items.
+        style.spacing.menu_margin = egui::Margin::same(6);
+        style.spacing.menu_width = 200.0;
+        visuals.menu_corner_radius = egui::CornerRadius::same(radius::MEDIUM);
+        visuals.window_corner_radius = egui::CornerRadius::same(radius::MEDIUM);
+        visuals.window_stroke = egui::Stroke::new(1.0, MENU_BORDER);
+        visuals.popup_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) };
+        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(radius::SMALL);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(radius::SMALL);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(radius::SMALL);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(radius::SMALL);
+        visuals.widgets.open.corner_radius = egui::CornerRadius::same(radius::SMALL);
     });
 }
 

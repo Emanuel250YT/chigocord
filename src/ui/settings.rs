@@ -1,17 +1,17 @@
-//! The settings window: how the app behaves on Windows, voice devices, screen sharing, GIF
-//! search, and logging out.
+//! The settings: a page over the whole window with Discord's categories (the account, how it
+//! looks, voice and video, chat and GIF search, Windows, updates) and logging out.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::{Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, Margin, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 
 use crate::app::App;
 use crate::audio::{self, Device, DeviceList, FLOOR_DB};
 use crate::settings::autostart;
 use crate::stream::encoder::{self, Choice};
 use crate::theme;
-use crate::ui::{paint_text, zoom};
+use crate::ui::{fill, paint_text, zoom};
 use crate::update::Status;
 
 /// The gear in the user panel.
@@ -24,6 +24,7 @@ pub fn button(app: &mut App, ui: &mut Ui, rect: Rect) {
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, theme::glyph::SETTINGS, theme::icon(18.0), color);
     if response.clicked() {
         app.settings_open = true;
+        app.settings_page = Page::Account;
     }
 }
 
@@ -79,7 +80,11 @@ fn updates(app: &mut App, ui: &mut Ui) {
         Status::Idle => format!("{version}."),
         Status::Checking => format!("{version}. Checking for updates…"),
         Status::UpToDate => format!("{version} is the latest version."),
-        Status::Downloading(next) => format!("{version}. Downloading {next}…"),
+        Status::Downloading { version: next, done, total: Some(total) } => {
+            format!("{version}. Downloading {next}… {:.0}%", *done as f32 * 100.0 / (*total).max(1) as f32)
+        }
+        Status::Downloading { version: next, .. } => format!("{version}. Downloading {next}…"),
+        Status::Installing(next) => format!("{version}. Installing {next}…"),
         Status::Ready(next) => format!("Chigocord {next} is installed. Restart to use it."),
         Status::Failed(_) => format!("{version}. The last check for updates failed; details are in debug.log."),
     };
@@ -90,7 +95,7 @@ fn updates(app: &mut App, ui: &mut Ui) {
                 let button = egui::Button::new(RichText::new("Restart").color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(90.0, 28.0));
                 restart = ui.add(button).clicked();
             }
-            Status::Checking | Status::Downloading(_) => {}
+            Status::Checking | Status::Downloading { .. } | Status::Installing(_) => {}
             _ => {
                 check = ui.add(egui::Button::new("Check for updates").min_size(vec2(0.0, 28.0))).clicked();
             }
@@ -192,6 +197,7 @@ fn gif_search(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settin
         ui.add(egui::TextEdit::singleline(&mut form.base).hint_text("https://address").desired_width(170.0));
         let chosen = form.engine.map_or("Software", |e| e.label());
         egui::ComboBox::from_id_salt("new-gif-board-engine").width(ui.available_width() - 4.0).selected_text(chosen).truncate().show_ui(ui, |ui| {
+            crate::ui::menus::look(ui);
             for engine in Engine::BOARDS {
                 ui.selectable_value(&mut form.engine, Some(engine), engine.label());
             }
@@ -371,6 +377,7 @@ fn device_choice(ui: &mut Ui, title: &str, salt: &str, devices: Option<&[Device]
         .selected_text(RichText::new(selected).size(14.0).color(theme::TEXT))
         .truncate()
         .show_ui(ui, |ui| {
+            crate::ui::menus::look(ui);
             ui.selectable_value(chosen, None, default_label);
             for device in devices.unwrap_or_default() {
                 ui.selectable_value(chosen, Some(device.id.clone()), &device.name);
@@ -417,149 +424,313 @@ fn sensitivity(ui: &mut Ui, db: &mut f32, level: Option<f32>, problem: Option<St
     ui.add_space(14.0);
 }
 
-pub fn show(app: &mut App, ctx: &egui::Context) {
-    if !app.settings_open {
-        return;
+/// The settings' pages, as Discord groups them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Account,
+    Appearance,
+    Voice,
+    Chat,
+    Windows,
+    Updates,
+}
+
+impl Page {
+    const USER: [Page; 1] = [Page::Account];
+    const APP: [Page; 5] = [Page::Appearance, Page::Voice, Page::Chat, Page::Windows, Page::Updates];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Account => "My Account",
+            Page::Appearance => "Appearance",
+            Page::Voice => "Voice & Video",
+            Page::Chat => "Chat & GIFs",
+            Page::Windows => "Windows Settings",
+            Page::Updates => "Updates",
+        }
     }
-    let input = app.settings.input_device.clone();
-    start_audio(app, ctx, &input);
+
+    /// For `--settings-page <name>` (demo screenshots).
+    pub fn from_name(name: &str) -> Option<Page> {
+        Page::USER.into_iter().chain(Page::APP).find(|page| format!("{page:?}").eq_ignore_ascii_case(name))
+    }
+}
+
+/// The widest the settings' content gets, as in Discord.
+const CONTENT_WIDTH: f32 = 740.0;
+const NAV_WIDTH: f32 = 218.0;
+
+/// The settings: a page over the whole window, with the categories at the left and the open one
+/// at the right. Escape or the X goes back.
+pub fn page(app: &mut App, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    // The microphone meter runs only while its page is open.
+    if app.settings_page == Page::Voice {
+        let input = app.settings.input_device.clone();
+        start_audio(app, &ctx, &input);
+    } else if app.mic_meter.is_some() || app.audio_devices.is_some() {
+        app.mic_meter = None;
+        app.audio_devices = None;
+    }
+    let mut settings = app.settings.clone();
+    let mut close = false;
+    let mut log_out = false;
+
+    let width = ui.max_rect().width();
+    // The free space left of the list matches the space right of the X: the content's 40-point
+    // margins, its width and the X's 72-point column, with the list's own width on the left.
+    let nav_column = NAV_WIDTH + 2.0 * theme::space::S;
+    let side = ((width - (40.0 + CONTENT_WIDTH + 40.0 + 72.0) + nav_column) / 2.0).clamp(nav_column, 480.0);
+    egui::Panel::left("settings-nav")
+        .exact_size(side)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(fill(theme::SIDEBAR))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(60.0);
+                let left = ui.max_rect().right() - NAV_WIDTH - theme::space::S;
+                ui.horizontal(|ui| {
+                    ui.add_space((left - ui.max_rect().left()).max(theme::space::S));
+                    ui.vertical(|ui| {
+                        ui.set_width(NAV_WIDTH);
+                        nav_heading(ui, "USER SETTINGS");
+                        for page in Page::USER {
+                            nav_item(ui, page.title(), app.settings_page == page, theme::TEXT).then(|| app.settings_page = page);
+                        }
+                        nav_separator(ui);
+                        nav_heading(ui, "APP SETTINGS");
+                        for page in Page::APP {
+                            nav_item(ui, page.title(), app.settings_page == page, theme::TEXT).then(|| app.settings_page = page);
+                        }
+                        nav_separator(ui);
+                        if nav_item(ui, "Log Out", false, theme::RED) {
+                            log_out = true;
+                        }
+                        ui.add_space(theme::space::S);
+                        ui.label(RichText::new(concat!("Chigocord ", env!("CARGO_PKG_VERSION"))).size(12.0).color(theme::FAINT));
+                        ui.add_space(theme::space::XXL);
+                    });
+                });
+            });
+        });
+
+    egui::CentralPanel::no_frame().frame(fill(theme::CHAT)).show(ui, |ui| {
+        let area = ui.max_rect();
+        let content_width = (area.width() - 2.0 * 40.0 - 72.0).clamp(320.0, CONTENT_WIDTH);
+        // The X at the right of the content, with ESC under it.
+        let close_center = pos2(area.left() + 40.0 + content_width + 40.0, area.top() + 78.0);
+        if close_button(ui, close_center) {
+            close = true;
+        }
+        let content = Rect::from_min_max(pos2(area.left() + 40.0, area.top()), pos2(area.left() + 40.0 + content_width, area.bottom()));
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            egui::ScrollArea::vertical().id_salt(("settings-page", app.settings_page as u8)).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(content_width);
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                ui.add_space(60.0);
+                ui.label(RichText::new(app.settings_page.title()).font(theme::bold(20.0)).color(theme::BRIGHT));
+                ui.add_space(theme::space::XL);
+                match app.settings_page {
+                    Page::Account => account(app, ui, &mut log_out),
+                    Page::Appearance => {
+                        section(ui, "LAYOUT");
+                        row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
+                        section(ui, "ZOOM");
+                        zoom_row(ui, &mut settings.zoom);
+                    }
+                    Page::Voice => voice(app, ui, &mut settings),
+                    Page::Chat => {
+                        section(ui, "GIF SEARCH");
+                        gif_search(app, ui, &mut settings);
+                    }
+                    Page::Windows => windows(app, ui, &mut settings),
+                    Page::Updates => {
+                        row(
+                            ui,
+                            "Update automatically",
+                            "Downloads new versions of Chigocord from its GitHub releases, checks them and installs them for the next start.",
+                            &mut settings.check_updates,
+                            app.updater.is_some(),
+                        );
+                        updates(app, ui);
+                    }
+                }
+                ui.add_space(80.0);
+            });
+        });
+    });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) && ctx.memory(|m| m.focused().is_none()) {
+        close = true;
+    }
+    if settings.zoom != app.settings.zoom {
+        zoom::set(app, &ctx, settings.zoom);
+    }
+    app.set_settings(settings);
+    if close || log_out {
+        app.settings_open = false;
+        app.mic_meter = None;
+        app.audio_devices = None;
+        ctx.data_mut(|data| data.remove::<bool>(autostart_id()));
+    }
+    if log_out {
+        app.logout();
+    }
+}
+
+fn autostart_id() -> egui::Id {
+    egui::Id::unique("autostart-enabled")
+}
+
+fn nav_heading(ui: &mut Ui, title: &str) {
+    ui.add_space(theme::space::S);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(title).font(theme::bold(12.0)).color(theme::MUTED));
+    });
+    ui.add_space(theme::space::XS);
+}
+
+fn nav_separator(ui: &mut Ui) {
+    ui.add_space(theme::space::S);
+    let y = ui.cursor().top();
+    ui.painter().hline((ui.max_rect().left() + 10.0)..=(ui.max_rect().right() - 10.0), y, egui::Stroke::new(1.0, theme::SELECTED));
+    ui.add_space(theme::space::S);
+}
+
+/// A category in the settings' list. Returns whether it was clicked.
+fn nav_item(ui: &mut Ui, title: &str, selected: bool, color: Color32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if selected { theme::SELECTED } else if response.hovered() { theme::HOVER } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, theme::radius::SMALL, fill);
+    let text = if selected || response.hovered() { if color == theme::TEXT { theme::BRIGHT } else { color } } else if color == theme::TEXT { theme::MUTED } else { color };
+    paint_text(ui, pos2(rect.left() + 10.0, rect.center().y), title, egui::FontId::proportional(15.5), text, rect.width() - 20.0);
+    ui.add_space(2.0);
+    response.clicked()
+}
+
+/// Discord's close button for full-screen settings: a ringed X with ESC under it.
+fn close_button(ui: &mut Ui, center: egui::Pos2) -> bool {
+    let rect = Rect::from_center_size(center, vec2(36.0, 36.0));
+    let response = ui.interact(rect, egui::Id::unique("settings-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if response.hovered() { theme::BRIGHT } else { theme::MUTED };
+    if response.hovered() {
+        ui.painter().circle_filled(center, 18.0, theme::HOVER);
+    }
+    ui.painter().circle_stroke(center, 17.0, egui::Stroke::new(2.0, color));
+    ui.painter().text(center, Align2::CENTER_CENTER, theme::glyph::CLOSE, theme::icon(14.0), color);
+    ui.painter().text(center + vec2(0.0, 32.0), Align2::CENTER_CENTER, "ESC", theme::bold(12.0), theme::MUTED);
+    response.clicked()
+}
+
+/// The account logged in, and logging out.
+fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
+    let Some(me) = app.store.me.clone() else { return };
+    egui::Frame::new().fill(theme::RAIL).corner_radius(theme::radius::MEDIUM).inner_margin(Margin::same(theme::space::L as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::space::L;
+            let (face, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
+            egui::Image::from_uri(me.avatar_url(160)).corner_radius(40.0).show_loading_spinner(false).paint_at(ui, face);
+            ui.vertical(|ui| {
+                ui.add_space(theme::space::M);
+                ui.label(RichText::new(me.display_name()).font(theme::bold(20.0)).color(theme::BRIGHT));
+                ui.label(RichText::new(&me.username).size(14.0).color(theme::MUTED));
+            });
+        });
+    });
+    ui.add_space(theme::space::XL);
+    section(ui, "SESSION");
+    ui.label(RichText::new("Your token is kept in the Windows Credential Manager and only sent to Discord.").size(13.0).color(theme::MUTED));
+    ui.add_space(theme::space::M);
+    let button = egui::Button::new(RichText::new("Log Out").color(Color32::WHITE)).fill(theme::RED).min_size(vec2(96.0, 34.0));
+    if ui.add(button).clicked() {
+        *log_out = true;
+    }
+}
+
+fn voice(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
     let devices = app.audio_devices.as_ref().and_then(|slot| slot.lock().ok().and_then(|list| list.clone()));
     let (level, problem) = match app.mic_meter.as_mut() {
         Some((_, meter)) => {
-            meter.set_suppression(app.settings.noise_suppression);
+            meter.set_suppression(settings.noise_suppression);
             (Some(meter.level()), meter.problem())
         }
         None if app.demo => (Some(-28.0), None),
         None => (None, None),
     };
-    // Read from the registry when the window opens; it is the truth, not settings.json.
-    let autostart_id = egui::Id::unique("autostart-enabled");
-    let mut autostart_on = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(autostart_id, autostart::enabled));
-    let mut settings = app.settings.clone();
-    let mut done = false;
-    let mut log_out = false;
-    let has_tray = app.tray.is_some() || app.demo;
-    let modal = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
-        ui.set_width(500.0);
-        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-        ui.label(RichText::new("Settings").font(theme::bold(20.0)).color(theme::BRIGHT));
-        ui.add_space(14.0);
-
-        // Taller than small windows: the options scroll, the title and the buttons stay.
-        let room = (ctx.content_rect().height() - 170.0).max(200.0);
-        egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-            section(ui, "WINDOWS SETTINGS");
-            let tray_help = if has_tray {
-                "Closing the window keeps Chigocord running in the notification area. Quit from its icon there."
-            } else {
-                "The notification-area icon could not be created, so closing the window quits."
-            };
-            row(ui, "Minimize to tray", tray_help, &mut settings.close_to_tray, has_tray);
-            if row(ui, "Open Chigocord when Windows starts", "Signs in and connects as soon as you log in to Windows.", &mut autostart_on, !app.demo) {
-                match autostart::set(autostart_on) {
-                    Ok(()) => {
-                        ctx.data_mut(|data| data.insert_temp(autostart_id, autostart_on));
-                    }
-                    Err(error) => {
-                        crate::cache::debug_log(&format!("autostart: {error}"));
-                        autostart_on = !autostart_on;
-                    }
-                }
-            }
-            row(
-                ui,
-                "Start minimized",
-                "When Windows opens Chigocord, it waits in the notification area instead of showing its window.",
-                &mut settings.start_minimized,
-                autostart_on && has_tray,
-            );
-
-            section(ui, "APP SETTINGS");
-            row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
-            zoom_row(ui, &mut settings.zoom);
-
-            section(ui, "VOICE");
-            ui.columns(2, |columns| {
-                device_choice(
-                    &mut columns[0],
-                    "INPUT DEVICE",
-                    "input-device",
-                    devices.as_ref().map(|d| d.inputs.as_slice()),
-                    devices.as_ref().and_then(|d| d.default_input.as_deref()),
-                    &mut settings.input_device,
-                );
-                device_choice(
-                    &mut columns[1],
-                    "OUTPUT DEVICE",
-                    "output-device",
-                    devices.as_ref().map(|d| d.outputs.as_slice()),
-                    devices.as_ref().and_then(|d| d.default_output.as_deref()),
-                    &mut settings.output_device,
-                );
-            });
-            ui.add_space(10.0);
-            row(
-                ui,
-                "Noise suppression",
-                "Takes steady background noise (fans, air conditioning, hum) out of your microphone before it is sent.",
-                &mut settings.noise_suppression,
-                true,
-            );
-            row(
-                ui,
-                "Automatic gain control",
-                "Evens out your microphone's level, so a quiet or loud microphone reaches others at a steady volume.",
-                &mut settings.auto_gain,
-                true,
-            );
-            ui.add_space(6.0);
-            sensitivity(ui, &mut settings.input_sensitivity, level, problem);
-
-            section(ui, "SCREEN SHARING");
-            encoder_choice(ui, &mut settings.stream_encoder);
-
-            section(ui, "GIF SEARCH");
-            if std::mem::take(&mut app.settings_to_gifs) {
-                ui.scroll_to_cursor(Some(egui::Align::TOP));
-            }
-            gif_search(app, ui, &mut settings);
-
-            section(ui, "UPDATES");
-            row(
-                ui,
-                "Update automatically",
-                "Downloads new versions of Chigocord from its GitHub releases, checks them and installs them for the next start.",
-                &mut settings.check_updates,
-                app.updater.is_some(),
-            );
-            updates(app, ui);
-        });
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let logout = egui::Button::new(RichText::new("Log Out").color(Color32::WHITE)).fill(theme::RED).min_size(vec2(90.0, 32.0));
-            if ui.add(logout).clicked() {
-                log_out = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let close = egui::Button::new(RichText::new("Done").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(90.0, 32.0));
-                if ui.add(close).clicked() {
-                    done = true;
-                }
-            });
-        });
+    section(ui, "VOICE");
+    ui.columns(2, |columns| {
+        device_choice(
+            &mut columns[0],
+            "INPUT DEVICE",
+            "input-device",
+            devices.as_ref().map(|d| d.inputs.as_slice()),
+            devices.as_ref().and_then(|d| d.default_input.as_deref()),
+            &mut settings.input_device,
+        );
+        device_choice(
+            &mut columns[1],
+            "OUTPUT DEVICE",
+            "output-device",
+            devices.as_ref().map(|d| d.outputs.as_slice()),
+            devices.as_ref().and_then(|d| d.default_output.as_deref()),
+            &mut settings.output_device,
+        );
     });
-    if settings.zoom != app.settings.zoom {
-        zoom::set(app, ctx, settings.zoom);
+    ui.add_space(theme::space::L);
+    sensitivity(ui, &mut settings.input_sensitivity, level, problem);
+    ui.add_space(theme::space::L);
+    section(ui, "VOICE PROCESSING");
+    row(
+        ui,
+        "Noise suppression",
+        "Takes steady background noise (fans, air conditioning, hum) out of your microphone before it is sent.",
+        &mut settings.noise_suppression,
+        true,
+    );
+    row(
+        ui,
+        "Automatic gain control",
+        "Evens out your microphone's level, so a quiet or loud microphone reaches others at a steady volume.",
+        &mut settings.auto_gain,
+        true,
+    );
+    section(ui, "SCREEN SHARING");
+    encoder_choice(ui, &mut settings.stream_encoder);
+}
+
+fn windows(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
+    let ctx = ui.ctx().clone();
+    // Read from the registry when the page opens; it is the truth, not settings.json.
+    let mut autostart_on = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(autostart_id(), autostart::enabled));
+    let has_tray = app.tray.is_some() || app.demo;
+    section(ui, "SYSTEM STARTUP");
+    if row(ui, "Open Chigocord when Windows starts", "Signs in and connects as soon as you log in to Windows.", &mut autostart_on, !app.demo) {
+        match autostart::set(autostart_on) {
+            Ok(()) => {
+                ctx.data_mut(|data| data.insert_temp(autostart_id(), autostart_on));
+            }
+            Err(error) => {
+                crate::cache::debug_log(&format!("autostart: {error}"));
+            }
+        }
     }
-    app.set_settings(settings);
-    if done || log_out || modal.should_close() {
-        app.settings_open = false;
-        app.mic_meter = None;
-        app.audio_devices = None;
-        ctx.data_mut(|data| data.remove::<bool>(autostart_id));
-    }
-    if log_out {
-        app.logout();
-    }
+    row(
+        ui,
+        "Start minimized",
+        "When Windows opens Chigocord, it waits in the notification area instead of showing its window.",
+        &mut settings.start_minimized,
+        autostart_on && has_tray,
+    );
+    section(ui, "SYSTEM TRAY");
+    let tray_help = if has_tray {
+        "Closing the window keeps Chigocord running in the notification area. Quit from its icon there."
+    } else {
+        "The notification-area icon could not be created, so closing the window quits."
+    };
+    row(ui, "Minimize to tray", tray_help, &mut settings.close_to_tray, has_tray);
 }

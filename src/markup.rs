@@ -1,5 +1,6 @@
 //! Discord's message markdown: bold, italics, underline, strikethrough, spoilers, inline code and
-//! code blocks, quotes, headings, links, mentions, custom emojis and timestamps.
+//! code blocks (with syntax colors), quotes (`>` and `>>>`), headings, subtext (`-#`), lists,
+//! links (bare, `<…>` and `[label](url)`), mentions, custom emojis and timestamps.
 
 use egui::{Color32, FontId, RichText, Ui};
 
@@ -30,7 +31,11 @@ pub enum Block {
     Paragraph(Vec<Inline>),
     Quote(Vec<Inline>),
     Heading(u8, Vec<Inline>),
-    Code(String),
+    /// `-# small print`: small, muted text.
+    Subtext(Vec<Inline>),
+    /// A list item: its marker (`•` or `3.`), how deep it is nested (0 = top) and its text.
+    Item { marker: String, depth: u8, items: Vec<Inline> },
+    Code { language: Option<String>, code: String },
 }
 
 /// What `<@id>`, `<@&id>` and `<#id>` point at.
@@ -45,7 +50,8 @@ pub fn parse(content: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Block> {
     let mut blocks = Vec::new();
     for (i, part) in content.split("```").enumerate() {
         if i % 2 == 1 {
-            blocks.push(Block::Code(strip_language(part)));
+            let (language, code) = split_language(part);
+            blocks.push(Block::Code { language, code });
         } else {
             parse_text(part, resolve, &mut blocks);
         }
@@ -54,13 +60,14 @@ pub fn parse(content: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Block> {
     blocks
 }
 
-fn strip_language(code: &str) -> String {
+/// A fence's language (` ```rust `) and its code.
+fn split_language(code: &str) -> (Option<String>, String) {
     let code = code.strip_prefix('\n').unwrap_or(code);
     if let Some((first, rest)) = code.split_once('\n')
         && !first.is_empty() && first.len() <= 20 && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '#') {
-            return rest.trim_end_matches('\n').to_owned();
+            return (Some(first.to_ascii_lowercase()), rest.trim_end_matches('\n').to_owned());
         }
-    code.trim_end_matches('\n').to_owned()
+    (None, code.trim_end_matches('\n').to_owned())
 }
 
 fn parse_text(text: &str, resolve: &dyn Fn(Ref) -> String, blocks: &mut Vec<Block>) {
@@ -77,8 +84,18 @@ fn parse_text(text: &str, resolve: &dyn Fn(Ref) -> String, blocks: &mut Vec<Bloc
     };
     let lines: Vec<&str> = text.split('\n').collect();
     let last = lines.len().saturating_sub(1);
+    // `>>> `: this line and every one after it are quoted.
+    let mut quote_rest = false;
     for (i, line) in lines.iter().enumerate() {
-        if let Some(rest) = line.strip_prefix("> ").or_else(|| (*line == ">").then_some("")) {
+        let quoted = if quote_rest {
+            Some(*line)
+        } else if let Some(rest) = line.strip_prefix(">>> ") {
+            quote_rest = true;
+            Some(rest)
+        } else {
+            line.strip_prefix("> ").or_else(|| (*line == ">").then_some(""))
+        };
+        if let Some(rest) = quoted {
             flush(&mut paragraph, blocks, false);
             quote.extend(parse_inline(rest, resolve));
             quote.push(Inline::Newline);
@@ -92,6 +109,16 @@ fn parse_text(text: &str, resolve: &dyn Fn(Ref) -> String, blocks: &mut Vec<Bloc
             blocks.push(Block::Heading(3 - level as u8, parse_inline(&line[prefix..], resolve)));
             continue;
         }
+        if let Some(rest) = line.strip_prefix("-# ") {
+            flush(&mut paragraph, blocks, false);
+            blocks.push(Block::Subtext(parse_inline(rest, resolve)));
+            continue;
+        }
+        if let Some((marker, depth, rest)) = list_item(line) {
+            flush(&mut paragraph, blocks, false);
+            blocks.push(Block::Item { marker, depth, items: parse_inline(rest, resolve) });
+            continue;
+        }
         paragraph.extend(parse_inline(line, resolve));
         if i < last {
             paragraph.push(Inline::Newline);
@@ -99,6 +126,23 @@ fn parse_text(text: &str, resolve: &dyn Fn(Ref) -> String, blocks: &mut Vec<Bloc
     }
     flush(&mut quote, blocks, true);
     flush(&mut paragraph, blocks, false);
+}
+
+/// `- item`, `* item` or `3. item`, indented by two spaces a level: its marker, depth and text.
+fn list_item(line: &str) -> Option<(String, u8, &str)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let rest = &line[indent..];
+    let depth = (indent / 2).min(4) as u8;
+    if let Some(text) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
+        return Some(((if depth == 0 { "•" } else { "◦" }).to_owned(), depth, text));
+    }
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if (1..=9).contains(&digits)
+        && let Some(text) = rest[digits..].strip_prefix(". ")
+    {
+        return Some((format!("{}.", &rest[..digits]), depth, text));
+    }
+    None
 }
 
 fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
@@ -178,6 +222,14 @@ fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
                         continue;
                     }
             }
+            '[' => {
+                if let Some((label, url, used)) = masked_link(rest) {
+                    flush!();
+                    out.push(Inline::Link { label: label.to_owned(), url: url.to_owned() });
+                    i += used;
+                    continue;
+                }
+            }
             'h' if !prev.is_alphanumeric() && (rest.starts_with("https://") || rest.starts_with("http://")) => {
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
                 let mut url = &rest[..end];
@@ -202,6 +254,20 @@ fn parse_inline(line: &str, resolve: &dyn Fn(Ref) -> String) -> Vec<Inline> {
     }
     flush!();
     out
+}
+
+/// `[label](https://…)` at the start of `rest`: its label, address and length.
+fn masked_link(rest: &str) -> Option<(&str, &str, usize)> {
+    let close = rest.find("](")?;
+    let label = &rest[1..close];
+    if label.is_empty() || label.contains(['[', '\n']) {
+        return None;
+    }
+    let after = &rest[close + 2..];
+    let end = after.find(')')?;
+    let url = after[..end].trim().trim_start_matches('<').trim_end_matches('>');
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    (web && !url.contains(char::is_whitespace)).then_some((label, url, close + 2 + end + 1))
 }
 
 fn parse_angle(inner: &str, resolve: &dyn Fn(Ref) -> String) -> Option<Inline> {
@@ -292,6 +358,17 @@ pub fn show(ui: &mut Ui, blocks: &[Block], base_color: Color32) -> Option<String
                 ui.add_space(4.0);
                 link = link.or(inline(ui, items, theme::BRIGHT, size, false));
             }
+            Block::Subtext(items) => link = link.or(inline(ui, items, theme::MUTED, 12.5, false)),
+            Block::Item { marker, depth, items } => {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(4.0 + f32::from(*depth) * 20.0);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::hover());
+                    ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, marker, FontId::proportional(15.0), theme::MUTED);
+                    let clicked = ui.vertical(|ui| inline(ui, items, base_color, 15.0, false)).inner;
+                    link = link.take().or(clicked);
+                });
+            }
             Block::Quote(items) => {
                 let response = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
                     inline(ui, items, base_color, 15.0, false)
@@ -304,15 +381,15 @@ pub fn show(ui: &mut Ui, blocks: &[Block], base_color: Color32) -> Option<String
                     theme::FAINT,
                 );
             }
-            Block::Code(code) => {
+            Block::Code { language, code } => {
                 egui::Frame::new()
                     .fill(theme::CODE)
                     .stroke(egui::Stroke::new(1.0, theme::RAIL))
-                    .corner_radius(4.0)
-                    .inner_margin(8.0)
+                    .corner_radius(theme::radius::SMALL)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(code).monospace().color(theme::TEXT));
+                        ui.label(crate::highlight::job(code, language.as_deref()));
                     });
             }
         }
@@ -343,14 +420,20 @@ fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: 
                         rich = rich.strikethrough();
                     }
                     if style.spoiler {
-                        rich = rich.background_color(theme::RAIL).color(theme::RAIL);
-                        ui.label(rich).on_hover_text(text);
+                        // Hidden until clicked, as in Discord; it stays shown after that.
+                        let id = ui.next_auto_id();
+                        let shown = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+                        let rich = if shown { rich.background_color(theme::HOVER) } else { rich.background_color(theme::RAIL).color(theme::RAIL) };
+                        let response = ui.add(egui::Label::new(rich).sense(egui::Sense::click()));
+                        if !shown && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            ui.data_mut(|d| d.insert_temp(id, true));
+                        }
                     } else {
                         ui.label(rich);
                     }
                 }
                 Inline::Code(code) => {
-                    ui.label(RichText::new(code).font(FontId::monospace(size - 1.0)).background_color(theme::CODE).color(theme::TEXT));
+                    ui.label(RichText::new(code).font(FontId::monospace(size - 1.5)).background_color(theme::CODE).color(theme::TEXT));
                 }
                 Inline::Mention(label) => {
                     ui.label(RichText::new(label).size(size).color(theme::MENTION_TEXT).background_color(theme::MENTION_BG));
@@ -423,7 +506,27 @@ mod tests {
         assert!(matches!(&blocks[0], Block::Heading(1, _)));
         assert!(matches!(&blocks[1], Block::Quote(_)));
         assert!(matches!(&blocks[2], Block::Paragraph(_)));
-        assert_eq!(blocks[3], Block::Code("fn main() {}".into()));
+        assert_eq!(blocks[3], Block::Code { language: Some("rust".into()), code: "fn main() {}".into() });
+    }
+
+    #[test]
+    fn lists_subtext_and_long_quotes() {
+        let blocks = parse("- one\n  - nested\n3. three\n-# small\n>>> all\nof this", &resolve);
+        assert!(matches!(&blocks[0], Block::Item { marker, depth: 0, .. } if marker == "•"));
+        assert!(matches!(&blocks[1], Block::Item { depth: 1, .. }));
+        assert!(matches!(&blocks[2], Block::Item { marker, .. } if marker == "3."));
+        assert!(matches!(&blocks[3], Block::Subtext(_)));
+        assert!(matches!(&blocks[4], Block::Quote(items) if items.len() == 3));
+        assert_eq!(blocks.len(), 5);
+    }
+
+    #[test]
+    fn masked_links() {
+        let items = texts(&parse("see [the docs](https://x.dev/d) now", &resolve));
+        assert_eq!(items[1], Inline::Link { label: "the docs".into(), url: "https://x.dev/d".into() });
+        // Not a web address: left as text.
+        let items = texts(&parse("[x](javascript:alert(1))", &resolve));
+        assert!(matches!(&items[0], Inline::Text(text, _) if text.starts_with("[x]")));
     }
 
     #[test]

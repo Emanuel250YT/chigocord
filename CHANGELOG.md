@@ -6,6 +6,34 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Files in messages can be downloaded: a file card with a download button, and a button over
+  pictures and GIFs on hover. Downloads go to the Windows Downloads folder with their progress
+  shown, and the finished file can be shown in Explorer.
+- Discord's markdown in full: lists (`-`, `*` and numbered, nested), `-#` subtext, `>>>` quotes
+  to the end of the message, masked links (`[text](https://…)`), spoilers that open on a click,
+  and syntax colors in code blocks for the common languages.
+- After an update, a "What's new" window lists the changes since the version last opened.
+- While an update downloads, a toast at the bottom right shows "Updating Chigocord" with its
+  percentage, then offers to restart into it.
+
+### Changed
+
+- Settings are a full page with categories (My Account, Appearance, Voice & Video, Chat & GIFs,
+  Windows Settings, Updates) instead of a window over the chat; Escape or the X goes back.
+- A consistent spacing scale across the app: the chat, its header and the message box keep the
+  same margin on both sides, and right-click menus, dialogs, reactions and the reaction picker
+  have more room and one look.
+- Lists (direct messages, friends) have faint alternating row colors.
+- Banners fill the profile's frame at any shape, and a server profile's own banner is used.
+- If GitHub's API is rate limited for the network, the updater reads the latest release from
+  its page instead.
+
+### Fixed
+
+- The message box ran 24 points past the chat's right edge.
+
 ## [0.2.2] - 2026-12-11
 
 ### Added

@@ -54,7 +54,7 @@ pub fn join_dialog(app: &mut App, ctx: &egui::Context) {
     let mut join = None;
     let mut open = None;
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("join-server")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("join-server")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(440.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("Join a Server").font(theme::bold(22.0)).color(theme::BRIGHT));
