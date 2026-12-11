@@ -233,6 +233,8 @@ pub struct App {
     /// With `--screenshot`, that window's card is drawn in the main window, which is what a
     /// screenshot captures.
     pub call_window_inline: bool,
+    /// The overlay over games: its key, its messages and its chat.
+    pub overlay: crate::ui::overlay::Overlay,
     pub muted: bool,
     pub deafened: bool,
     pub settings: Settings,
@@ -388,6 +390,7 @@ impl App {
             watching: None,
             demo_call_window: false,
             call_window_inline: false,
+            overlay: Default::default(),
             muted: false,
             deafened: false,
             started,
@@ -970,6 +973,7 @@ impl App {
             GatewayEvent::MessageCreate(message) => {
                 let channel = message.channel_id;
                 let id = message.id;
+                crate::ui::overlay::message(self, &message, viewing);
                 self.store.message_create(*message, viewing);
                 if viewing == Some(channel) && ctx.input(|i| i.focused) {
                     self.acknowledge(channel, id);
@@ -1215,6 +1219,11 @@ impl App {
             }
             None => self.open_dm(call.channel),
         }
+    }
+
+    /// The channel's messages were asked for in this run.
+    pub fn is_opened(&self, channel: Id) -> bool {
+        self.opened.contains(&channel)
     }
 
     pub fn open_channel(&mut self, channel: Id) {

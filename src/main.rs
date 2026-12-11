@@ -20,6 +20,7 @@ mod discord;
 mod images;
 mod markup;
 mod media;
+mod overlay;
 mod secrets;
 mod session;
 mod settings;
@@ -199,6 +200,9 @@ fn main() -> eframe::Result {
         "--demo-stream-window",
         "--demo-watch",
         "--demo-watch-window",
+        "--demo-overlay",
+        "--demo-overlay-chat",
+        "--demo-overlay-window",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -314,6 +318,20 @@ fn main() -> eframe::Result {
                         app.open_call_view();
                         demo::watch(&mut app);
                         app.stream_window = Some((app::StreamSource::Watched, false));
+                    }
+                    Some("--demo-overlay") => {
+                        app.open_call_view();
+                        ui::overlay::demo(&mut app, false);
+                    }
+                    Some("--demo-overlay-window") => {
+                        // The real window over the screen, to check it from outside.
+                        ui::overlay::demo(&mut app, false);
+                        app.overlay.inline = false;
+                        app.settings.overlay_full_screen_only = false;
+                    }
+                    Some("--demo-overlay-chat") => {
+                        app.open_call_view();
+                        ui::overlay::demo(&mut app, true);
                     }
                     Some("--demo-voice-reactions") => {
                         app.open_call_view();

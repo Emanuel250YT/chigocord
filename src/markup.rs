@@ -347,6 +347,39 @@ fn relative(delta: i64) -> String {
 }
 
 /// A message made only of up to 27 emojis is drawn large, as Discord does.
+/// The text alone, on one line: mentions and links as they read, emoji by name, code as typed.
+pub fn plain(blocks: &[Block]) -> String {
+    let mut text = String::new();
+    for block in blocks {
+        let inlines: &[Inline] = match block {
+            Block::Paragraph(items) | Block::Quote(items) | Block::Heading(_, items) | Block::Subtext(items) | Block::Item { items, .. } => items,
+            Block::Code { code, .. } => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&code.split_whitespace().collect::<Vec<_>>().join(" "));
+                continue;
+            }
+        };
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        for inline in inlines {
+            match inline {
+                Inline::Text(part, _) | Inline::Code(part) | Inline::Mention(part) => text.push_str(part),
+                Inline::Link { label, .. } => text.push_str(label),
+                Inline::Emoji { name, .. } => {
+                    text.push(':');
+                    text.push_str(name.trim_matches(':'));
+                    text.push(':');
+                }
+                Inline::Newline => text.push(' '),
+            }
+        }
+    }
+    text.trim().to_owned()
+}
+
 pub fn is_emoji_only(blocks: &[Block]) -> bool {
     let [Block::Paragraph(items)] = blocks else { return false };
     let mut count = 0;
@@ -514,6 +547,14 @@ mod tests {
         assert_eq!(items[1], Inline::Text("there".into(), Style { bold: true, ..Default::default() }));
         assert_eq!(items[3], Inline::Text("you".into(), Style { italic: true, ..Default::default() }));
         assert_eq!(items[5], Inline::Code("x".into()));
+    }
+
+    #[test]
+    fn plain_text_reads_as_written() {
+        let text = plain(&parse("**Hi** <@1>, see <#5> <:wave:42>\n> quoted\n```rust\nfn  main() {}\n```", &resolve));
+        assert_eq!(text, "Hi @ana, see #general :wave: quoted fn main() {}");
+        assert_eq!(plain(&parse("[the docs](https://x.dev)", &resolve)), "the docs");
+        assert_eq!(plain(&[]), "");
     }
 
     #[test]

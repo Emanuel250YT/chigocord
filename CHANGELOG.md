@@ -6,6 +6,14 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- An overlay for playing on one screen, in Settings > Overlay: a small see-through window over
+  the game shows who is in your call, lit while they talk, and new messages for a few seconds,
+  without taking the focus or catching clicks. Its key (Ctrl+Shift+O, or one you choose) opens
+  the chat in it to read and answer without leaving the game. It shows over games in
+  borderless or windowed mode.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

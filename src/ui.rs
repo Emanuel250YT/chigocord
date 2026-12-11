@@ -27,6 +27,7 @@ pub mod leaving;
 pub mod login;
 mod members;
 mod menus;
+pub mod overlay;
 pub mod profile;
 pub mod profile_edit;
 pub mod soundboard;
@@ -60,8 +61,9 @@ impl eframe::App for App {
         }
         self.pump(ctx);
         self.window(ctx);
-        // Also while the window is hidden: calls ring there too.
+        // Also while the window is hidden: calls ring there too, and the overlay shows.
         call::ring(self, ctx);
+        overlay::logic(self, ctx);
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -72,6 +74,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         call::call_window(self, &ui.ctx().clone());
         call::stream_window(self, &ui.ctx().clone());
+        overlay::show(self, &ui.ctx().clone());
         // Drawn while hidden only for the incoming-call window: nothing else would show.
         if ui.ctx().input(|i| i.viewport().visible()) == Some(false) {
             return;
