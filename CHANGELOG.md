@@ -8,6 +8,16 @@ All notable changes to Chigocord are listed here. The format follows
 
 ### Added
 
+- Log in with your email or phone number and password, as on discord.com, including the captcha
+  Discord may ask for and two-factor authentication (authenticator app, text message or backup
+  code). The QR code and a pasted token still work.
+- Several accounts: add up to five and switch between them from your name at the bottom left or
+  in Settings > My Account. Each token stays in the Windows Credential Manager, only the account
+  in use is connected, and each keeps its own server folders.
+- Settings > Profiles: change your display name, pronouns, avatar, banner (with Nitro) and about
+  me with a live preview, and your nickname in each server. Pictures are cropped from the middle
+  to their shape and scaled down before they are sent.
+
 - Files in messages can be downloaded: a file card with a download button, and a button over
   pictures and GIFs on hover. Downloads go to the Windows Downloads folder with their progress
   shown, and the finished file can be shown in Explorer.

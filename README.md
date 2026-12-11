@@ -95,8 +95,14 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 
 ### Chat
 
-- QR login (scan with the Discord phone app), the same handshake discord.com uses; the token is
-  stored in Windows Credential Manager. Logging in with a pasted token also works.
+- Log in with email or phone and password (with Discord's captcha and two-factor
+  authentication: authenticator app, text message or backup code), or with the QR code (scan
+  with the Discord phone app), the same handshakes discord.com uses; the token is stored in
+  Windows Credential Manager. Logging in with a pasted token also works.
+- Up to five accounts, switched from your name at the bottom left; only the one in use is
+  connected.
+- Profile settings: display name, pronouns, avatar, banner, about me and server nicknames, with
+  a live preview.
 - Servers, categories and channels with permission-aware visibility, unread markers and mention
   badges; direct messages and group DMs.
 - Message history with infinite "load older", live messages, edits, deletions, reactions and
@@ -230,7 +236,7 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-quiet
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-quiet
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo test
@@ -261,6 +267,8 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   `connection.rs` (the stream's voice gateway, UDP and DAVE transitions), `mod.rs` (Go Live
   signalling, the capture thread and the preview).
 - `src/settings.rs`, `src/tray.rs`: options, start with Windows, the notification-area icon.
+- `src/accounts.rs`: the accounts kept on this PC (`accounts.json`; their tokens are in Credential
+  Manager).
 - `src/update.rs`: automatic updates from the GitHub releases (ed25519 signature and SHA-256
   checks, executable swap).
 - `src/uploads.rs`, `src/downloads.rs`, `src/media.rs`, `src/folders.rs`: file uploads, downloads

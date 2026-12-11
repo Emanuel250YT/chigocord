@@ -22,6 +22,26 @@ pub fn delete_token() {
     }
 }
 
+/// Each account's token, to switch to it (`accounts`); the account in use also has its token in
+/// the entry above.
+fn account_entry(id: crate::discord::model::Id) -> Option<keyring::Entry> {
+    keyring::Entry::new(SERVICE, &format!("account-token:{id}")).ok()
+}
+
+pub fn load_account_token(id: crate::discord::model::Id) -> Option<String> {
+    account_entry(id)?.get_password().ok().filter(|t| !t.is_empty())
+}
+
+pub fn save_account_token(id: crate::discord::model::Id, token: &str) -> bool {
+    account_entry(id).map(|e| e.set_password(token).is_ok()).unwrap_or(false)
+}
+
+pub fn delete_account_token(id: crate::discord::model::Id) {
+    if let Some(entry) = account_entry(id) {
+        let _ = entry.delete_credential();
+    }
+}
+
 /// A GIF site's API key, kept next to the token rather than in `settings.json`.
 fn provider_entry(provider: &str) -> Option<keyring::Entry> {
     keyring::Entry::new(SERVICE, &format!("gif-key:{provider}")).ok()

@@ -7,6 +7,7 @@
 
 mod app;
 mod audio;
+mod accounts;
 mod cache;
 mod captcha;
 mod demo;
@@ -157,6 +158,11 @@ fn main() -> eframe::Result {
         "--demo-settings-gifs",
         "--demo-whats-new",
         "--demo-update",
+        "--demo-login",
+        "--demo-mfa",
+        "--demo-add-account",
+        "--demo-switcher",
+        "--demo-unsaved",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -241,6 +247,23 @@ fn main() -> eframe::Result {
                         let arg = args.iter().position(|a| a == "--demo-update").and_then(|i| args.get(i + 1)).map_or("ready", String::as_str);
                         app.updater = Some(update::Updater::fixed(ui::updating::demo_status(arg)));
                     }
+                    Some("--demo-login") | Some("--demo-mfa") => {
+                        app.auth = app::Auth::LoggedOut;
+                        app.qr = app::QrState::Code("https://discord.com/ra/chigocord-demo-code".into());
+                        if demo_screen == Some("--demo-mfa") {
+                            app.login.step = ui::login::Step::Mfa { app: true, sms: true, backup: true, method: discord::rest::MfaMethod::App, phone: None };
+                        }
+                    }
+                    Some("--demo-add-account") => {
+                        app.add_account();
+                        app.qr = app::QrState::Code("https://discord.com/ra/chigocord-demo-code".into());
+                    }
+                    Some("--demo-unsaved") => {
+                        app.settings_open = true;
+                        app.settings_page = ui::settings::Page::Profiles;
+                        ui::profile_edit::demo_unsaved(&mut app);
+                    }
+                    Some("--demo-switcher") => egui::Popup::open_id(&cc.egui_ctx, ui::switcher_popup_id()),
                     Some("--demo-whats-new") => app.whats_new = Some(ui::whats_new::of(env!("CARGO_PKG_VERSION"))),
                     Some("--demo-settings-gifs") => {
                         app.settings_open = true;

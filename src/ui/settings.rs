@@ -429,6 +429,7 @@ fn sensitivity(ui: &mut Ui, db: &mut f32, level: Option<f32>, problem: Option<St
 pub enum Page {
     #[default]
     Account,
+    Profiles,
     Appearance,
     Voice,
     Chat,
@@ -437,12 +438,13 @@ pub enum Page {
 }
 
 impl Page {
-    const USER: [Page; 1] = [Page::Account];
+    const USER: [Page; 2] = [Page::Account, Page::Profiles];
     const APP: [Page; 5] = [Page::Appearance, Page::Voice, Page::Chat, Page::Windows, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::Account => "My Account",
+            Page::Profiles => "Profiles",
             Page::Appearance => "Appearance",
             Page::Voice => "Voice & Video",
             Page::Chat => "Chat & GIFs",
@@ -534,6 +536,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                 ui.add_space(theme::space::XL);
                 match app.settings_page {
                     Page::Account => account(app, ui, &mut log_out),
+                    Page::Profiles => crate::ui::profile_edit::page(app, ui),
                     Page::Appearance => {
                         section(ui, "LAYOUT");
                         row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
@@ -570,6 +573,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     }
     app.set_settings(settings);
     if close || log_out {
+        crate::ui::profile_edit::close(app, &ctx);
         app.settings_open = false;
         app.mic_meter = None;
         app.audio_devices = None;
@@ -643,10 +647,59 @@ fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
         });
     });
     ui.add_space(theme::space::XL);
+    section(ui, "ACCOUNTS");
+    ui.label(
+        RichText::new("Accounts logged in on this PC, to switch between them from your name at the bottom left. Only the one in use is connected.")
+            .size(13.0)
+            .color(theme::MUTED),
+    );
+    ui.add_space(theme::space::M);
+    let mut switch = None;
+    let mut forget = None;
+    let others: Vec<crate::accounts::Account> = app.accounts.iter().filter(|a| a.id != me.id).cloned().collect();
+    for account in &others {
+        let user = account.user();
+        egui::Frame::new().fill(theme::RAIL).corner_radius(theme::radius::MEDIUM).inner_margin(Margin::symmetric(theme::space::M as i8, theme::space::S as i8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::space::M;
+                let (face, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                egui::Image::from_uri(user.avatar_url(64)).corner_radius(18.0).show_loading_spinner(false).paint_at(ui, face);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(user.display_name()).font(theme::bold(14.5)).color(theme::BRIGHT));
+                    ui.label(RichText::new(&user.username).size(12.5).color(theme::MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("Log Out").min_size(vec2(80.0, 30.0))).clicked() {
+                        forget = Some(account.id);
+                    }
+                    let button = egui::Button::new(RichText::new("Switch").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(80.0, 30.0));
+                    if ui.add(button).clicked() {
+                        switch = Some(account.id);
+                    }
+                });
+            });
+        });
+        ui.add_space(theme::space::S);
+    }
+    let full = others.len() + 1 >= crate::accounts::MOST;
+    let add = ui.add_enabled(!full, egui::Button::new("Add an Account").min_size(vec2(0.0, 34.0)));
+    if full {
+        add.on_disabled_hover_text("Discord allows up to five accounts.");
+    } else if add.clicked() {
+        app.add_account();
+    }
+    if let Some(id) = switch {
+        app.switch_account(id);
+    }
+    if let Some(id) = forget {
+        app.forget_account(id);
+    }
+    ui.add_space(theme::space::XL);
     section(ui, "SESSION");
     ui.label(RichText::new("Your token is kept in the Windows Credential Manager and only sent to Discord.").size(13.0).color(theme::MUTED));
     ui.add_space(theme::space::M);
-    let button = egui::Button::new(RichText::new("Log Out").color(Color32::WHITE)).fill(theme::RED).min_size(vec2(96.0, 34.0));
+    let button = egui::Button::new(RichText::new(format!("Log Out of {}", me.display_name())).color(Color32::WHITE)).fill(theme::RED).min_size(vec2(96.0, 34.0));
     if ui.add(button).clicked() {
         *log_out = true;
     }
