@@ -193,6 +193,13 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   stream panel, made at the size it is drawn (on its own thread, 30 frames a second when big),
   and none is made while nothing shows it. It pops out into a window of its own or full screen.
   Full-screen games are captured too.
+- Watch other people's streams: a Watch Stream button on their tile puts the stream on the
+  stage, with everyone else in a strip under it, and it pops out into a window of its own or
+  full screen. The viewer connection joins the stream's DAVE group, puts the RTP packets back
+  into frames (out-of-order packets are waited for, lost frames ask for a keyframe), decodes
+  H.264 with Windows' own Media Foundation decoder on a thread of its own and plays the
+  stream's sound (Opus) over the call at the streamer's volume. Pictures are converted only at
+  the size they are drawn, and none while nothing shows the stream.
 - Streams follow the network: lost packets in the server's reports, or frames backing up, lower
   the bitrate (never under 30%) so frames keep arriving whole at the same size and frame rate;
   it climbs back when the network is clean.
@@ -216,8 +223,8 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 
 ## Status
 
-Not yet: watching other people's streams, camera video, threads and forums, editing or deleting
-your own messages, favorite GIFs, Lottie stickers, message notifications.
+Not yet: camera video, threads and forums, editing or deleting your own messages, favorite GIFs,
+Lottie stickers, message notifications.
 
 Screen sharing was tested locally (capture, layout and encoding with `--probe-stream`, NVENC and
 the CPU encoder) but the Go Live protocol is written from the desktop client's behavior and other
@@ -248,10 +255,11 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-quiet
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-quiet
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo run --release -- --probe-screen shot.png   # what screen capture sees on the main monitor
+cargo run --release -- --probe-watch watched.png 3   # capture, encode, send and receive, decode: no Discord
 cargo test
 ```
 
@@ -280,7 +288,9 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   bitrate against packet loss), `rtp.rs` (H.264
   RTP packets, RTCP sender reports and feedback, and the `_rtpsize` transport encryption),
   `connection.rs` (the stream's voice gateway, UDP and DAVE transitions), `mod.rs` (Go Live
-  signalling, the capture thread and the preview).
+  signalling, the capture thread and the preview). Watching: `watch.rs` (the viewer
+  connection), `receive.rs` (RTP back into H.264 frames, RTCP feedback), `decoder.rs` (Media
+  Foundation H.264 decoding).
 - `src/settings.rs`, `src/tray.rs`: options, start with Windows, the notification-area icon.
 - `src/accounts.rs`: the accounts kept on this PC (`accounts.json`; their tokens are in Credential
   Manager).

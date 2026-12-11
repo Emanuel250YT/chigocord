@@ -102,6 +102,11 @@ pub enum Command {
     /// Go Live in the call the account is in.
     StartStream(stream::Request),
     StopStream,
+    /// Watches `streamer`'s stream in the call the account is in; pictures go to `preview`.
+    WatchStream { streamer: Id, preview: Arc<stream::Preview> },
+    StopWatching,
+    /// A piece of a watched stream's sound, for the call's speakers.
+    StreamSound { user: Id, stereo: Vec<f32> },
     /// The account's own stream details, and the stream task's reports (internal).
     Stream(stream::Update),
 }
@@ -127,6 +132,7 @@ pub enum Event {
     FilesPicked { channel: Id, files: Vec<OutgoingFile> },
     Voice(VoiceEvent),
     Stream(StreamEvent),
+    Watch(stream::watch::WatchEvent),
     DmOpened(Box<Channel>),
     Profile { user: Id, result: Result<Box<UserProfile>, String> },
     Invite { code: String, result: Result<Box<Invite>, String> },
@@ -276,6 +282,28 @@ async fn run(
         tokio::spawn(async move {
             while let Some(event) = stream_rx.recv().await {
                 sink.send(Event::Stream(event));
+            }
+        });
+    }
+    let (watch_tx, mut watch_rx) = unbounded_channel();
+    let mut watcher = {
+        let loopback = loopback.clone();
+        let sound = loopback.clone();
+        stream::Watcher::new(
+            watch_tx,
+            move |update| {
+                let _ = loopback.send(Command::Stream(update));
+            },
+            move |user, stereo| {
+                let _ = sound.send(Command::StreamSound { user, stereo });
+            },
+        )
+    };
+    {
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            while let Some(event) = watch_rx.recv().await {
+                sink.send(Event::Watch(event));
             }
         });
     }
@@ -755,6 +783,7 @@ async fn run(
                 }
             }
             Command::LeaveVoice => {
+                to_gateway(&connection, watcher.stop());
                 to_gateway(&connection, streaming.stop());
                 to_gateway(&connection, link.leave());
             }
@@ -767,6 +796,12 @@ async fn run(
                 if streaming.active() && link.current().is_none() {
                     to_gateway(&connection, streaming.stop());
                 }
+                // Watching too: a stream is watched from inside its call.
+                if let Some(channel) = watcher.channel()
+                    && link.current().map(|(_, current)| current) != Some(channel)
+                {
+                    to_gateway(&connection, watcher.stop());
+                }
             }
             Command::StartStream(request) => match (link.current(), link.me(), link.session_id()) {
                 (Some((guild, channel)), Some(me), Some(session)) => {
@@ -777,7 +812,20 @@ async fn run(
                 _ => sink.send(Event::Stream(StreamEvent::Ended(Some("Join a call first to share your screen.".into())))),
             },
             Command::StopStream => to_gateway(&connection, streaming.stop()),
-            Command::Stream(update) => to_gateway(&connection, streaming.update(update)),
+            Command::WatchStream { streamer, preview } => match (link.current(), link.me(), link.session_id()) {
+                (Some((guild, channel)), Some(me), Some(session)) => {
+                    for command in watcher.start(guild, channel, streamer, me, session, preview) {
+                        to_gateway(&connection, Some(command));
+                    }
+                }
+                _ => sink.send(Event::Watch(stream::watch::WatchEvent::Ended(Some("Join the call first to watch its streams.".into())))),
+            },
+            Command::StopWatching => to_gateway(&connection, watcher.stop()),
+            Command::StreamSound { user, stereo } => link.stream_sound(user, stereo),
+            Command::Stream(update) => {
+                to_gateway(&connection, streaming.update(update.clone()));
+                to_gateway(&connection, watcher.update(update));
+            }
         }
     }
 }

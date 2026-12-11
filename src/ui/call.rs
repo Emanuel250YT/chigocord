@@ -5,7 +5,7 @@
 
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::app::App;
+use crate::app::{App, StreamSource};
 use crate::discord::model::{Id, User};
 use crate::session::Command;
 use crate::theme::{self, glyph};
@@ -247,15 +247,18 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     }
 
     let gap = 20.0;
-    // The stream going out shows next to the people, as Discord shows it; faces shrink to fit
-    // a big group.
+    // The stream going out and the one watched show next to the people, as Discord shows them;
+    // faces shrink to fit a big group.
     let preview = if in_call { app.stream_preview(ui.ctx()) } else { None };
-    let slots = people.len() as f32 + preview.as_ref().map_or(0.0, |_| 16.0 / 9.0);
+    let watched = app.watching.as_ref().map(|w| w.user).filter(|user| in_call && people.iter().any(|p| p.0 == *user));
+    let streams = usize::from(preview.is_some()) + usize::from(watched.is_some());
+    let slots = people.len() as f32 + streams as f32 * 16.0 / 9.0;
     let size = ((rect.width() - 48.0 - (slots - 1.0).max(0.0) * gap) / slots.max(1.0)).clamp(40.0, 72.0);
     let preview_width = size * 16.0 / 9.0;
-    let total = people.len() as f32 * size
-        + preview.as_ref().map_or(0.0, |_| preview_width + gap)
-        + people.len().saturating_sub(1) as f32 * gap;
+    let total = people.len() as f32 * size + streams as f32 * (preview_width + gap) + people.len().saturating_sub(1) as f32 * gap;
+    // Who is streaming in the call, from their voice states.
+    let live: Vec<Id> = app.store.voice_in(channel).into_iter().filter(|s| s.self_stream).map(|s| s.user_id).collect();
+    let mut watch = None;
     let mut x = rect.center().x - total / 2.0;
     let y = rect.top() + 24.0 + 36.0;
     let me = app.store.me_id();
@@ -271,6 +274,18 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
         }
         soundboard::paint_reactions(app, ui, *id, face);
         let response = ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::click());
+        // Streaming: a LIVE mark under the face that opens their stream.
+        if live.contains(id) && Some(*id) != me && watched != Some(*id) {
+            let galley = ui.painter().layout_no_wrap("LIVE".to_owned(), theme::bold(9.0), Color32::WHITE);
+            let mark = Rect::from_center_size(pos2(face.center().x, face.bottom()), galley.size() + vec2(8.0, 3.0));
+            ui.painter().rect_filled(mark.expand(2.0), 4.0, theme::RAIL);
+            ui.painter().rect_filled(mark, 3.0, theme::RED);
+            ui.painter().galley(mark.center() - galley.size() / 2.0, galley, Color32::WHITE);
+            let mark = ui.interact(mark.expand(2.0), egui::Id::unique(("call-watch", *id)), Sense::click());
+            if mark.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Watch {name}'s stream")).clicked() {
+                watch = Some(*id);
+            }
+        }
         match presence {
             Presence::In => {
                 let response = response.on_hover_text(name.as_str());
@@ -299,7 +314,19 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     }
     if let Some(texture) = &preview {
         let tile = Rect::from_min_size(pos2(x, y - size / 2.0), vec2(preview_width, size));
-        stream_tile(app, ui, tile, texture);
+        stream_tile(app, ui, tile, StreamSource::Own, Some(texture), "Your stream");
+        x += preview_width + gap;
+    }
+    // A stream watched in this call: small here, as big as wanted in its own window.
+    if let Some(user) = watched {
+        let name = people.iter().find(|p| p.0 == user).map_or(String::new(), |p| p.1.clone());
+        let tile = Rect::from_min_size(pos2(x, y - size / 2.0), vec2(preview_width, size));
+        let texture = app.watched_frame(ui.ctx());
+        stream_tile(app, ui, tile, StreamSource::Watched, texture.as_ref(), &format!("{name}'s stream"));
+    }
+    if let Some(user) = watch {
+        app.watch(user);
+        app.stream_window = Some((StreamSource::Watched, false));
     }
 
     let y = rect.bottom() - 34.0;
@@ -364,50 +391,88 @@ fn pill(ui: &Ui, left_top: Pos2, text: &str, fill: Color32) -> Rect {
     rect
 }
 
-/// The stream going out, as the person sees it: the picture fitted in `tile`.
-fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, texture: &egui::TextureHandle) {
+/// A stream in `tile`: the account's own as it goes out, or the one it watches. The picture is
+/// fitted in and made as big as it is drawn; on hover, buttons pop it out or make it full
+/// screen (and stop watching).
+fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, texture: Option<&egui::TextureHandle>, label: &str) {
     ui.painter().rect_filled(tile, 8.0, Color32::from_gray(12));
-    let size = texture.resolution_vec2();
-    let scale = (tile.width() / size.x).min(tile.height() / size.y);
-    let picture = Rect::from_center_size(tile.center(), size * scale);
-    app.want_preview(ui.ctx(), picture.width());
-    egui::Image::new(egui::load::SizedTexture::from_handle(texture)).corner_radius(8.0).paint_at(ui, picture);
-    let small = tile.height() < 120.0;
-    // Bigger: in a window of its own, or over the whole screen.
-    let hovered = ui.rect_contains_pointer(tile);
-    if hovered && !small && app.stream_window.is_none() {
-        let mut x = tile.right() - 8.0 - 16.0;
-        for (id, tip, icon, full) in [("stream-full", "Full Screen", glyph::FULL_SCREEN, true), ("stream-pop", "Pop Out", glyph::POP_OUT, false)] {
-            let rect = Rect::from_center_size(pos2(x, tile.top() + 8.0 + 16.0), vec2(32.0, 32.0));
-            ui.painter().rect_filled(rect, theme::radius::MEDIUM, Color32::from_black_alpha(170));
-            if icon_button(ui, rect, id, tip, icon, Color32::WHITE).clicked() {
-                app.stream_window = Some(full);
+    match texture {
+        Some(texture) => {
+            let size = texture.resolution_vec2();
+            let scale = (tile.width() / size.x).min(tile.height() / size.y);
+            let picture = Rect::from_center_size(tile.center(), size * scale);
+            app.want_pictures(ui.ctx(), source, picture.width());
+            egui::Image::new(egui::load::SizedTexture::from_handle(texture)).corner_radius(8.0).paint_at(ui, picture);
+        }
+        None => {
+            app.want_pictures(ui.ctx(), source, tile.width());
+            let connected = source == StreamSource::Own || app.watching.as_ref().is_some_and(|w| w.connected);
+            let text = if connected { "Waiting for the picture…" } else { "Connecting…" };
+            if tile.height() >= 80.0 {
+                ui.put(Rect::from_center_size(tile.center() - vec2(0.0, 14.0), vec2(20.0, 20.0)), egui::Spinner::new().color(theme::MUTED));
+                ui.painter().text(tile.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, text, FontId::proportional(13.0), theme::MUTED);
             }
-            x -= 40.0;
         }
     }
+    let small = tile.height() < 120.0;
     pill(ui, tile.min + vec2(6.0, 6.0), "LIVE", theme::RED);
     if !small {
-        let label = ui.painter().layout_no_wrap("Your stream".to_owned(), FontId::proportional(13.0), Color32::WHITE);
+        let label = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::WHITE);
         let back = Rect::from_min_size(pos2(tile.left() + 8.0, tile.bottom() - 32.0), label.size() + vec2(16.0, 8.0));
         ui.painter().rect_filled(back, 4.0, Color32::from_black_alpha(160));
         ui.painter().galley(back.min + vec2(8.0, 4.0), label, Color32::WHITE);
     }
-    if small {
+    // Bigger: in a window of its own, or over the whole screen.
+    let hovered = ui.rect_contains_pointer(tile);
+    if hovered && tile.height() >= 60.0 {
+        let mut buttons = Vec::new();
+        if source == StreamSource::Watched {
+            buttons.push(("stop-watching", "Stop Watching", glyph::CLOSE, None));
+        }
+        if app.stream_window.is_none() {
+            buttons.push(("stream-full", "Full Screen", glyph::FULL_SCREEN, Some(true)));
+            buttons.push(("stream-pop", "Pop Out", glyph::POP_OUT, Some(false)));
+        }
+        let side = if small { 24.0 } else { 32.0 };
+        let mut x = tile.right() - 6.0 - side / 2.0;
+        for (id, tip, icon, full) in buttons {
+            let rect = Rect::from_center_size(pos2(x, tile.top() + 6.0 + side / 2.0), vec2(side, side));
+            ui.painter().rect_filled(rect, theme::radius::MEDIUM, Color32::from_black_alpha(170));
+            let id = format!("{id}-{}", if source == StreamSource::Own { "own" } else { "watched" });
+            if icon_button(ui, rect, &id, tip, icon, Color32::WHITE).clicked() {
+                match full {
+                    Some(full) => app.stream_window = Some((source, full)),
+                    None => app.stop_watching(),
+                }
+            }
+            x -= side + 8.0;
+        }
+    }
+    if small && source == StreamSource::Own {
         ui.interact(tile, egui::Id::unique("stream-tile"), Sense::hover()).on_hover_text("Your stream, as it goes out");
     }
 }
 
-/// The stream going out in a window of its own (or full screen): as big as the window, at 30
-/// frames a second. A double click or F11 switches full screen; Escape leaves it, then closes.
+/// A stream in a window of its own (or full screen), the account's own or the one it watches:
+/// as big as the window, at 30 frames a second. A double click or F11 switches full screen;
+/// Escape leaves it, then closes.
 pub fn stream_window(app: &mut App, ctx: &egui::Context) {
-    let Some(full) = app.stream_window else { return };
-    let Some(texture) = app.stream_preview(ctx) else {
-        app.stream_window = None;
-        return;
+    let Some((source, full)) = app.stream_window else { return };
+    let (texture, title) = match source {
+        StreamSource::Own if app.streaming.is_some() => (app.stream_preview(ctx), "Chigocord - Your stream".to_owned()),
+        StreamSource::Watched if app.watching.is_some() => {
+            let user = app.watching.as_ref().map(|w| w.user);
+            let name = user.and_then(|id| app.store.person(id)).map_or("Someone".to_owned(), |u| u.display_name().to_owned());
+            (app.watched_frame(ctx), format!("Chigocord - {name}'s stream"))
+        }
+        // The stream is over.
+        _ => {
+            app.stream_window = None;
+            return;
+        }
     };
     let builder = egui::ViewportBuilder::default()
-        .with_title("Chigocord - Your stream")
+        .with_title(title)
         .with_inner_size([1280.0, 720.0])
         .with_min_inner_size([320.0, 180.0])
         .with_fullscreen(full)
@@ -418,11 +483,20 @@ pub fn stream_window(app: &mut App, ctx: &egui::Context) {
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("stream-window"), builder, |ui, _| {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-        let size = texture.resolution_vec2();
-        let scale = (rect.width() / size.x).min(rect.height() / size.y);
-        let picture = Rect::from_center_size(rect.center(), size * scale);
-        want = picture.width();
-        egui::Image::new(egui::load::SizedTexture::from_handle(&texture)).paint_at(ui, picture);
+        want = rect.width();
+        match &texture {
+            Some(texture) => {
+                let size = texture.resolution_vec2();
+                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                let picture = Rect::from_center_size(rect.center(), size * scale);
+                want = picture.width();
+                egui::Image::new(egui::load::SizedTexture::from_handle(texture)).paint_at(ui, picture);
+            }
+            None => {
+                ui.put(Rect::from_center_size(rect.center() - vec2(0.0, 16.0), vec2(24.0, 24.0)), egui::Spinner::new().color(theme::MUTED));
+                ui.painter().text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "Waiting for the picture…", FontId::proportional(14.0), theme::MUTED);
+            }
+        }
         let response = ui.interact(rect, egui::Id::unique("stream-window-area"), Sense::click());
         let fullscreen = ui.input(|i| i.viewport().fullscreen).unwrap_or(false);
         if response.double_clicked() || ui.input(|i| i.key_pressed(egui::Key::F11)) {
@@ -442,7 +516,7 @@ pub fn stream_window(app: &mut App, ctx: &egui::Context) {
             response.on_hover_text("Double-click for full screen");
         }
     });
-    app.want_preview(ctx, want);
+    app.want_pictures(ctx, source, want);
     if close {
         app.stream_window = None;
     }
@@ -488,7 +562,8 @@ struct Person {
     live: bool,
 }
 
-fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) {
+/// Someone's tile in a voice channel. Returns true when their stream's Watch button was clicked.
+fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) -> bool {
     let response = ui.interact(tile, egui::Id::unique(("stage-tile", person.user.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     ui.painter().rect_filled(tile, 8.0, if response.hovered() { theme::SELECTED } else { theme::SIDEBAR });
     let size = (tile.height() * 0.4).clamp(32.0, 112.0);
@@ -498,8 +573,27 @@ fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Optio
         ui.painter().rect_stroke(tile, 8.0, Stroke::new(3.0, theme::GREEN), StrokeKind::Inside);
         ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
     }
+    let mut watch = false;
     if person.live {
-        pill(ui, tile.min + vec2(8.0, 8.0), "LIVE", theme::RED);
+        let live = pill(ui, tile.min + vec2(8.0, 8.0), "LIVE", theme::RED);
+        let watched = app.watching.as_ref().is_some_and(|w| w.user == person.user.id);
+        if Some(person.user.id) != me && !watched {
+            // A button under the face; on small tiles the LIVE mark is the button.
+            let button = if tile.height() >= 120.0 {
+                let galley = ui.painter().layout_no_wrap("Watch Stream".to_owned(), theme::bold(13.0), Color32::WHITE);
+                let rect = Rect::from_center_size(pos2(tile.center().x, face.bottom() + 22.0), galley.size() + vec2(24.0, 12.0));
+                let response = ui.interact(rect, egui::Id::unique(("watch-stream", person.user.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let fill = if response.hovered() { theme::ACCENT.gamma_multiply(0.85) } else { theme::ACCENT };
+                ui.painter().rect_filled(rect, theme::radius::MEDIUM, fill);
+                ui.painter().galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+                response
+            } else {
+                ui.interact(live, egui::Id::unique(("watch-stream", person.user.id)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Watch Stream")
+            };
+            watch = button.clicked();
+        }
     }
     // The name at the bottom left, with mute and deafen marks after it.
     let marks = usize::from(person.muted) + usize::from(person.deafened);
@@ -522,6 +616,7 @@ fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Optio
     }
     soundboard::paint_reactions(app, ui, person.user.id, tile);
     profile::interact(&response, &person.user, guild, me);
+    watch
 }
 
 /// A voice channel's own view: a tile for everyone in it (and the stream going out, first), and
@@ -558,8 +653,19 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
         people.insert(0, Person { speaking: speaking.contains(&own.id), muted: app.muted, deafened: app.deafened, live: false, user: own, name });
     }
 
-    let area = Rect::from_min_max(rect.min + vec2(16.0, 16.0), pos2(rect.right() - 16.0, rect.bottom() - 84.0));
+    let mut area = Rect::from_min_max(rect.min + vec2(16.0, 16.0), pos2(rect.right() - 16.0, rect.bottom() - 84.0));
+    // A stream being watched here takes the stage; everyone else goes to a strip under it.
+    let watched = app.watching.as_ref().map(|w| w.user).filter(|user| in_call && people.iter().any(|p| p.user.id == *user));
+    if let Some(user) = watched {
+        let strip = (area.height() * 0.2).clamp(72.0, 150.0);
+        let main = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 8.0));
+        let name = people.iter().find(|p| p.user.id == user).map_or(String::new(), |p| p.name.clone());
+        let texture = app.watched_frame(ui.ctx());
+        stream_tile(app, ui, main, StreamSource::Watched, texture.as_ref(), &format!("{name}'s stream"));
+        area = Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max);
+    }
     let count = people.len() + usize::from(preview.is_some());
+    let mut watch = None;
     if count == 0 {
         ui.painter().text(area.center(), Align2::CENTER_CENTER, "No one is here yet", FontId::proportional(16.0), theme::MUTED);
     } else {
@@ -567,11 +673,16 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
         if let Some(texture) = &preview
             && let Some(tile) = places.next()
         {
-            stream_tile(app, ui, tile, texture);
+            stream_tile(app, ui, tile, StreamSource::Own, Some(texture), "Your stream");
         }
         for (person, tile) in people.iter().zip(places) {
-            person_tile(app, ui, tile, person, guild, me);
+            if person_tile(app, ui, tile, person, guild, me) {
+                watch = Some(person.user.id);
+            }
         }
+    }
+    if let Some(user) = watch {
+        app.watch(user);
     }
 
     let center = pos2(rect.center().x, rect.bottom() - 42.0);

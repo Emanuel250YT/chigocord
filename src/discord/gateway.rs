@@ -79,6 +79,8 @@ pub enum GatewayCommand {
     StreamCreate { guild: Option<Id>, channel: Id },
     StreamSetPaused { key: String, paused: bool },
     StreamDelete { key: String },
+    /// Starts watching someone's stream (op 20); `StreamDelete` stops.
+    StreamWatch { key: String },
     /// The roles and nicknames of these people in a guild (op 8), for message authors; the
     /// answer is GUILD_MEMBERS_CHUNK.
     RequestMembers { guild: Id, users: Vec<Id> },
@@ -362,6 +364,10 @@ async fn connection(
                     }
                     Some(GatewayCommand::StreamSetPaused { key, paused }) => {
                         let payload = json!({ "op": 22, "d": { "stream_key": key, "paused": paused } });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
+                    Some(GatewayCommand::StreamWatch { key }) => {
+                        let payload = json!({ "op": 20, "d": { "stream_key": key } });
                         ws.send(WsMessage::text(payload.to_string())).await?;
                     }
                     Some(GatewayCommand::StreamDelete { key }) => {

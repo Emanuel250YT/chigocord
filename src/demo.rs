@@ -345,3 +345,46 @@ pub fn voice_reactions(app: &mut crate::app::App) {
         }
     }
 }
+
+/// A made-up picture for a watched stream: a code editor-like layout in the demo's colors, so
+/// the screenshot shows how sharp a watched stream looks (no stream is received in the demo).
+pub fn watched_picture(preview: &crate::stream::Preview) {
+    let (width, height) = (1280u32, 720u32);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * width + x) * 4) as usize;
+            let (mut r, mut g, mut b) = (30u8, 31u8, 36u8);
+            if x < 220 {
+                (r, g, b) = (24, 25, 29);
+            }
+            // Lines of "code": short bars in a few colors on alternate rows.
+            let row = y / 18;
+            let column = x.saturating_sub(250) / 9;
+            if x >= 250 && y % 18 < 10 && y > 40 {
+                let length = 20 + (row * 37 % 60);
+                let indent = (row % 4) * 4;
+                if column >= indent && column < indent + length {
+                    (r, g, b) = match (row + column / 9) % 4 {
+                        0 => (198, 120, 221),
+                        1 => (97, 175, 239),
+                        2 => (152, 195, 121),
+                        _ => (220, 223, 228),
+                    };
+                }
+            }
+            if y < 32 {
+                (r, g, b) = (43, 45, 49);
+            }
+            rgba[at..at + 4].copy_from_slice(&[r, g, b, 255]);
+        }
+    }
+    preview.put(width, height, rgba);
+}
+
+/// `--demo-watch`: watching Mia's stream in the Lounge.
+pub fn watch(app: &mut crate::app::App) {
+    if let Some(mia) = app.store.people.values().find(|u| u.username == "mia").map(|u| u.id) {
+        app.watch(mia);
+    }
+}

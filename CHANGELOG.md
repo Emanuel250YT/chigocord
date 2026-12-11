@@ -27,6 +27,9 @@ All notable changes to Chigocord are listed here. The format follows
   reactions show too; Settings > Voice & Video turns them off and sets the sounds' volume, and
   the people you muted stay silent.
 - Your stream's preview pops out into a window of its own or full screen (double-click or F11).
+- Watch other people's streams, with their sound, from the Watch Stream button on their tile in
+  a voice channel or the LIVE mark in a call. The stream takes the stage and pops out into its
+  own window or full screen.
 
 - Files in messages can be downloaded: a file card with a download button, and a button over
   pictures and GIFs on hover. Downloads go to the Windows Downloads folder with their progress
@@ -58,6 +61,7 @@ All notable changes to Chigocord are listed here. The format follows
 ### Fixed
 
 - The message box ran 24 points past the chat's right edge.
+- Your stream's preview could stay empty: nothing asked for it until it was already showing.
 
 ## [0.2.2] - 2026-12-11
 
