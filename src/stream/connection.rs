@@ -50,7 +50,7 @@ pub struct Video {
     pub bitrate: u32,
 }
 
-mod op {
+pub(crate) mod op {
     pub const IDENTIFY: u8 = 0;
     pub const SELECT_PROTOCOL: u8 = 1;
     pub const READY: u8 = 2;
@@ -61,6 +61,7 @@ mod op {
     pub const CLIENTS_CONNECT: u8 = 11;
     pub const VIDEO: u8 = 12;
     pub const CLIENT_DISCONNECT: u8 = 13;
+    pub const MEDIA_SINK_WANTS: u8 = 15;
     pub const DAVE_PREPARE_TRANSITION: u8 = 21;
     pub const DAVE_EXECUTE_TRANSITION: u8 = 22;
     pub const DAVE_TRANSITION_READY: u8 = 23;
@@ -74,7 +75,7 @@ mod op {
     pub const MLS_INVALID_COMMIT_WELCOME: u8 = 31;
 }
 
-enum Incoming {
+pub(crate) enum Incoming {
     Json(u8, Value),
     Binary(u8, Vec<u8>),
 }
@@ -82,13 +83,13 @@ enum Incoming {
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The voice websocket, version 8: the server numbers its messages and heartbeats acknowledge them.
-struct Socket {
-    ws: Ws,
-    seq: i64,
+pub(crate) struct Socket {
+    pub(crate) ws: Ws,
+    pub(crate) seq: i64,
 }
 
 impl Socket {
-    async fn send(&mut self, op: u8, d: Value) -> anyhow::Result<()> {
+    pub(crate) async fn send(&mut self, op: u8, d: Value) -> anyhow::Result<()> {
         self.ws.send(WsMessage::text(json!({ "op": op, "d": d }).to_string())).await?;
         Ok(())
     }
@@ -102,7 +103,7 @@ impl Socket {
         Ok(())
     }
 
-    async fn next(&mut self) -> anyhow::Result<Option<Incoming>> {
+    pub(crate) async fn next(&mut self) -> anyhow::Result<Option<Incoming>> {
         let message = self.ws.next().await.ok_or_else(|| anyhow!("The stream server closed the connection."))??;
         self.parse(message)
     }
@@ -140,12 +141,12 @@ fn closed(code: u16) -> String {
     }
 }
 
-fn id_of(value: &Value) -> Option<u64> {
+pub(crate) fn id_of(value: &Value) -> Option<u64> {
     value.as_str().and_then(|s| s.parse().ok()).or_else(|| value.as_u64())
 }
 
 /// A random version 4 UUID, as the clients send for `rtc_connection_id`.
-fn uuid() -> String {
+pub(crate) fn uuid() -> String {
     let mut bytes: [u8; 16] = rand::random();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -154,7 +155,7 @@ fn uuid() -> String {
 }
 
 /// Discord's IP discovery: the voice server answers with the address and port it sees.
-async fn discover(udp: &UdpSocket, ssrc: u32) -> anyhow::Result<(String, u16)> {
+pub(crate) async fn discover(udp: &UdpSocket, ssrc: u32) -> anyhow::Result<(String, u16)> {
     let mut request = [0u8; 74];
     request[0..2].copy_from_slice(&1u16.to_be_bytes());
     request[2..4].copy_from_slice(&70u16.to_be_bytes());
@@ -179,18 +180,19 @@ async fn discover(udp: &UdpSocket, ssrc: u32) -> anyhow::Result<(String, u16)> {
 /// steps follow libdave's reference session manager: a commit or welcome is processed, its
 /// transition prepared and announced ready (op 23), and the new key used once Discord executes
 /// the transition (op 22).
-struct Dave {
+pub(crate) struct Dave {
     session: Option<davey::DaveSession>,
     version: u16,
     user: u64,
     channel: u64,
     /// Protocol versions of transitions prepared but not executed yet.
     pending: HashMap<u16, u16>,
-    users: HashSet<u64>,
+    /// The people in the stream's call, the only ones a commit may add to the group.
+    pub(crate) users: HashSet<u64>,
 }
 
 impl Dave {
-    async fn start(socket: &mut Socket, version: u16, user: u64, channel: u64) -> anyhow::Result<Self> {
+    pub(crate) async fn start(socket: &mut Socket, version: u16, user: u64, channel: u64) -> anyhow::Result<Self> {
         let mut dave = Self { session: None, version, user, channel, pending: HashMap::new(), users: HashSet::new() };
         dave.reinit(socket).await?;
         Ok(dave)
@@ -263,7 +265,7 @@ impl Dave {
 
     /// Handles one signalling message; `true` when someone new may be watching or the key
     /// changed, so a keyframe should go out.
-    async fn handle(&mut self, socket: &mut Socket, message: Incoming) -> anyhow::Result<bool> {
+    pub(crate) async fn handle(&mut self, socket: &mut Socket, message: Incoming) -> anyhow::Result<bool> {
         match message {
             Incoming::Json(op::CLIENTS_CONNECT, d) => {
                 let joined: Vec<u64> = d["user_ids"].as_array().into_iter().flatten().filter_map(id_of).collect();
@@ -337,6 +339,16 @@ impl Dave {
             _ => {}
         }
         Ok(false)
+    }
+
+    /// A frame from `user` as it was before end-to-end encryption; in the clear when the call
+    /// does not use DAVE. `None` while there is no key for them yet or the frame does not open.
+    pub(crate) fn decrypt(&mut self, user: u64, media: davey::MediaType, frame: &[u8]) -> Option<Vec<u8>> {
+        if self.version == 0 {
+            return Some(frame.to_vec());
+        }
+        let session = self.session.as_mut()?;
+        session.decrypt(user, media, frame).ok()
     }
 
     /// Whether frames go out end-to-end encrypted now.

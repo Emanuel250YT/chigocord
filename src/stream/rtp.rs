@@ -288,6 +288,11 @@ impl Packetizer {
         self.seal(packet, HEADER)
     }
 
+    /// An RTCP packet sealed for the server: its 8-byte header authenticated, the rest encrypted.
+    pub fn rtcp(&mut self, packet: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+        self.seal(packet, 8)
+    }
+
     /// Encrypts everything after the first `clear` bytes in place and appends the tag and the
     /// 4-byte nonce counter.
     fn seal(&mut self, mut packet: Vec<u8>, clear: usize) -> anyhow::Result<Vec<u8>> {

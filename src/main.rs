@@ -130,6 +130,18 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // `--probe-stream <file.h264> [seconds] [--all-screens] [--encoder nvidia|amd|intel|software]`
+    if let Some(i) = args.iter().position(|a| a == "--probe-watch") {
+        let path = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("watch.png"));
+        let seconds = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(3);
+        match stream::probe_watch(&path, seconds, stream::encoder::Choice::Automatic) {
+            Ok(report) => println!("watch probe ok: {report}"),
+            Err(error) => {
+                eprintln!("watch probe failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--probe-stream") {
         let path = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("probe.h264"));
         let seconds = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(5);
@@ -185,6 +197,8 @@ fn main() -> eframe::Result {
         "--demo-soundboard",
         "--demo-voice-reactions",
         "--demo-stream-window",
+        "--demo-watch",
+        "--demo-watch-window",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -290,7 +304,16 @@ fn main() -> eframe::Result {
                         let monitors = ui::share::Picker::demo().monitors;
                         app.go_live(monitors, stream::Quality::P1080Smooth);
                         app.open_call_view();
-                        app.stream_window = Some(false);
+                        app.stream_window = Some((app::StreamSource::Own, false));
+                    }
+                    Some("--demo-watch") => {
+                        app.open_call_view();
+                        demo::watch(&mut app);
+                    }
+                    Some("--demo-watch-window") => {
+                        app.open_call_view();
+                        demo::watch(&mut app);
+                        app.stream_window = Some((app::StreamSource::Watched, false));
                     }
                     Some("--demo-voice-reactions") => {
                         app.open_call_view();

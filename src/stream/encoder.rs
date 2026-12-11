@@ -53,7 +53,7 @@ pub struct Available {
     pub name: String,
 }
 
-fn start_media_foundation() -> anyhow::Result<()> {
+pub(crate) fn start_media_foundation() -> anyhow::Result<()> {
     unsafe {
         // Already initialized on this thread is fine.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

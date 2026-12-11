@@ -60,6 +60,8 @@ pub enum Control {
     Devices,
     /// A soundboard sound to play over the call: stereo at `audio::RATE`.
     Sound(Vec<f32>),
+    /// A piece of the sound of `user`'s stream, being watched: stereo at `audio::RATE`.
+    StreamSound { user: Id, stereo: Vec<f32> },
     Leave,
 }
 
@@ -165,6 +167,13 @@ impl Link {
     pub fn play_sound(&self, stereo: Vec<f32>) {
         if let Some(call) = &self.call {
             let _ = call.send(Control::Sound(stereo));
+        }
+    }
+
+    /// Plays the next piece of the sound of `user`'s stream (stereo at `audio::RATE`).
+    pub fn stream_sound(&self, user: Id, stereo: Vec<f32>) {
+        if let Some(call) = &self.call {
+            let _ = call.send(Control::StreamSound { user, stereo });
         }
     }
 
@@ -333,6 +342,8 @@ async fn run(
 
     let (signal_tx, mut signals) = unbounded_channel();
     let mut devices = audio::open(mic.clone(), speaker.clone(), controls.clone(), signal_tx.clone());
+    // A watched stream's sound, from 48 kHz to the speakers' rate.
+    let mut stream_rate: Option<(u32, Resampler)> = None;
     let track = driver.play_only_input(RawAdapter::new(MicSource::new(mic.clone()), audio::RATE, 2).into());
     let _ = track.add_event(DriverEvent::Track(TrackEvent::Error), InputFailed(events.clone()));
     // Nothing is sent until the voice gate opens.
@@ -359,6 +370,24 @@ async fn run(
                 Some(Control::Sound(stereo)) => {
                     if !controls.deafened.load(Ordering::Relaxed) {
                         speaker.mix(&crate::soundboard::to_rate(&stereo, audio::RATE, speaker.rate()));
+                    }
+                }
+                Some(Control::StreamSound { user, mut stereo }) => {
+                    if !controls.deafened.load(Ordering::Relaxed) {
+                        // At the streamer's volume, as set in their menu.
+                        let volume = controls.volume(user.0);
+                        if volume != 1.0 {
+                            stereo.iter_mut().for_each(|sample| *sample *= volume);
+                        }
+                        let rate = speaker.rate();
+                        if stream_rate.as_ref().is_none_or(|(r, _)| *r != rate) {
+                            stream_rate = Some((rate, Resampler::new(audio::RATE, rate, 2)));
+                        }
+                        let mut out = Vec::with_capacity(stereo.len() + 16);
+                        if let Some((_, resampler)) = stream_rate.as_mut() {
+                            resampler.process(&stereo, &mut out);
+                        }
+                        speaker.queue_stream(&out);
                     }
                 }
                 Some(Control::Devices) => {

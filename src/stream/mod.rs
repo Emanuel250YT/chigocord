@@ -5,9 +5,12 @@
 
 pub mod capture;
 mod connection;
+mod decoder;
 pub mod encoder;
 mod rate;
+mod receive;
 mod rtp;
+pub mod watch;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +25,7 @@ use crate::stream::capture::{Capturer, Monitor};
 use crate::stream::connection::{Frame, Target, Video};
 use crate::stream::encoder::{Choice, Encoder};
 use crate::stream::rtp::{NAL_IDR, NAL_PPS, NAL_SPS, annex_b, nal_type, nal_units};
+use crate::stream::watch::WatchEvent;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
@@ -90,7 +94,7 @@ pub struct Request {
 pub struct Preview {
     frame: Mutex<Option<Arc<PreviewFrame>>>,
     /// How wide (pixels) the app draws it, and when it last said so.
-    asked: Mutex<Option<(u32, Instant)>>,
+    asked: Mutex<Option<Asked>>,
 }
 
 #[derive(Clone)]
@@ -129,12 +133,14 @@ impl Preview {
 
     /// The app draws the preview `width` pixels wide this frame (the widest place wins).
     pub fn want(&self, width: u32) {
+        let now = Instant::now();
         if let Ok(mut asked) = self.asked.lock() {
-            let width = match *asked {
-                Some((before, at)) if at.elapsed() < Duration::from_millis(100) => before.max(width),
-                _ => width,
-            };
-            *asked = Some((width, Instant::now()));
+            *asked = Some(match *asked {
+                Some(before) if now.duration_since(before.window) < ASK_WINDOW => Asked { widest: before.widest.max(width), at: now, ..before },
+                // A new window: the last one's widest still counts until this one ends.
+                Some(before) if now.duration_since(before.window) < ASK_WINDOW * 2 => Asked { widest: width, before: before.widest, window: now, at: now },
+                _ => Asked { widest: width, before: 0, window: now, at: now },
+            });
         }
     }
 
@@ -146,10 +152,16 @@ impl Preview {
         }
     }
 
+    /// How wide (pixels) to make pictures, within what is ever made; `None` once nothing has
+    /// drawn one for a second.
+    pub fn wanted_width(&self) -> Option<u32> {
+        self.wanted().map(|width| width.clamp(PREVIEW_NARROWEST, PREVIEW_WIDEST))
+    }
+
     /// How wide to make previews; `None` once nothing has drawn one for a second.
     fn wanted(&self) -> Option<u32> {
-        let asked = *self.asked.lock().ok()?;
-        asked.filter(|(_, at)| at.elapsed() < Duration::from_secs(1)).map(|(width, _)| width)
+        let asked = (*self.asked.lock().ok()?)?;
+        (asked.at.elapsed() < Duration::from_secs(1)).then_some(asked.widest.max(asked.before))
     }
 
     /// Lets go of the last picture (nothing shows it any more).
@@ -160,6 +172,18 @@ impl Preview {
             *frame = Some(Arc::new(PreviewFrame { serial: old.serial, width: 0, height: 0, rgba: Vec::new() }));
         }
     }
+}
+
+/// Views ask for pictures every frame; the widest ask of a window this long counts.
+const ASK_WINDOW: Duration = Duration::from_millis(100);
+
+/// The asks for pictures: the widest of the current window and of the one before.
+#[derive(Clone, Copy)]
+struct Asked {
+    widest: u32,
+    before: u32,
+    window: Instant,
+    at: Instant,
 }
 
 /// The narrowest and widest previews made.
@@ -218,14 +242,17 @@ pub enum StreamEvent {
     Ended(Option<String>),
 }
 
-/// The account's own stream details from the main gateway, and the stream task's own reports.
-#[derive(Debug)]
+/// Stream details from the main gateway (the account's own stream and the one it watches), and
+/// the stream tasks' own reports.
+#[derive(Clone, Debug)]
 pub enum Update {
     Created { key: String, server_id: String },
     Server { key: String, endpoint: String, token: String },
     Deleted { key: String, reason: Option<String> },
     /// The stream task stopped by itself (`generation` tells which run).
     Failed { generation: u64, reason: Option<String> },
+    /// The watching task stopped by itself.
+    WatchFailed { generation: u64, reason: Option<String> },
 }
 
 /// Discord's name for a stream: where it is and whose.
@@ -403,6 +430,136 @@ impl Link {
             // Asked to stop: nothing to report.
             if current.load(Ordering::SeqCst) == generation {
                 report(Update::Failed { generation, reason: Some(reason.unwrap_or_else(|| "The stream stopped.".into())) });
+            }
+        });
+    }
+}
+
+struct Watching {
+    key: String,
+    /// The call the stream is in: leaving it ends watching.
+    channel: Id,
+    streamer: Id,
+    me: Id,
+    session_id: String,
+    preview: Arc<Preview>,
+    server_id: Option<String>,
+    server: Option<(String, String)>,
+    stop: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// Joins the main gateway's side of watching someone's stream with the viewer connection. One
+/// stream is watched at a time. Lives in the session task.
+pub struct Watcher {
+    watching: Option<Watching>,
+    generation: Arc<AtomicU64>,
+    events: UnboundedSender<WatchEvent>,
+    report: Arc<dyn Fn(Update) + Send + Sync>,
+    /// Where the stream's sound goes: the streamer and a piece of stereo at 48 kHz.
+    sound: Arc<dyn Fn(Id, Vec<f32>) + Send + Sync>,
+}
+
+impl Watcher {
+    pub fn new(
+        events: UnboundedSender<WatchEvent>,
+        report: impl Fn(Update) + Send + Sync + 'static,
+        sound: impl Fn(Id, Vec<f32>) + Send + Sync + 'static,
+    ) -> Self {
+        Self { watching: None, generation: Arc::default(), events, report: Arc::new(report), sound: Arc::new(sound) }
+    }
+
+    /// Asks Discord to watch `streamer`'s stream in the call in `channel`; pictures go to
+    /// `preview`.
+    pub fn start(&mut self, guild: Option<Id>, channel: Id, streamer: Id, me: Id, session_id: String, preview: Arc<Preview>) -> Vec<GatewayCommand> {
+        let mut commands: Vec<GatewayCommand> = self.end(None, true).into_iter().collect();
+        let key = key(guild, channel, streamer);
+        self.watching = Some(Watching { key: key.clone(), channel, streamer, me, session_id, preview, server_id: None, server: None, stop: None });
+        commands.push(GatewayCommand::StreamWatch { key });
+        commands
+    }
+
+    pub fn stop(&mut self) -> Option<GatewayCommand> {
+        self.end(None, true)
+    }
+
+    /// The call of the stream being watched.
+    pub fn channel(&self) -> Option<Id> {
+        self.watching.as_ref().map(|w| w.channel)
+    }
+
+    fn end(&mut self, reason: Option<String>, tell: bool) -> Option<GatewayCommand> {
+        let watching = self.watching.take()?;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(stop) = watching.stop {
+            stop.notify_one();
+        }
+        let _ = self.events.send(WatchEvent::Ended(reason));
+        tell.then_some(GatewayCommand::StreamDelete { key: watching.key })
+    }
+
+    pub fn update(&mut self, update: Update) -> Option<GatewayCommand> {
+        let watching = self.watching.as_mut()?;
+        match update {
+            Update::Created { key, server_id } if key == watching.key && watching.server_id.as_ref() != Some(&server_id) => {
+                watching.server_id = Some(server_id);
+                self.launch();
+            }
+            Update::Server { key, endpoint, token } if key == watching.key => {
+                let same = watching.server.as_ref() == Some(&(endpoint.clone(), token.clone()));
+                if !(same && watching.stop.is_some()) {
+                    watching.server = Some((endpoint, token));
+                    self.launch();
+                }
+            }
+            Update::Deleted { key, reason } if key == watching.key => {
+                let reason = match reason.as_deref() {
+                    None | Some("user_requested") => "The stream ended.".to_owned(),
+                    Some(other) => reason_text(other),
+                };
+                return self.end(Some(reason), false);
+            }
+            Update::WatchFailed { generation, reason } if generation == self.generation.load(Ordering::SeqCst) => {
+                return self.end(reason, true);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Connects (again, when Discord moved the stream) once the server id and address are known.
+    fn launch(&mut self) {
+        let Some(watching) = self.watching.as_mut() else { return };
+        let (Some(server_id), Some((endpoint, token))) = (watching.server_id.clone(), watching.server.clone()) else { return };
+        if let Some(stop) = watching.stop.take() {
+            stop.notify_one();
+        }
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let target = Target { endpoint, token, server_id, session_id: watching.session_id.clone(), me: watching.me };
+        let stop = Arc::new(tokio::sync::Notify::new());
+        watching.stop = Some(stop.clone());
+        let (streamer, preview) = (watching.streamer, watching.preview.clone());
+        let (events, report, current, sound) = (self.events.clone(), self.report.clone(), self.generation.clone(), self.sound.clone());
+        tokio::spawn(async move {
+            let forward = {
+                let current = current.clone();
+                move |event| {
+                    if current.load(Ordering::SeqCst) == generation {
+                        let _ = events.send(event);
+                    }
+                }
+            };
+            let sound = move |stereo| sound(streamer, stereo);
+            let result = watch::run(target, streamer, preview, stop, forward, sound).await;
+            // Asked to stop: nothing to report.
+            if current.load(Ordering::SeqCst) == generation {
+                let reason = match result {
+                    Err(error) => {
+                        crate::cache::debug_log(&format!("watch: {error:#}"));
+                        error.to_string()
+                    }
+                    Ok(()) => "The stream stopped.".into(),
+                };
+                report(Update::WatchFailed { generation, reason: Some(reason) });
             }
         });
     }
@@ -627,6 +784,81 @@ pub fn probe_screen(path: &std::path::Path, area: Option<[u32; 4]>) -> anyhow::R
 
 /// `--probe-stream`: captures and encodes for a while exactly as a stream does (the same thread,
 /// the same RTP packets), writes the H.264 to a file and reports what was used. Nothing is sent.
+/// `--probe-watch`: the whole way a stream travels, without Discord. The main screen is captured
+/// and encoded as for a stream, packetized and encrypted as it goes out, the packets shuffled a
+/// little as a network does, then opened, put back into frames and decoded as a viewer does.
+/// Saves the last decoded picture to `png`.
+pub fn probe_watch(png: &std::path::Path, seconds: u64, choice: Choice) -> anyhow::Result<String> {
+    let monitors: Vec<Monitor> = capture::monitors().into_iter().take(1).collect();
+    let request = Request { monitors, quality: Quality::P720, encoder: choice, preview: Arc::default() };
+    let (frames_tx, mut frames) = tokio::sync::mpsc::channel(3);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (stop, failure, keyframe, loss) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(0)));
+    let thread = {
+        let (keyframe, loss, stop, failure) = (keyframe.clone(), loss.clone(), stop.clone(), failure.clone());
+        std::thread::spawn(move || produce(request, frames_tx, keyframe, loss, stop, failure, started_tx))
+    };
+    let started = started_rx.blocking_recv()?.map_err(anyhow::Error::msg)?;
+    let key: [u8; 32] = rand::random();
+    let mut packetizer = rtp::Packetizer::new(1, rtp::Cipher::new(rtp::Cipher::MODES[0], &key)?);
+    let cipher = rtp::Cipher::new(rtp::Cipher::MODES[0], &key)?;
+    let mut depacketizer = receive::Depacketizer::default();
+    let mut decoder = decoder::Decoder::new()?;
+    let (mut sent, mut rebuilt, mut identical, mut pictures, mut decode_time) = (0usize, 0usize, 0usize, 0usize, Duration::ZERO);
+    let mut originals = std::collections::VecDeque::new();
+    let mut last = None;
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(seconds) {
+        let Some(frame) = frames.blocking_recv() else { break };
+        sent += 1;
+        originals.push_back((frame.timestamp, frame.data.clone()));
+        let mut packets = packetizer.packets(&frame.data, &frame.spans, frame.timestamp)?;
+        // Every third frame, two packets swap places.
+        if sent % 3 == 0 && packets.len() >= 2 {
+            packets.swap(0, 1);
+        }
+        for packet in packets {
+            let plain = receive::clear_len(&packet).and_then(|clear| cipher.open(&packet, clear)).ok_or_else(|| anyhow::anyhow!("a packet did not open"))?;
+            let parsed = receive::parse(&plain).ok_or_else(|| anyhow::anyhow!("a packet did not parse"))?;
+            for assembled in depacketizer.push(&parsed) {
+                rebuilt += 1;
+                while let Some((timestamp, data)) = originals.pop_front() {
+                    if timestamp == assembled.timestamp {
+                        identical += usize::from(data == assembled.data);
+                        break;
+                    }
+                }
+                let at = Instant::now();
+                let decoded = decoder.decode(&assembled.data, i64::from(assembled.timestamp) * 1_000 / 9)?;
+                decode_time += at.elapsed();
+                pictures += decoded.len();
+                if let Some(picture) = decoded.into_iter().last() {
+                    last = Some(picture);
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    drop(frames);
+    let _ = thread.join();
+    if let Some(error) = failure.lock().ok().and_then(|f| f.clone()) {
+        anyhow::bail!(error);
+    }
+    let picture = last.ok_or_else(|| anyhow::anyhow!("no picture was decoded"))?;
+    let (w, h, rgba) = thumbnail(&picture.nv12, picture.width, picture.height, picture.width);
+    image::save_buffer(png, &rgba, w, h, image::ColorType::Rgba8)?;
+    Ok(format!(
+        "encoder=\"{}\" sent {}x{}: frames={sent} rebuilt={rebuilt} identical={identical} lost={} decoded pictures={pictures} at {}x{} decode {:.1} ms/frame",
+        started.name,
+        started.width,
+        started.height,
+        depacketizer.lost_frames,
+        picture.width,
+        picture.height,
+        decode_time.as_secs_f64() * 1000.0 / rebuilt.max(1) as f64,
+    ))
+}
+
 pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Quality, choice: Choice) -> anyhow::Result<String> {
     use std::io::Write;
     let monitors = capture::monitors();
@@ -704,6 +936,53 @@ mod tests {
     use crate::discord::model::Id;
     use crate::stream::*;
 
+    /// `cargo test watched_pictures -- --ignored` (needs Media Foundation's H.264 encoder and
+    /// decoder, so not in CI): a picture with sharp detail survives the way a watched stream
+    /// travels (encode, packetize, encrypt, shuffle, open, rebuild, decode) close to the original.
+    #[test]
+    #[ignore]
+    fn watched_pictures_match_what_was_sent() {
+        let (width, height) = (640u32, 360u32);
+        // Bars, a gradient and one-pixel lines: what small text on a screen looks like.
+        let mut nv12 = vec![0u8; capture::nv12_len(width, height)];
+        for y in 0..height {
+            for x in 0..width {
+                let luma = if y < 120 { (x * 255 / width) as u8 } else if y < 240 { if (x / 80) % 2 == 0 { 235 } else { 16 } } else if x % 4 == 0 { 235 } else { 60 };
+                nv12[(y * width + x) as usize] = luma;
+            }
+        }
+        nv12[(width * height) as usize..].fill(128);
+        let mut encoder = encoder::Encoder::new(Choice::Automatic, encoder::Settings { width, height, fps: 30, bitrate: 4_000_000 }).unwrap();
+        let mut sets = ParameterSets::default();
+        if let Some(header) = encoder.sequence_header() {
+            sets.learn(&header);
+        }
+        let key = [7u8; 32];
+        let mut packetizer = rtp::Packetizer::new(1, rtp::Cipher::new(rtp::Cipher::MODES[1], &key).unwrap());
+        let cipher = rtp::Cipher::new(rtp::Cipher::MODES[1], &key).unwrap();
+        let mut depacketizer = receive::Depacketizer::default();
+        let mut decoder = decoder::Decoder::new().unwrap();
+        let mut last = None;
+        for n in 0..20i64 {
+            for encoded in encoder.encode(&nv12, n == 0, n * 333_333).unwrap() {
+                let (frame, spans) = rtp::prepare(&sets.complete(encoded.data));
+                let mut packets = packetizer.packets(&frame, &spans, (n * 3000) as u32).unwrap();
+                packets.reverse();
+                for packet in packets {
+                    let plain = cipher.open(&packet, receive::clear_len(&packet).unwrap()).unwrap();
+                    for assembled in depacketizer.push(&receive::parse(&plain).unwrap()) {
+                        assert_eq!(assembled.data, frame);
+                        last = decoder.decode(&assembled.data, n * 333_333).unwrap().pop().or(last);
+                    }
+                }
+            }
+        }
+        let picture = last.expect("a decoded picture");
+        assert_eq!((picture.width, picture.height), (width, height));
+        let error: f64 = picture.nv12[..(width * height) as usize].iter().zip(&nv12).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / f64::from(width * height);
+        assert!(error < 6.0, "mean luma error {error}");
+    }
+
     #[test]
     fn stream_keys_name_the_place_and_the_person() {
         assert_eq!(key(Some(Id(1)), Id(2), Id(3)), "guild:1:2:3");
@@ -720,6 +999,23 @@ mod tests {
         assert_eq!(nal_units(&fixed), vec![&[0x67, 1][..], &[0x68, 2][..], &[0x65, 4][..]]);
         let delta = annex_b([&[0x41u8, 5][..]]);
         assert_eq!(sets.complete(delta.clone()), delta);
+    }
+
+    #[test]
+    fn previews_follow_the_widest_view_and_shrink_when_it_goes() {
+        let preview = Preview::default();
+        assert_eq!(preview.wanted_width(), None);
+        preview.want(1);
+        preview.want(1280);
+        assert_eq!(preview.wanted_width(), Some(1280));
+        // The big view is gone; only the small asks remain, for two windows.
+        std::thread::sleep(ASK_WINDOW + Duration::from_millis(10));
+        preview.want(1);
+        assert_eq!(preview.wanted_width(), Some(1280));
+        std::thread::sleep(ASK_WINDOW + Duration::from_millis(10));
+        preview.want(1);
+        assert_eq!(preview.wanted_width(), Some(PREVIEW_NARROWEST));
+        assert_eq!(preview.interval(), Duration::from_millis(100));
     }
 
     #[test]

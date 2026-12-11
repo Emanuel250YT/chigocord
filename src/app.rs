@@ -86,6 +86,25 @@ pub struct Viewer {
     pub link: String,
 }
 
+/// Which stream a view shows: the account's own or the one it watches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamSource {
+    Own,
+    Watched,
+}
+
+/// Someone's stream being watched.
+pub struct Watching {
+    pub user: Id,
+    /// Connected to the stream's server.
+    pub connected: bool,
+    /// The stream's size, once the first picture came.
+    pub size: Option<(u32, u32)>,
+    /// Pictures from the decoder, as big as they are drawn.
+    pub preview: Arc<stream::Preview>,
+    texture: Option<(u64, egui::TextureHandle)>,
+}
+
 /// The account's own Go Live stream.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Streaming {
@@ -203,8 +222,10 @@ pub struct App {
     pub flashing: bool,
     /// The incoming call shown in its own window this frame.
     pub call_window: Option<Id>,
-    /// The stream shown in a window of its own (`Some(true)`: asked to open full screen).
-    pub stream_window: Option<bool>,
+    /// The stream shown in a window of its own, and whether it was asked to open full screen.
+    pub stream_window: Option<(StreamSource, bool)>,
+    /// Someone's stream being watched.
+    pub watching: Option<Watching>,
     /// The incoming-call window was moved to its corner.
     pub call_window_placed: bool,
     /// `--demo-call-window`: the demo shows the incoming-call window too (still silent).
@@ -364,6 +385,7 @@ impl App {
             call_window: None,
             call_window_placed: false,
             stream_window: None,
+            watching: None,
             demo_call_window: false,
             call_window_inline: false,
             muted: false,
@@ -607,6 +629,86 @@ impl App {
             Event::FilesPicked { channel, files } => self.attach(channel, files),
             Event::Voice(event) => self.voice(event),
             Event::Stream(event) => self.stream(event),
+            Event::Watch(event) => self.watch_event(event),
+        }
+    }
+
+    /// Starts watching `user`'s stream in the call (one at a time).
+    pub fn watch(&mut self, user: Id) {
+        let preview = Arc::new(stream::Preview::default());
+        self.watching = Some(Watching { user, connected: false, size: None, preview: preview.clone(), texture: None });
+        if self.demo {
+            crate::demo::watched_picture(&preview);
+            if let Some(watching) = &mut self.watching {
+                watching.connected = true;
+                watching.size = Some((1920, 1080));
+            }
+            return;
+        }
+        self.send(Command::WatchStream { streamer: user, preview });
+    }
+
+    pub fn stop_watching(&mut self) {
+        if self.watching.take().is_some() && !self.demo {
+            self.send(Command::StopWatching);
+        }
+        if self.stream_window.is_some_and(|(source, _)| source == StreamSource::Watched) {
+            self.stream_window = None;
+        }
+    }
+
+    fn watch_event(&mut self, event: stream::watch::WatchEvent) {
+        use stream::watch::WatchEvent;
+        match event {
+            WatchEvent::Connected => {
+                if let Some(watching) = &mut self.watching {
+                    watching.connected = true;
+                }
+            }
+            WatchEvent::Showing { width, height } => {
+                if let Some(watching) = &mut self.watching {
+                    watching.size = Some((width, height));
+                }
+            }
+            WatchEvent::Ended(reason) => {
+                // Ending one stream to watch another reports the first one's end: keep the new one.
+                if self.watching.as_ref().is_some_and(|w| w.connected || reason.is_some()) {
+                    self.watching = None;
+                    if self.stream_window.is_some_and(|(source, _)| source == StreamSource::Watched) {
+                        self.stream_window = None;
+                    }
+                }
+                if let Some(reason) = reason {
+                    self.notify(reason);
+                }
+            }
+        }
+    }
+
+    /// The watched stream's newest picture on the GPU.
+    pub fn watched_frame(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let watching = self.watching.as_mut()?;
+        let texture = refresh_texture(ctx, &watching.preview, &mut watching.texture, "watched-stream");
+        if !self.demo {
+            ctx.request_repaint_after(watching.preview.interval());
+        }
+        texture
+    }
+
+    /// A view draws `source`'s pictures `width` points wide: pictures are made that big.
+    pub fn want_pictures(&self, ctx: &egui::Context, source: StreamSource, width: f32) {
+        let pixels = (width * ctx.pixels_per_point()).round() as u32;
+        match source {
+            StreamSource::Own => {
+                if let Some(streaming) = &self.streaming {
+                    streaming.preview.want(pixels);
+                }
+            }
+            StreamSource::Watched => {
+                if let Some(watching) = &self.watching {
+                    watching.preview.want(pixels);
+                }
+            }
         }
     }
 
@@ -668,36 +770,11 @@ impl App {
             self.preview_texture = None;
             return None;
         };
-        let seen = self.preview_texture.as_ref().map_or(0, |(serial, _)| *serial);
-        if let Some(frame) = streaming.preview.newer_than(seen) {
-            if frame.width == 0 {
-                // Nothing showed it for a while: the capture let go of it.
-                self.preview_texture = None;
-                return None;
-            }
-            let image = egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
-            match &mut self.preview_texture {
-                Some((serial, texture)) => {
-                    texture.set(image, egui::TextureOptions::LINEAR);
-                    *serial = frame.serial;
-                }
-                None => {
-                    let texture = ctx.load_texture("stream-preview", image, egui::TextureOptions::LINEAR);
-                    self.preview_texture = Some((frame.serial, texture));
-                }
-            }
-        }
+        let texture = refresh_texture(ctx, &streaming.preview, &mut self.preview_texture, "stream-preview");
         if !self.demo {
             ctx.request_repaint_after(streaming.preview.interval());
         }
-        self.preview_texture.as_ref().map(|(_, texture)| texture.clone())
-    }
-
-    /// The stream preview is drawn `width` points wide on screen now: previews follow that size.
-    pub fn want_preview(&self, ctx: &egui::Context, width: f32) {
-        if let Some(streaming) = &self.streaming {
-            streaming.preview.want((width * ctx.pixels_per_point()).round() as u32);
-        }
+        texture
     }
 
     pub fn stop_stream(&mut self) {
@@ -1629,4 +1706,27 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
         ctx.request_repaint();
     }
+}
+
+/// A stream's newest picture on the GPU, uploaded into `slot` when it changed. Asking keeps
+/// pictures coming (small ones at least; views ask for their drawn size with `want`), and a
+/// picture the stream let go of leaves the GPU too.
+fn refresh_texture(ctx: &egui::Context, preview: &stream::Preview, slot: &mut Option<(u64, egui::TextureHandle)>, name: &str) -> Option<egui::TextureHandle> {
+    preview.want(1);
+    let seen = slot.as_ref().map_or(0, |(serial, _)| *serial);
+    if let Some(frame) = preview.newer_than(seen) {
+        if frame.width == 0 {
+            *slot = None;
+            return None;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
+        match slot {
+            Some((serial, texture)) => {
+                texture.set(image, egui::TextureOptions::LINEAR);
+                *serial = frame.serial;
+            }
+            None => *slot = Some((frame.serial, ctx.load_texture(name, image, egui::TextureOptions::LINEAR))),
+        }
+    }
+    slot.as_ref().map(|(_, texture)| texture.clone())
 }

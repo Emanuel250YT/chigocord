@@ -219,13 +219,27 @@ pub struct Buffer {
     samples: Mutex<VecDeque<f32>>,
     /// Soundboard sounds, played over the voices (summed where they overlap).
     effects: Mutex<VecDeque<f32>>,
+    /// The sound of a watched stream, played over the voices as it arrives.
+    stream: Mutex<VecDeque<f32>>,
     channels: usize,
     rate: AtomicU32,
 }
 
 impl Buffer {
     pub fn new(channels: usize, rate: u32) -> Arc<Self> {
-        Arc::new(Self { samples: Mutex::new(VecDeque::new()), effects: Mutex::new(VecDeque::new()), channels, rate: AtomicU32::new(rate) })
+        Arc::new(Self { samples: Mutex::default(), effects: Mutex::default(), stream: Mutex::default(), channels, rate: AtomicU32::new(rate) })
+    }
+
+    /// Queues a watched stream's sound (interleaved, at `rate()`) after what of it waits. At
+    /// most a fifth of a second waits: older sound goes, so it stays in step with the picture.
+    pub fn queue_stream(&self, data: &[f32]) {
+        let mut stream = self.stream.lock().expect("audio buffer lock");
+        stream.extend(data);
+        let limit = self.rate() as usize * self.channels / 5;
+        if stream.len() > limit {
+            let extra = stream.len() - limit;
+            stream.drain(..extra - extra % self.channels);
+        }
     }
 
     /// Plays `data` (interleaved, at `rate()`) over whatever plays now, sounds already waiting
@@ -263,6 +277,7 @@ impl Buffer {
     fn clear(&self) {
         self.samples.lock().expect("audio buffer lock").clear();
         self.effects.lock().expect("audio buffer lock").clear();
+        self.stream.lock().expect("audio buffer lock").clear();
     }
 }
 
@@ -948,6 +963,7 @@ fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>
     // Wait for ~60 ms of audio after running dry, so playback does not crackle.
     let prime = (config.sample_rate as usize * 60 / 1000) * 2;
     let mut primed = false;
+    let mut stream_primed = false;
     let mut next_frame = move |out: &mut dyn FnMut(usize, f32)| {
         let mut samples = speaker.samples.lock().expect("audio buffer lock");
         if controls.deafened.load(Ordering::Relaxed) {
@@ -963,15 +979,36 @@ fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>
             (0.0, 0.0)
         };
         drop(samples);
+        // Sounds and a watched stream's sound over the voices, clipped softly once.
+        let (mut over_left, mut over_right) = (0.0, 0.0);
         let mut effects = speaker.effects.lock().expect("audio buffer lock");
         if controls.deafened.load(Ordering::Relaxed) {
             effects.clear();
         }
         if effects.len() >= 2 {
-            left = soft_clip(left + effects.pop_front().unwrap_or(0.0));
-            right = soft_clip(right + effects.pop_front().unwrap_or(0.0));
+            over_left += effects.pop_front().unwrap_or(0.0);
+            over_right += effects.pop_front().unwrap_or(0.0);
         }
         drop(effects);
+        let mut stream = speaker.stream.lock().expect("audio buffer lock");
+        if controls.deafened.load(Ordering::Relaxed) {
+            stream.clear();
+        }
+        // Like the voices: a little waits before playing, so network jitter does not crackle.
+        if !stream_primed && stream.len() >= prime {
+            stream_primed = true;
+        }
+        if stream_primed && stream.len() >= 2 {
+            over_left += stream.pop_front().unwrap_or(0.0);
+            over_right += stream.pop_front().unwrap_or(0.0);
+        } else {
+            stream_primed = false;
+        }
+        drop(stream);
+        if over_left != 0.0 || over_right != 0.0 {
+            left = soft_clip(left + over_left);
+            right = soft_clip(right + over_right);
+        }
         for c in 0..channels {
             let value = match (channels, c) {
                 (1, _) => (left + right) / 2.0,
@@ -1022,6 +1059,19 @@ mod tests {
     use std::io::Read;
 
     use crate::audio::*;
+
+    #[test]
+    fn a_watched_stream_never_falls_far_behind() {
+        let buffer = Buffer::new(2, 48_000);
+        // A second of sound arrives at once (the network held it back): only the newest fifth
+        // of a second stays, whole stereo frames.
+        let second: Vec<f32> = (0..96_000).map(|i| i as f32).collect();
+        buffer.queue_stream(&second);
+        let stream = buffer.stream.lock().unwrap();
+        assert_eq!(stream.len(), 48_000 * 2 / 5);
+        assert_eq!(stream.back(), Some(&95_999.0));
+        assert_eq!(*stream.front().unwrap() as usize % 2, 0);
+    }
 
     #[test]
     fn sounds_mix_over_each_other() {
