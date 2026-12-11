@@ -42,6 +42,10 @@ pub struct Settings {
     pub check_updates: bool,
     /// The interface's zoom (1.0 = 100%), one of `ui::zoom::LEVELS`.
     pub zoom: f32,
+    /// The GIF site the picker searches, by name.
+    pub gif_provider: String,
+    /// Image boards added in the settings, after the built-in sites.
+    pub gif_providers: Vec<crate::gifs::Provider>,
 }
 
 impl Settings {
@@ -80,6 +84,8 @@ impl Default for Settings {
             muted_users: BTreeSet::new(),
             check_updates: true,
             zoom: 1.0,
+            gif_provider: "KLIPY".to_owned(),
+            gif_providers: Vec::new(),
         }
     }
 }

@@ -147,9 +147,7 @@ pub fn picker(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let x = (picker.at.x - PICKER.x + 40.0).clamp(screen.left() + 8.0, screen.right() - PICKER.x - 8.0);
     let y = if picker.at.y + PICKER.y + 8.0 <= screen.bottom() { picker.at.y + 4.0 } else { (picker.at.y - PICKER.y - 34.0).max(screen.top() + 8.0) };
-    let guild = app.store.channel(picker.channel).and_then(|c| c.guild_id).and_then(|g| app.store.guild(g));
-    let custom: Vec<Emoji> = guild.map(|g| g.emojis.clone()).unwrap_or_default();
-    let guild_name = guild.map(|g| g.name.clone()).unwrap_or_default();
+    let here = app.store.channel(picker.channel).and_then(|c| c.guild_id);
     let search = picker.search.trim().to_lowercase();
     let mut chosen = None;
     let area = egui::Area::new(egui::Id::unique("emoji-picker")).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).show(ctx, |ui| {
@@ -166,36 +164,8 @@ pub fn picker(app: &mut App, ctx: &egui::Context) {
                 }
                 crate::ui::menus::text_box(&edit, &mut picker.search);
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(PICKER.y - 60.0).auto_shrink([false, false]).show(ui, |ui| {
-                    let custom: Vec<&Emoji> = custom.iter().filter(|e| search.is_empty() || e.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&search))).collect();
-                    if !custom.is_empty() {
-                        group_title(ui, &guild_name.to_uppercase());
-                        grid(ui, custom.len(), |ui, i, rect| {
-                            let emoji = custom[i];
-                            let response = cell(ui, rect, ("custom", emoji.id));
-                            if let Some(url) = crate::media::emoji(emoji) {
-                                crate::ui::paint_visible(ui, egui::Image::from_uri(url).show_loading_spinner(false), rect.shrink(7.0));
-                            }
-                            if response.on_hover_text(format!(":{}:", emoji.name.as_deref().unwrap_or_default())).clicked() {
-                                chosen = Some(emoji.clone());
-                            }
-                        });
-                    }
-                    for (group, list) in GROUPS {
-                        let list: Vec<&(&str, &str)> = list.iter().filter(|(_, name)| search.is_empty() || name.contains(&search)).collect();
-                        if list.is_empty() {
-                            continue;
-                        }
-                        group_title(ui, group);
-                        grid(ui, list.len(), |ui, i, rect| {
-                            let (glyph, name) = *list[i];
-                            let response = cell(ui, rect, ("unicode", glyph));
-                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), Color32::WHITE);
-                            if response.on_hover_text(format!(":{}:", name.replace(' ', "_"))).clicked() {
-                                chosen = Some(Emoji { id: None, name: Some(glyph.to_owned()), animated: false });
-                            }
-                        });
-                    }
+                ui.allocate_ui(vec2(ui.available_width(), PICKER.y - 60.0), |ui| {
+                    chosen = emoji_grid(ui, &app.store, here, &search, "reaction");
                 });
             });
     });
@@ -213,6 +183,62 @@ pub fn picker(app: &mut App, ctx: &egui::Context) {
     } else {
         app.emoji_picker = Some(picker);
     }
+}
+
+/// Every emoji someone can pick: each server's own (this server's first; other servers' and
+/// animated ones need Nitro, and are shown dimmed without it), then the common ones by group.
+/// Returns the one clicked. `salt` keeps the cells of two pickers apart.
+pub fn emoji_grid(ui: &mut Ui, store: &crate::state::Store, here: Option<Id>, search: &str, salt: &str) -> Option<Emoji> {
+    let nitro = store.has_nitro();
+    let matches = |name: Option<&str>| search.is_empty() || name.is_some_and(|n| n.to_lowercase().contains(search));
+    let guilds = store.guilds.iter().filter(|g| Some(g.id) == here).chain(store.guilds.iter().filter(|g| Some(g.id) != here));
+    let custom: Vec<(&str, Vec<(&Emoji, bool)>)> = guilds
+        .map(|guild| {
+            let is_here = Some(guild.id) == here;
+            let emojis = guild.emojis.iter().filter(|e| matches(e.name.as_deref())).map(|e| (e, nitro || (is_here && !e.animated))).collect::<Vec<_>>();
+            (guild.name.as_str(), emojis)
+        })
+        .filter(|(_, emojis)| !emojis.is_empty())
+        .collect();
+    let mut chosen = None;
+    egui::ScrollArea::vertical().id_salt(("emoji-grid", salt)).auto_shrink([false, false]).show(ui, |ui| {
+        for (guild, emojis) in &custom {
+            group_title(ui, &guild.to_uppercase());
+            grid(ui, emojis.len(), |ui, i, rect| {
+                let (emoji, usable) = emojis[i];
+                let response = cell(ui, rect, (salt, "custom", emoji.id), usable);
+                if let Some(url) = crate::media::emoji(emoji) {
+                    let tint = if usable { Color32::WHITE } else { Color32::from_white_alpha(70) };
+                    crate::ui::paint_visible(ui, egui::Image::from_uri(url).tint(tint).show_loading_spinner(false), rect.shrink(7.0));
+                }
+                let name = format!(":{}:", emoji.name.as_deref().unwrap_or_default());
+                let tip = match (usable, emoji.animated) {
+                    (true, _) => name,
+                    (false, true) => format!("{name} Nitro lets you use animated emojis."),
+                    (false, false) => format!("{name} Nitro lets you use emojis from other servers."),
+                };
+                if response.on_hover_text(tip).clicked() && usable {
+                    chosen = Some(emoji.clone());
+                }
+            });
+        }
+        for (group, list) in GROUPS {
+            let list: Vec<&(&str, &str)> = list.iter().filter(|(_, name)| search.is_empty() || name.contains(search)).collect();
+            if list.is_empty() {
+                continue;
+            }
+            group_title(ui, group);
+            grid(ui, list.len(), |ui, i, rect| {
+                let (glyph, name) = *list[i];
+                let response = cell(ui, rect, (salt, "unicode", glyph), true);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), Color32::WHITE);
+                if response.on_hover_text(format!(":{}:", name.replace(' ', "_"))).clicked() {
+                    chosen = Some(Emoji { id: None, name: Some(glyph.to_owned()), animated: false });
+                }
+            });
+        }
+    });
+    chosen
 }
 
 fn group_title(ui: &mut Ui, title: &str) {
@@ -239,8 +265,13 @@ fn grid(ui: &mut Ui, count: usize, mut each: impl FnMut(&mut Ui, usize, Rect)) {
     }
 }
 
-fn cell(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> egui::Response {
-    let response = ui.interact(rect, egui::Id::unique(("emoji-cell", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+fn cell(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, usable: bool) -> egui::Response {
+    let sense = if usable { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, egui::Id::unique(("emoji-cell", id)), sense);
+    if !usable {
+        return response;
+    }
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if response.hovered() {
         ui.painter().rect_filled(rect.shrink(2.0), 6.0, theme::HOVER);
     }

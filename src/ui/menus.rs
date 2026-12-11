@@ -79,7 +79,7 @@ fn clipboard_text() -> Option<String> {
 }
 
 /// Replaces the characters (not bytes) in `range` with `with`.
-fn replace_chars(text: &mut String, range: std::ops::Range<usize>, with: &str) {
+pub fn replace_chars(text: &mut String, range: std::ops::Range<usize>, with: &str) {
     let byte = |n: usize| text.char_indices().nth(n).map(|(i, _)| i).unwrap_or(text.len());
     let (start, end) = (byte(range.start), byte(range.end));
     text.replace_range(start..end, with);

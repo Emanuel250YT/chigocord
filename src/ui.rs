@@ -18,6 +18,7 @@ use crate::theme;
 
 mod call;
 pub mod clipboard;
+pub mod expressions;
 pub mod friends;
 pub mod reactions;
 pub mod servers;
@@ -43,7 +44,7 @@ impl eframe::App for App {
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(MAX_TEXTURE_SIDE, |side| side.min(MAX_TEXTURE_SIDE)));
-        clipboard::restore_paste_key(&mut self.paste_key_held, raw_input);
+        clipboard::filter(&mut self.paste_key_held, &mut self.paste_plain, raw_input);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -62,6 +63,7 @@ impl eframe::App for App {
             call::incoming_call(self, &ctx);
             reactions::apply(self, &ctx);
             reactions::picker(self, &ctx);
+            expressions::show(self, &ctx);
             profile::apply(self, &ctx);
             profile::card(self, &ctx);
             profile::full_profile(self, &ctx);
@@ -1226,7 +1228,55 @@ fn overlay_open(app: &App) -> bool {
         || app.confirm.is_some()
         || app.group_picker.is_some()
         || app.emoji_picker.is_some()
+        || app.expressions.is_some()
         || app.share.is_some()
+}
+
+/// What a paste into the message box brought, handled once the box is drawn.
+enum Pasted {
+    /// Files or a picture, read from the clipboard.
+    Media(Vec<crate::uploads::OutgoingFile>),
+    /// Text, now in the draft; this was the draft before it.
+    Text { before: String },
+}
+
+/// Attaches pasted files, or keeps pasted text, replacing the last paste of the other kind when
+/// nothing was typed since (see `clipboard::LastPaste`).
+fn after_paste(app: &mut App, channel: Id, pasted: Pasted) {
+    use crate::ui::clipboard::{LastPaste, files_to_take_back, inserted, take_back_text};
+    match pasted {
+        Pasted::Media(files) => {
+            if files.is_empty() {
+                return;
+            }
+            let draft = app.drafts.entry(channel).or_default();
+            take_back_text(draft, app.last_paste.get(&channel));
+            let draft = draft.clone();
+            let from = app.attachments.get(&channel).map_or(0, Vec::len);
+            app.attach(channel, files);
+            let to = app.attachments.get(&channel).map_or(0, Vec::len);
+            app.last_paste.insert(channel, LastPaste::Files { draft, from, to });
+        }
+        Pasted::Text { before } => {
+            let draft = app.drafts.entry(channel).or_default().clone();
+            if draft == before {
+                return;
+            }
+            let attached = app.attachments.get(&channel).map_or(0, Vec::len);
+            if let Some(range) = files_to_take_back(&before, attached, app.last_paste.get(&channel))
+                && let Some(files) = app.attachments.get_mut(&channel)
+            {
+                files.drain(range);
+            }
+            let (start, end) = inserted(&before, &draft);
+            app.last_paste.insert(channel, LastPaste::Text { draft, start, end });
+        }
+    }
+}
+
+/// The message box's text field, so a paste can tell it has focus before it is drawn.
+pub fn composer_id(channel: Id) -> egui::Id {
+    egui::Id::unique(("composer", channel))
 }
 
 /// The round "+" at the left of the composer.
@@ -1282,11 +1332,23 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     let mut typed = false;
     let focus = std::mem::take(&mut app.focus_composer);
     let mut pick = false;
-    let mut pasted = false;
+    let mut pasted = None;
     let mut remove = None;
+    let mut open_tab = None;
+    let edit_id = composer_id(channel);
     // Ctrl+V with nothing focused still lands in the composer, as in Discord.
     let loose_paste = !overlay_open(app) && ui.ctx().memory(|memory| memory.focused().is_none());
-    fill(theme::INPUT).corner_radius(8.0).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
+    let focused = ui.ctx().memory(|memory| memory.has_focus(edit_id));
+    // A paste takes the clipboard's files or picture over its text (Ctrl+Shift+V: the text).
+    let paste = if focused || loose_paste { ui.input(|i| clipboard::paste(&i.events)) } else { None };
+    let mut media = Vec::new();
+    if paste.is_some() && !(app.paste_plain && matches!(paste, Some(clipboard::Paste::Text(_)))) {
+        media = crate::uploads::OutgoingFile::from_clipboard();
+        if !media.is_empty() {
+            ui.ctx().input_mut(|i| i.events.retain(|event| !matches!(event, egui::Event::Paste(_))));
+        }
+    }
+    let frame = fill(theme::INPUT).corner_radius(8.0).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
         if let Some(files) = app.attachments.get(&channel).filter(|f| !f.is_empty()) {
             remove = attachment_cards(ui, files);
             ui.add_space(8.0);
@@ -1298,17 +1360,20 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
             }
             ui.add_space(12.0);
             let draft = app.drafts.entry(channel).or_default();
+            let before = (paste.is_some() && media.is_empty()).then(|| draft.clone());
             let response = ui.add(
                 TextEdit::multiline(draft)
+                    .id(edit_id)
                     .hint_text(RichText::new(hint).color(theme::FAINT))
                     .frame(Frame::NONE)
                     .desired_rows(1)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(ui.available_width() - expressions::BUTTONS_WIDTH)
                     .font(FontId::proportional(15.0))
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
             );
+            open_tab = expressions::buttons(ui);
             if menus::text_box(&response, draft) {
-                pasted = true;
+                pasted = Some(Pasted::Media(crate::uploads::OutgoingFile::from_clipboard()));
             }
             if focus {
                 response.request_focus();
@@ -1320,33 +1385,33 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
                 send = Some(std::mem::take(draft));
                 response.request_focus();
             }
-            // Ctrl+V: text goes into the box (egui does that while it has focus); a picture or
-            // files copied in File Explorer are attached.
-            if response.has_focus() || loose_paste {
-                match ui.input(|i| clipboard::paste(&i.events)) {
-                    Some(clipboard::Paste::Media) => pasted = true,
-                    Some(clipboard::Paste::Text(text)) if !response.has_focus() => {
-                        draft.push_str(&text);
-                        let mut state = TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
-                        let end = egui::text::CCursor::new(draft.chars().count());
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-                        state.store(ui.ctx(), response.id);
-                        response.request_focus();
-                        typed = true;
-                    }
-                    _ => {}
+            // Ctrl+V: files or a picture are attached; text goes into the box (egui does that
+            // while it has focus).
+            if !media.is_empty() {
+                pasted = Some(Pasted::Media(std::mem::take(&mut media)));
+            } else if let (Some(clipboard::Paste::Text(text)), Some(before)) = (&paste, before) {
+                if !focused {
+                    draft.push_str(text);
+                    let mut state = TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(draft.chars().count());
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ui.ctx(), response.id);
+                    response.request_focus();
+                    typed = true;
                 }
+                pasted = Some(Pasted::Text { before });
             }
         });
     });
     if pick {
         app.send(crate::session::Command::PickFiles(channel));
     }
-    if pasted {
-        let files = crate::uploads::OutgoingFile::from_clipboard();
-        if !files.is_empty() {
-            app.attach(channel, files);
-        }
+    if let Some(pasted) = pasted {
+        after_paste(app, channel, pasted);
+    }
+    expressions::follow(app, channel, frame.response.rect);
+    if let Some(tab) = open_tab {
+        expressions::toggle(app, ui.ctx(), channel, tab, frame.response.rect);
     }
     if let Some(index) = remove
         && let Some(files) = app.attachments.get_mut(&channel)

@@ -142,6 +142,9 @@ pub struct User {
     pub avatar: Option<String>,
     #[serde(default, deserialize_with = "nd")]
     pub bot: bool,
+    /// Nitro: 1 Classic, 2 Nitro, 3 Basic; only READY says it, for the account itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_type: Option<u8>,
 }
 
 impl User {
@@ -221,6 +224,9 @@ pub struct Channel {
     /// Who made a group (only they can remove people from it).
     #[serde(default)]
     pub owner_id: Option<Id>,
+    /// Age-restricted: adult GIF sites are searched only here and in direct messages.
+    #[serde(default, deserialize_with = "nd")]
+    pub nsfw: bool,
 }
 
 impl Channel {
@@ -288,6 +294,62 @@ pub struct RawGuild {
     pub presences: Vec<Presence>,
     #[serde(default, deserialize_with = "nd")]
     pub emojis: Vec<Emoji>,
+    #[serde(default, deserialize_with = "nd")]
+    pub stickers: Vec<Sticker>,
+}
+
+/// A server's sticker, as READY, GUILD_CREATE and GUILD_STICKERS_UPDATE describe it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Sticker {
+    pub id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    /// Words people search it by (Discord keeps an emoji's name or a few words here).
+    #[serde(default, deserialize_with = "nd")]
+    pub tags: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub format_type: u8,
+    /// False when the server lost the boost level that let it have this many stickers.
+    #[serde(default = "yes", deserialize_with = "nd_true")]
+    pub available: bool,
+}
+
+impl Sticker {
+    pub fn item(&self) -> StickerItem {
+        StickerItem { id: self.id, name: self.name.clone(), format_type: self.format_type }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Like `nd`, for a flag that is true when missing or null.
+fn nd_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+/// One of Discord's own sticker packs, which everyone can send everywhere.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct StickerPack {
+    #[serde(default, deserialize_with = "nd")]
+    pub name: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub stickers: Vec<Sticker>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GuildEmojisUpdate {
+    pub guild_id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub emojis: Vec<Emoji>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GuildStickersUpdate {
+    pub guild_id: Id,
+    #[serde(default, deserialize_with = "nd")]
+    pub stickers: Vec<Sticker>,
 }
 
 /// Who is in which voice channel or call, and how.

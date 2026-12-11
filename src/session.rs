@@ -51,7 +51,7 @@ pub enum Command {
     JoinGuild(Box<Invite>),
     LeaveGuild(Id),
     LoadMessages { channel: Id, before: Option<Id> },
-    Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, progress: Arc<Progress> },
+    Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, stickers: Vec<Id>, progress: Arc<Progress> },
     /// Opens the system file picker; the choice comes back as `Event::FilesPicked`.
     PickFiles(Id),
     Typing(Id),
@@ -285,12 +285,12 @@ async fn run(
                     sink.send(Event::Messages { channel, before, result });
                 });
             }
-            Command::Send { channel, content, nonce, files, progress } => {
+            Command::Send { channel, content, nonce, files, stickers, progress } => {
                 let rest = rest.clone();
                 let sink = sink.clone();
                 tokio::spawn(async move {
                     let result = match files.is_empty() {
-                        true => rest.send_message(channel, &content, &nonce).await,
+                        true => rest.send_message(channel, &content, &nonce, &stickers).await,
                         false => rest.send_with_files(channel, &content, &nonce, &files, &progress).await,
                     };
                     let result = result.map(Box::new).map_err(|e| e.to_string());
