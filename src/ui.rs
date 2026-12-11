@@ -9,7 +9,7 @@ use egui::{
     Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::app::{App, Auth, Connection, QrState, Viewer};
+use crate::app::{App, Auth, Connection, Viewer};
 use crate::discord::model::*;
 use crate::folders::{Drag, Entry, Folder, Place, Spot};
 use crate::markup::{self, Ref};
@@ -24,11 +24,19 @@ pub mod reactions;
 pub mod servers;
 pub mod zoom;
 pub mod leaving;
+pub mod login;
 mod members;
 mod menus;
 pub mod profile;
+pub mod profile_edit;
 pub mod settings;
 pub mod share;
+mod switcher;
+
+/// For `--demo-switcher` screenshots.
+pub fn switcher_popup_id() -> egui::Id {
+    switcher::popup_id()
+}
 pub mod updating;
 mod viewer;
 pub mod whats_new;
@@ -59,7 +67,9 @@ impl eframe::App for App {
         if has_content {
             profile::publish(self, &ui.ctx().clone());
             // The settings take the whole window; the chat behind them is not drawn.
-            if self.settings_open {
+            if self.adding_account {
+                login::view(self, ui);
+            } else if self.settings_open {
                 settings::page(self, ui);
             } else {
                 main_view(self, ui);
@@ -81,7 +91,7 @@ impl eframe::App for App {
             leaving::show(&ctx);
             updating::toast(self, &ctx);
         } else if self.auth == Auth::LoggedOut {
-            login_view(self, ui);
+            login::view(self, ui);
         } else {
             splash(ui);
         }
@@ -183,7 +193,7 @@ pub fn cover_uv(picture: Vec2, frame: Vec2) -> Rect {
 
 /// The app mark. Animating keeps the window repainting at the GIF's frame rate, so the rail shows
 /// the still first frame and plays it only on hover.
-fn logo(ui: &Ui, rect: Rect, radius: f32, animate: bool) {
+pub fn logo(ui: &Ui, rect: Rect, radius: f32, animate: bool) {
     let source = if animate {
         logo_source()
     } else {
@@ -240,145 +250,6 @@ fn notice(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(text).color(theme::BRIGHT));
         });
     });
-}
-
-// ---- Login ---------------------------------------------------------------------------------
-
-fn qr_texture(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
-    let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M).ok()?;
-    let width = code.width();
-    let (quiet, scale) = (2, 8);
-    let side = (width + 2 * quiet) * scale;
-    let mut pixels = vec![Color32::WHITE; side * side];
-    for y in 0..width {
-        for x in 0..width {
-            if code[(x, y)] == qrcode::Color::Dark {
-                for dy in 0..scale {
-                    let row = ((y + quiet) * scale + dy) * side;
-                    for dx in 0..scale {
-                        pixels[row + (x + quiet) * scale + dx] = Color32::BLACK;
-                    }
-                }
-            }
-        }
-    }
-    let image = egui::ColorImage::new([side, side], pixels);
-    Some(ctx.load_texture("login-qr", image, egui::TextureOptions::NEAREST))
-}
-
-fn login_view(app: &mut App, ui: &mut Ui) {
-    egui::CentralPanel::no_frame().frame(fill(theme::RAIL)).show(ui, |ui| {
-        let card = Rect::from_center_size(ui.max_rect().center(), vec2(784.0, 404.0));
-        ui.scope_builder(UiBuilder::new().max_rect(card), |ui| {
-            fill(theme::SIDEBAR).corner_radius(10.0).inner_margin(32.0).show(ui, |ui| {
-                ui.set_min_size(card.size() - vec2(64.0, 64.0));
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(430.0);
-                        let (tile, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                        logo(ui, tile, 12.0, true);
-                        ui.add_space(14.0);
-                        ui.label(RichText::new("Chigocord").font(theme::bold(26.0)).color(theme::BRIGHT));
-                        ui.label(RichText::new("A Discord client written in Rust.").size(16.0).color(theme::MUTED));
-                        ui.add_space(22.0);
-                        ui.label(
-                            RichText::new("Open Discord on your phone, go to Settings > Scan QR Code and point it at the code.")
-                                .size(15.0)
-                                .color(theme::TEXT),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Your token is kept in Windows Credential Manager and only sent to Discord.")
-                                .size(13.0)
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(18.0);
-                        if app.show_token_input {
-                            ui.label(RichText::new("TOKEN").font(theme::bold(12.0)).color(theme::MUTED));
-                            let response = ui.add(
-                                TextEdit::singleline(&mut app.token_input)
-                                    .password(true)
-                                    .desired_width(400.0)
-                                    .margin(Margin::symmetric(10, 8))
-                                    .hint_text("Paste a token"),
-                            );
-                            menus::text_box(&response, &mut app.token_input);
-                            let submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                            ui.add_space(6.0);
-                            let clicked = ui
-                                .add_sized(vec2(400.0, 38.0), egui::Button::new(RichText::new("Log in").color(Color32::WHITE)).fill(theme::ACCENT))
-                                .clicked();
-                            if (submit || clicked) && !app.token_input.trim().is_empty() {
-                                app.login_with_token();
-                            }
-                        } else if ui.link(RichText::new("Log in with a token instead").size(14.0).color(theme::LINK)).clicked() {
-                            app.show_token_input = true;
-                        }
-                    });
-                    ui.add_space(24.0);
-                    ui.vertical_centered(|ui| qr_panel(app, ui));
-                });
-            });
-        });
-    });
-}
-
-fn qr_panel(app: &mut App, ui: &mut Ui) {
-    let side = 200.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(side + 16.0, side + 16.0), Sense::hover());
-    ui.painter().rect_filled(rect, 8.0, Color32::WHITE);
-    let inner = rect.shrink(8.0);
-    match app.qr.clone() {
-        QrState::Code(url) => {
-            if app.qr_texture.as_ref().is_none_or(|(current, _)| *current != url) {
-                app.qr_texture = qr_texture(ui.ctx(), &url).map(|t| (url.clone(), t));
-            }
-            if let Some((_, texture)) = &app.qr_texture {
-                ui.painter().image(texture.id(), inner, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                let mark = Rect::from_center_size(inner.center(), vec2(40.0, 40.0));
-                ui.painter().rect_filled(mark.expand(4.0), 10.0, Color32::WHITE);
-                logo(ui, mark, 9.0, true);
-            }
-            ui.add_space(14.0);
-            ui.label(RichText::new("Log in with QR code").font(theme::bold(18.0)).color(theme::BRIGHT));
-            ui.label(RichText::new("Scan it with the Discord mobile app.").size(14.0).color(theme::MUTED));
-        }
-        QrState::Scanned { username, avatar_url } => {
-            ui.painter().rect_filled(rect, 8.0, theme::SIDEBAR);
-            let center = rect.center();
-            if let Some(url) = avatar_url {
-                egui::Image::from_uri(url)
-                    .corner_radius(48.0)
-                    .paint_at(ui, Rect::from_center_size(center - vec2(0.0, 20.0), vec2(96.0, 96.0)));
-            }
-            ui.painter().text(center + vec2(0.0, 50.0), Align2::CENTER_CENTER, &username, theme::bold(16.0), theme::BRIGHT);
-            ui.add_space(14.0);
-            ui.label(RichText::new("Check your phone").font(theme::bold(18.0)).color(theme::BRIGHT));
-            ui.label(RichText::new("Approve the login in the Discord app.").size(14.0).color(theme::MUTED));
-        }
-        QrState::Captcha => {
-            ui.painter().rect_filled(rect, 8.0, theme::SIDEBAR);
-            ui.put(Rect::from_center_size(inner.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0).color(theme::FAINT));
-            ui.add_space(14.0);
-            ui.label(RichText::new("Verify you're human").font(theme::bold(18.0)).color(theme::BRIGHT));
-            ui.label(RichText::new("Discord wants a captcha. Solve it in the window that opened.").size(14.0).color(theme::MUTED));
-        }
-        QrState::Starting => {
-            ui.put(Rect::from_center_size(inner.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0).color(theme::FAINT));
-            ui.add_space(14.0);
-            ui.label(RichText::new("Getting a code…").size(14.0).color(theme::MUTED));
-        }
-        QrState::Failed(error) => {
-            ui.painter().rect_filled(rect, 8.0, theme::SIDEBAR);
-            ui.painter().text(inner.center(), Align2::CENTER_CENTER, "!", theme::bold(48.0), theme::RED);
-            ui.add_space(8.0);
-            ui.label(RichText::new(error).size(13.0).color(theme::MUTED));
-            if ui.button("Try again").clicked() {
-                app.qr = QrState::Starting;
-                app.send(crate::session::Command::StartQr);
-            }
-        }
-    }
 }
 
 // ---- Main layout ---------------------------------------------------------------------------
@@ -1115,6 +986,14 @@ fn friends_row(app: &mut App, ui: &mut Ui) {
 fn user_panel(app: &mut App, ui: &mut Ui) {
     let Some(me) = app.store.me.clone() else { return };
     let rect = ui.max_rect();
+    let button = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(32.0, 32.0));
+    let buttons_left = call::device_buttons(app, ui, button.left() - 2.0, rect.center().y);
+    // The picture and names open the account switcher.
+    let area = Rect::from_min_max(pos2(rect.left() - 6.0, rect.top() + 6.0), pos2(buttons_left - 4.0, rect.bottom() - 6.0));
+    let response = ui.interact(area, egui::Id::unique("user-panel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() || egui::Popup::is_id_open(ui.ctx(), switcher::popup_id()) {
+        ui.painter().rect_filled(area, theme::radius::SMALL, theme::HOVER);
+    }
     let face = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(32.0, 32.0));
     egui::Image::from_uri(me.avatar_url(64)).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face);
     let (dot_color, status) = match &app.connection {
@@ -1124,15 +1003,15 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
         Connection::Failed(_) => (theme::RED, "Disconnected".to_owned()),
         Connection::Offline => (theme::FAINT, "Offline".to_owned()),
     };
-    ui.painter().circle(face.right_bottom() - vec2(3.0, 3.0), 5.0, dot_color, Stroke::new(3.0, theme::PANEL));
+    let ring = if response.hovered() { theme::HOVER } else { theme::PANEL };
+    ui.painter().circle(face.right_bottom() - vec2(3.0, 3.0), 5.0, dot_color, Stroke::new(3.0, ring));
 
-    let button = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(32.0, 32.0));
-    let buttons_left = call::device_buttons(app, ui, button.left() - 2.0, rect.center().y);
     let width = buttons_left - face.right() - 14.0;
     paint_text(ui, pos2(face.right() + 10.0, rect.center().y - 8.0), me.display_name(), theme::bold(14.0), theme::BRIGHT, width);
     paint_text(ui, pos2(face.right() + 10.0, rect.center().y + 9.0), &status, FontId::proportional(12.0), theme::MUTED, width);
 
     settings::button(app, ui, button);
+    switcher::show(app, &response);
 }
 
 // ---- Chat ------------------------------------------------------------------------------------

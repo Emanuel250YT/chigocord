@@ -146,6 +146,18 @@ pub struct App {
     pub qr_texture: Option<(String, egui::TextureHandle)>,
     pub token_input: String,
     pub show_token_input: bool,
+    /// The password login's form.
+    pub login: crate::ui::login::Form,
+    /// The accounts kept on this PC to switch between (`accounts`).
+    pub accounts: Vec<crate::accounts::Account>,
+    /// The login screen is shown over the app to add another account.
+    pub adding_account: bool,
+    /// The profile settings' draft, while the settings are open.
+    pub profile_editor: Option<crate::ui::profile_edit::Editor>,
+    /// An account switch asked for, until its login arrives.
+    pub switching: Option<Id>,
+    /// The account changed: its own rail layout is loaded once READY names it.
+    account_changed: bool,
     pub view: View,
     pub last_channels: HashMap<Id, Id>,
     pub collapsed: HashSet<Id>,
@@ -321,6 +333,12 @@ impl App {
             qr_texture: None,
             token_input: String::new(),
             show_token_input: false,
+            login: crate::ui::login::Form::default(),
+            accounts: if bench { Vec::new() } else { crate::accounts::load() },
+            adding_account: false,
+            switching: None,
+            profile_editor: None,
+            account_changed: false,
             view: View::default(),
             last_channels: HashMap::new(),
             collapsed: HashSet::new(),
@@ -411,18 +429,46 @@ impl App {
     fn apply(&mut self, event: Event, ctx: &egui::Context) {
         match event {
             Event::LoggedIn(true) => {
+                // Another account than the one shown: what is on screen belongs to the old one.
+                if self.switching.take().is_some() || std::mem::take(&mut self.adding_account) {
+                    self.forget_account_data();
+                }
                 self.auth = Auth::LoggedIn;
                 self.connection = Connection::Connecting;
                 self.qr_texture = None;
+                self.login = crate::ui::login::Form::default();
+                self.show_token_input = false;
+            }
+            Event::Login(event) => self.login_event(event),
+            Event::ProfileSaved(result) => {
+                if let Ok(Some(user)) = &result
+                    && let Some(me) = self.store.me.as_mut()
+                {
+                    // The name and picture now; the subscription stays as READY said.
+                    me.username = user.username.clone();
+                    me.global_name = user.global_name.clone();
+                    me.avatar = user.avatar.clone();
+                    let me = me.clone();
+                    if crate::accounts::remember(&mut self.accounts, crate::accounts::Account::from_user(&me)) {
+                        crate::accounts::save(&self.accounts);
+                    }
+                }
+                crate::ui::profile_edit::saved(self, result.map(|_| ()));
+            }
+            Event::AccountGone(id) => {
+                self.switching = None;
+                let name = self.accounts.iter().find(|a| a.id == id).map(|a| a.user().display_name().to_owned()).unwrap_or_default();
+                if crate::accounts::forget(&mut self.accounts, id) {
+                    crate::accounts::save(&self.accounts);
+                }
+                self.notify(format!("{name}'s login is no longer on this PC. Log in to it again."));
             }
             Event::LoggedIn(false) => {
                 self.auth = Auth::LoggedOut;
                 self.connection = Connection::Offline;
                 // Whatever the cache restored belongs to a login that no longer exists.
                 if self.store.me.is_some() {
-                    self.store = Store::default();
-                    self.view = View::default();
-                    cache::clear();
+                    self.forget_account_data();
                 }
                 self.qr = QrState::Starting;
                 self.send(Command::StartQr);
@@ -701,11 +747,25 @@ impl App {
                 }
             }
             GatewayEvent::Ready(ready, connect_time) => {
+                if std::mem::take(&mut self.account_changed) {
+                    // This account's own rail layout, if it was used on this PC before.
+                    match cache::load_folders_from(&crate::accounts::folders_file(ready.user.id)) {
+                        Some(layout) => {
+                            self.folders = layout;
+                            self.folders_saved = true;
+                        }
+                        None => {
+                            self.folders = Layout::default();
+                            self.folders_saved = false;
+                        }
+                    }
+                }
                 let discord_folders = ready.user_settings.as_ref().map(|s| s.guild_folders.clone()).unwrap_or_default();
                 if !self.folders_saved && !discord_folders.is_empty() {
                     self.folders = Layout::from_discord(&discord_folders);
                 }
                 self.store.apply_ready(*ready);
+                self.remember_account();
                 // A new session has no member-list subscriptions yet.
                 self.watched_members = None;
                 self.listed_guild = None;
@@ -724,7 +784,13 @@ impl App {
             }
             GatewayEvent::Resumed => self.connection = Connection::Online,
             GatewayEvent::Reconnecting(reason) => self.connection = Connection::Reconnecting(reason),
-            GatewayEvent::LoggedOut => self.notify("Discord ended this session. Log in again."),
+            GatewayEvent::LoggedOut => {
+                // The token is no longer valid: the kept copy goes too.
+                if let Some(me) = self.store.me.as_ref().map(|me| me.id) {
+                    self.forget_account(me);
+                }
+                self.notify("Discord ended this session. Log in again.");
+            }
             GatewayEvent::Fatal(reason) => self.connection = Connection::Failed(reason),
             GatewayEvent::MessageCreate(message) => {
                 let channel = message.channel_id;
@@ -1205,7 +1271,146 @@ impl App {
     }
 
     pub fn logout(&mut self) {
+        if let Some(me) = self.store.me.as_ref().map(|me| me.id) {
+            self.forget_account(me);
+        }
         self.send(Command::Logout);
+    }
+
+    // ---- Accounts -----------------------------------------------------------------------------
+
+    /// Keeps the account in use in the list (its name and picture) and its token for switching.
+    fn remember_account(&mut self) {
+        let Some(me) = self.store.me.as_ref() else { return };
+        if self.demo || self.bench {
+            return;
+        }
+        if crate::accounts::remember(&mut self.accounts, crate::accounts::Account::from_user(me)) {
+            crate::accounts::save(&self.accounts);
+        }
+        self.send(Command::RememberAccount(me.id));
+    }
+
+    /// Takes an account off this PC: its entry and its kept token.
+    pub fn forget_account(&mut self, id: Id) {
+        if crate::accounts::forget(&mut self.accounts, id) && !self.demo {
+            crate::accounts::save(&self.accounts);
+        }
+        if !self.demo {
+            let _ = std::fs::remove_file(cache::data_dir().join(crate::accounts::folders_file(id)));
+            self.send(Command::ForgetAccount(id));
+        }
+    }
+
+    /// Logs in to another kept account; the one in use stays kept.
+    pub fn switch_account(&mut self, id: Id) {
+        if self.store.me.as_ref().is_some_and(|me| me.id == id) || self.demo {
+            return;
+        }
+        self.adding_account = false;
+        self.settings_open = false;
+        self.send(Command::StopQr);
+        self.send(Command::CancelLogin);
+        self.switching = Some(id);
+        self.send(Command::SwitchAccount(id));
+    }
+
+    /// Shows the login screen over the app to add another account.
+    pub fn add_account(&mut self) {
+        if self.demo {
+            self.adding_account = true;
+            return;
+        }
+        self.adding_account = true;
+        self.settings_open = false;
+        self.login = crate::ui::login::Form::default();
+        self.qr = QrState::Starting;
+        self.send(Command::StartQr);
+    }
+
+    pub fn cancel_adding_account(&mut self) {
+        self.adding_account = false;
+        self.login = crate::ui::login::Form::default();
+        self.show_token_input = false;
+        self.token_input.clear();
+        self.send(Command::StopQr);
+        self.send(Command::CancelLogin);
+    }
+
+    fn login_event(&mut self, event: crate::session::LoginEvent) {
+        use crate::session::LoginEvent;
+        use crate::ui::login::Step;
+        match event {
+            LoginEvent::Captcha => self.login.step = Step::Captcha,
+            LoginEvent::Mfa { app, sms, backup } => {
+                let method = if app {
+                    crate::discord::rest::MfaMethod::App
+                } else if backup {
+                    crate::discord::rest::MfaMethod::Backup
+                } else {
+                    // Only a text message: send it right away.
+                    self.send(Command::MfaSendSms);
+                    crate::discord::rest::MfaMethod::Sms
+                };
+                self.login.step = Step::Mfa { app, sms, backup, method, phone: None };
+                self.login.working = false;
+                self.login.error = None;
+                self.login.code.clear();
+            }
+            LoginEvent::SmsSent(number) => {
+                if let Step::Mfa { phone, .. } = &mut self.login.step {
+                    *phone = Some(number);
+                }
+            }
+            LoginEvent::Failed(message) => {
+                if self.login.step == Step::Captcha {
+                    self.login.step = Step::Password;
+                }
+                self.login.working = false;
+                self.login.error = Some(message);
+            }
+        }
+    }
+
+    /// Clears what belongs to the account that was shown, before another one's arrives: its
+    /// servers and messages, drafts, open windows and cached profiles. Its rail layout is kept
+    /// for when it comes back.
+    fn forget_account_data(&mut self) {
+        if let Some(me) = self.store.me.as_ref().map(|me| me.id)
+            && !self.demo
+            && self.accounts.iter().any(|a| a.id == me)
+        {
+            cache::save_folders_to(&crate::accounts::folders_file(me), &self.folders);
+        }
+        self.account_changed = true;
+        self.store = Store::default();
+        self.view = View::default();
+        self.last_channels.clear();
+        self.drafts.clear();
+        self.attachments.clear();
+        self.last_paste.clear();
+        self.opened.clear();
+        self.listed_guild = None;
+        self.watched_members = None;
+        self.profiles.clear();
+        self.profile = None;
+        self.full_profile = None;
+        self.viewer = None;
+        self.confirm = None;
+        self.group_picker = None;
+        self.join = None;
+        self.opening_guild = None;
+        self.emoji_picker = None;
+        self.expressions = None;
+        self.sticker_packs = None;
+        self.packs_asked = false;
+        self.share = None;
+        self.call = None;
+        self.declined.clear();
+        self.friends = Default::default();
+        if !self.demo {
+            cache::clear();
+        }
     }
 
     pub fn login_with_token(&mut self) {
@@ -1273,6 +1478,7 @@ impl App {
     pub fn enter_demo(&mut self) {
         self.demo = true;
         self.view = crate::demo::fill(&mut self.store);
+        self.accounts = crate::demo::accounts(&self.store);
         self.call = Some(crate::demo::call());
         self.sync_folders(false);
         if let Some(folder) = self.folders.new_folder(Id(20)) {

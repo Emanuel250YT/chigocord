@@ -78,6 +78,13 @@ pub fn invite(store: &Store) -> Invite {
     }
 }
 
+/// The accounts kept on the demo's PC: Ferris and a second one.
+pub fn accounts(store: &Store) -> Vec<crate::accounts::Account> {
+    let mut list: Vec<crate::accounts::Account> = store.me.iter().map(crate::accounts::Account::from_user).collect();
+    list.push(crate::accounts::Account::from_user(&user(15, "Ferris Alt", 5)));
+    list
+}
+
 pub fn fill(store: &mut Store) -> View {
     let me = user(6, "Ferris", 0);
     let ana = user(7, "Ana", 1);

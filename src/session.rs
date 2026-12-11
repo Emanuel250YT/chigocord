@@ -8,10 +8,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
-use crate::discord::model::{Channel, Emoji, Id, Invite, Message, UserProfile};
+use crate::discord::model::{Channel, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, fetch_build_number};
 use crate::discord::remote_auth::{self, QrEvent};
-use crate::discord::rest::{CaptchaAnswer, Rest, RestError};
+use crate::discord::rest::{CaptchaAnswer, MfaMethod, Rest, RestError};
 use crate::secrets;
 use crate::stream::{self, StreamEvent};
 use crate::uploads::{self, OutgoingFile, Progress};
@@ -23,6 +23,24 @@ pub enum Command {
     StopQr,
     LoginWithToken(String),
     Logout,
+    /// Logs in with an email or phone number and a password; `Event::Login` tells how it goes.
+    PasswordLogin { login: String, password: String },
+    /// The second step of a password login: the code, given the way it was asked for.
+    MfaCode { method: MfaMethod, code: String },
+    /// Asks Discord to text the second step's code.
+    MfaSendSms,
+    /// Gives up a password login half done.
+    CancelLogin,
+    /// The ticket of a login waiting for its second step (internal; it stays on this side).
+    MfaTicket(String),
+    /// Keeps the token in use as this account's, to switch back to it later.
+    RememberAccount(Id),
+    /// Logs in to an account kept with `RememberAccount`.
+    SwitchAccount(Id),
+    /// Deletes an account's kept token (logging out of it).
+    ForgetAccount(Id),
+    /// Saves profile changes; the answer comes back as `Event::ProfileSaved`.
+    SaveProfile(Box<ProfileChanges>),
     OpenChannel { guild: Option<Id>, channel: Id },
     /// Which rows of a channel's member list to keep live (Discord sends at most these windows).
     WatchMembers { guild: Id, channel: Id, ranges: Vec<[u32; 2]> },
@@ -80,6 +98,13 @@ pub enum Event {
     /// Whether a saved login was found at startup, or the login state changed.
     LoggedIn(bool),
     Qr(QrEvent),
+    /// How a password login goes; it ends with `LoggedIn(true)`.
+    Login(LoginEvent),
+    /// An account kept on this PC has no token any more: it has to log in again.
+    AccountGone(Id),
+    /// Profile changes saved (with the account as it is now, when its name or avatar changed),
+    /// or why not.
+    ProfileSaved(Result<Option<Box<User>>, String>),
     Gateway(GatewayEvent),
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     Sent { channel: Id, nonce: String, result: Result<Box<Message>, String> },
@@ -92,6 +117,29 @@ pub enum Event {
     Invite { code: String, result: Result<Box<Invite>, String> },
     /// The server just joined, to open once it arrives.
     Joined(Id),
+}
+
+/// Changes to the account's profile, by the route that takes them.
+#[derive(Debug, Default)]
+pub struct ProfileChanges {
+    /// `PATCH /users/@me`: `global_name`, `avatar`.
+    pub account: serde_json::Map<String, serde_json::Value>,
+    /// `PATCH /users/@me/profile`: `pronouns`, `bio`, `banner`.
+    pub profile: serde_json::Map<String, serde_json::Value>,
+    /// A server nickname; `None` takes it away.
+    pub nickname: Option<(Id, Option<String>)>,
+}
+
+/// The steps of a password login the UI shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoginEvent {
+    /// Discord wants a captcha, solved in its own window.
+    Captcha,
+    /// Discord wants a second step; the ways it accepts.
+    Mfa { app: bool, sms: bool, backup: bool },
+    /// The code was texted to this number, as Discord masks it.
+    SmsSent(String),
+    Failed(String),
 }
 
 pub const PAGE: u8 = 50;
@@ -139,6 +187,48 @@ impl Connection {
     }
 }
 
+/// A login with a password, as discord.com's form does it: a captcha when Discord asks for one,
+/// then the token, or the ticket for a second step (sent back as `Command::MfaTicket`).
+async fn password_login(rest: &Rest, sink: &Sink, loopback: &UnboundedSender<Command>, login: &str, password: &str) -> Result<Option<String>, String> {
+    let wrong = |error: RestError| match error {
+        RestError::Unauthorized => "Login or password is invalid.".to_owned(),
+        other => other.to_string(),
+    };
+    rest.ensure_fingerprint().await.map_err(wrong)?;
+    let answer = match rest.login(login, password, None).await {
+        Ok(answer) => answer,
+        Err(RestError::Captcha(challenge)) => {
+            if challenge.captcha_sitekey.is_empty() {
+                return Err("Discord asked for a captcha it didn't describe. Try again, or log in with the QR code.".into());
+            }
+            sink.send(Event::Login(LoginEvent::Captcha));
+            let Some(key) = crate::captcha::solve(&challenge).await else {
+                return Err("The captcha window closed before it was solved.".into());
+            };
+            let answer = CaptchaAnswer { key, rqtoken: challenge.captcha_rqtoken.clone(), session_id: challenge.captcha_session_id.clone() };
+            rest.login(login, password, Some(&answer)).await.map_err(|error| match error {
+                RestError::Captcha(_) => "Discord didn't accept the captcha. Try again.".to_owned(),
+                other => wrong(other),
+            })?
+        }
+        Err(error) => return Err(wrong(error)),
+    };
+    if let Some(token) = answer.token.filter(|token| !token.is_empty()) {
+        return Ok(Some(token));
+    }
+    match answer.ticket {
+        Some(ticket) if answer.mfa => {
+            let _ = loopback.send(Command::MfaTicket(ticket));
+            // An answer that names no method: the app and backup codes are what every account
+            // with two-factor authentication has.
+            let none_named = !(answer.totp || answer.sms || answer.backup);
+            sink.send(Event::Login(LoginEvent::Mfa { app: answer.totp || none_named, sms: answer.sms, backup: answer.backup || none_named }));
+            Ok(None)
+        }
+        _ => Err("Discord didn't finish the login. Try again, or log in with the QR code.".into()),
+    }
+}
+
 async fn run(
     mut commands: UnboundedReceiver<Command>,
     loopback: UnboundedSender<Command>,
@@ -182,6 +272,10 @@ async fn run(
 
     // The saved login is read and the gateway dialed while the window is still opening.
     let token = tokio::task::spawn_blocking(secrets::load_token).await.ok().flatten();
+    // The token in use, kept here (never in the UI) to remember it as its account's.
+    let mut current_token = token.clone();
+    let mut login_task: Option<JoinHandle<()>> = None;
+    let mut mfa_ticket: Option<String> = None;
     match token {
         Some(token) => {
             rest.set_token(Some(token.clone()));
@@ -249,6 +343,8 @@ async fn run(
                     sink.send(Event::Notice("Could not save the login in Windows Credential Manager; you will need to log in again next time.".into()));
                 }
                 rest.set_token(Some(token.clone()));
+                mfa_ticket = None;
+                current_token = Some(token.clone());
                 connection = Some(connect(token, props.clone(), sink.clone(), loopback.clone()));
                 sink.send(Event::LoggedIn(true));
             }
@@ -259,7 +355,96 @@ async fn run(
                 }
                 let _ = tokio::task::spawn_blocking(secrets::delete_token).await;
                 rest.set_token(None);
+                current_token = None;
                 sink.send(Event::LoggedIn(false));
+            }
+            Command::PasswordLogin { login, password } => {
+                if let Some(task) = login_task.take() {
+                    task.abort();
+                }
+                mfa_ticket = None;
+                let (rest, sink, loopback) = (rest.clone(), sink.clone(), loopback.clone());
+                login_task = Some(tokio::spawn(async move {
+                    match password_login(&rest, &sink, &loopback, &login, &password).await {
+                        Ok(Some(token)) => {
+                            let _ = loopback.send(Command::LoginWithToken(token));
+                        }
+                        Ok(None) => {}
+                        Err(message) => sink.send(Event::Login(LoginEvent::Failed(message))),
+                    }
+                }));
+            }
+            Command::MfaTicket(ticket) => mfa_ticket = Some(ticket),
+            Command::MfaCode { method, code } => {
+                let Some(ticket) = mfa_ticket.clone() else {
+                    sink.send(Event::Login(LoginEvent::Failed("This login expired. Go back and log in again.".into())));
+                    continue;
+                };
+                let (rest, sink, loopback) = (rest.clone(), sink.clone(), loopback.clone());
+                login_task = Some(tokio::spawn(async move {
+                    match rest.login_mfa(method, &ticket, code.trim()).await {
+                        Ok(token) => {
+                            let _ = loopback.send(Command::LoginWithToken(token));
+                        }
+                        Err(RestError::Unauthorized) => sink.send(Event::Login(LoginEvent::Failed("That code is not valid. Try again.".into()))),
+                        Err(error) => sink.send(Event::Login(LoginEvent::Failed(error.to_string()))),
+                    }
+                }));
+            }
+            Command::MfaSendSms => {
+                let Some(ticket) = mfa_ticket.clone() else { continue };
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    match rest.login_send_sms(&ticket).await {
+                        Ok(phone) => sink.send(Event::Login(LoginEvent::SmsSent(phone))),
+                        Err(error) => sink.send(Event::Login(LoginEvent::Failed(error.to_string()))),
+                    }
+                });
+            }
+            Command::CancelLogin => {
+                if let Some(task) = login_task.take() {
+                    task.abort();
+                }
+                mfa_ticket = None;
+            }
+            Command::RememberAccount(id) => {
+                if let Some(token) = current_token.clone() {
+                    tokio::task::spawn_blocking(move || {
+                        if !secrets::save_account_token(id, &token) {
+                            crate::cache::debug_log("accounts: could not keep the account's token in the Credential Manager");
+                        }
+                    });
+                }
+            }
+            Command::SwitchAccount(id) => match tokio::task::spawn_blocking(move || secrets::load_account_token(id)).await.ok().flatten() {
+                Some(token) => {
+                    let _ = loopback.send(Command::LoginWithToken(token));
+                }
+                None => sink.send(Event::AccountGone(id)),
+            },
+            Command::ForgetAccount(id) => {
+                tokio::task::spawn_blocking(move || secrets::delete_account_token(id));
+            }
+            Command::SaveProfile(changes) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let changes = *changes;
+                    let saved = async {
+                        let mut user = None;
+                        if !changes.account.is_empty() {
+                            user = Some(Box::new(rest.update_me(&serde_json::Value::Object(changes.account)).await?));
+                        }
+                        if !changes.profile.is_empty() {
+                            rest.update_profile(&serde_json::Value::Object(changes.profile)).await?;
+                        }
+                        if let Some((guild, nick)) = changes.nickname {
+                            rest.set_nickname(guild, nick.as_deref()).await?;
+                        }
+                        Ok::<_, RestError>(user)
+                    }
+                    .await;
+                    sink.send(Event::ProfileSaved(saved.map_err(|error| error.to_string())));
+                });
             }
             Command::OpenChannel { guild, channel } => {
                 if let (Some(guild), Some(connection)) = (guild, connection.as_ref()) {

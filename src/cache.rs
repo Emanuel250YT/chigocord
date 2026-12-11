@@ -98,7 +98,7 @@ pub fn save_build(number: u64) {
     }
 }
 
-fn write_atomic(path: PathBuf, bytes: &[u8]) {
+pub fn write_atomic(path: PathBuf, bytes: &[u8]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -121,12 +121,22 @@ const FOLDERS: &str = "folders.json";
 
 /// The rail layout; a tiny file, read on the UI thread before the first frame.
 pub fn load_folders() -> Option<crate::folders::Layout> {
-    let bytes = std::fs::read(data_dir().join(FOLDERS)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    load_folders_from(FOLDERS)
 }
 
 pub fn save_folders(layout: &crate::folders::Layout) {
+    save_folders_to(FOLDERS, layout);
+}
+
+/// The rail layout kept under another name (`accounts::folders_file`, for an account not in use).
+pub fn load_folders_from(file: &str) -> Option<crate::folders::Layout> {
+    let bytes = std::fs::read(data_dir().join(file)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_folders_to(file: &str, layout: &crate::folders::Layout) {
     if let Ok(bytes) = serde_json::to_vec(layout) {
-        std::thread::spawn(move || write_atomic(data_dir().join(FOLDERS), &bytes));
+        let file = file.to_owned();
+        std::thread::spawn(move || write_atomic(data_dir().join(file), &bytes));
     }
 }

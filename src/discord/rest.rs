@@ -8,7 +8,7 @@ use reqwest::{Method, RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::discord::model::{Channel, Emoji, Id, Invite, Message, UserProfile};
+use crate::discord::model::{Channel, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, user_agent};
 use crate::uploads::{OutgoingFile, Progress, Source};
 
@@ -87,6 +87,16 @@ impl Rest {
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let token = self.token.read().expect("token lock").clone();
+        self.build(method, path, token)
+    }
+
+    /// A request as the login page sends it, without the account logged in: logging in another
+    /// account must not carry the current one's token.
+    fn anonymous(&self, method: Method, path: &str) -> RequestBuilder {
+        self.build(method, path, None)
+    }
+
+    fn build(&self, method: Method, path: &str, token: Option<String>) -> RequestBuilder {
         let referer = if token.is_some() { "https://discord.com/channels/@me" } else { "https://discord.com/login" };
         let mut builder = self
             .http
@@ -121,7 +131,7 @@ impl Rest {
             fingerprint: Option<String>,
         }
         let _ = self.http.get("https://discord.com/login").header(header::USER_AGENT, user_agent()).send().await;
-        let response = self.send(|| self.request(Method::GET, "/experiments?with_guild_experiments=true")).await?;
+        let response = self.send(|| self.anonymous(Method::GET, "/experiments?with_guild_experiments=true")).await?;
         let answer: Experiments = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
         *self.fingerprint.write().expect("fingerprint lock") = answer.fingerprint;
         Ok(())
@@ -156,10 +166,10 @@ impl Rest {
                     return Err(RestError::Captcha(Box::new(challenge)));
                 }
                 _ => {
-                    let message = body
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .map(str::to_owned)
+                    // A form's own message ("Login or password is invalid.") says more than the
+                    // top one ("Invalid Form Body").
+                    let message = form_error(&body)
+                        .or_else(|| body.get("message").and_then(|m| m.as_str()).map(str::to_owned))
                         .unwrap_or_else(|| format!("Discord answered {status}"));
                     return Err(RestError::Api(message));
                 }
@@ -429,11 +439,114 @@ impl Rest {
         }
         let body = json!({ "ticket": ticket });
         let response = self
-            .send(|| with_captcha(self.request(Method::POST, "/users/@me/remote-auth/login").json(&body), captcha))
+            .send(|| with_captcha(self.anonymous(Method::POST, "/users/@me/remote-auth/login").json(&body), captcha))
             .await?;
         let answer: Answer = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
         Ok(answer.encrypted_token)
     }
+
+    /// Changes the account's display name or avatar (`global_name`, `avatar` as a data URI or
+    /// null); answers the account as it is now.
+    pub async fn update_me(&self, changes: &serde_json::Value) -> Result<User, RestError> {
+        let response = self.send(|| self.request(Method::PATCH, "/users/@me").json(changes)).await?;
+        response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
+    }
+
+    /// Changes the account's profile: `pronouns`, `bio`, `banner` (a data URI or null).
+    pub async fn update_profile(&self, changes: &serde_json::Value) -> Result<(), RestError> {
+        self.send(|| self.request(Method::PATCH, "/users/@me/profile").json(changes)).await.map(|_| ())
+    }
+
+    /// The account's nickname in a server; `None` takes it away.
+    pub async fn set_nickname(&self, guild: Id, nick: Option<&str>) -> Result<(), RestError> {
+        let path = format!("/guilds/{guild}/members/@me");
+        self.send(|| self.request(Method::PATCH, &path).json(&json!({ "nick": nick }))).await.map(|_| ())
+    }
+
+    /// Logs in with an email or phone number and a password, as discord.com's login form does.
+    pub async fn login(&self, login: &str, password: &str, captcha: Option<&CaptchaAnswer>) -> Result<LoginAnswer, RestError> {
+        let body = json!({ "login": login, "password": password, "undelete": false, "login_source": null, "gift_code_sku_id": null });
+        let response = self.send(|| with_captcha(self.anonymous(Method::POST, "/auth/login").json(&body), captcha)).await?;
+        let answer: LoginAnswer = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(answer)
+    }
+
+    /// The second step of a login with two-factor authentication: a code from the app, a text
+    /// message or a backup code.
+    pub async fn login_mfa(&self, method: MfaMethod, ticket: &str, code: &str) -> Result<String, RestError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            token: String,
+        }
+        let body = json!({ "code": code, "ticket": ticket, "login_source": null, "gift_code_sku_id": null });
+        let path = format!("/auth/mfa/{}", method.path());
+        let response = self.send(|| self.anonymous(Method::POST, &path).json(&body)).await?;
+        let answer: Answer = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(answer.token)
+    }
+
+    /// Asks Discord to text the login code; answers the phone number as Discord masks it.
+    pub async fn login_send_sms(&self, ticket: &str) -> Result<String, RestError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            phone: String,
+        }
+        let body = json!({ "ticket": ticket });
+        let response = self.send(|| self.anonymous(Method::POST, "/auth/mfa/sms/send").json(&body)).await?;
+        let answer: Answer = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(answer.phone)
+    }
+}
+
+/// What `/auth/login` answers: the token, or a ticket for the second factor.
+#[derive(Debug, Deserialize)]
+pub struct LoginAnswer {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub mfa: bool,
+    #[serde(default)]
+    pub totp: bool,
+    #[serde(default)]
+    pub sms: bool,
+    #[serde(default)]
+    pub backup: bool,
+}
+
+/// How the second factor is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MfaMethod {
+    /// A code from an authenticator app.
+    App,
+    Sms,
+    /// One of the backup codes.
+    Backup,
+}
+
+impl MfaMethod {
+    fn path(self) -> &'static str {
+        match self {
+            MfaMethod::App => "totp",
+            MfaMethod::Sms => "sms",
+            MfaMethod::Backup => "backup",
+        }
+    }
+}
+
+/// The first message in a form error: Discord answers `{"errors": {"login": {"_errors":
+/// [{"message": "Login or password is invalid."}]}}}`.
+fn form_error(body: &serde_json::Value) -> Option<String> {
+    fn first(value: &serde_json::Value) -> Option<String> {
+        let object = value.as_object()?;
+        if let Some(message) = object.get("_errors").and_then(|errors| errors.get(0)).and_then(|error| error.get("message")).and_then(|m| m.as_str()) {
+            return Some(message.to_owned());
+        }
+        object.values().find_map(first)
+    }
+    first(body.get("errors")?)
 }
 
 /// Where in the client an action started, as discord.com tells Discord with friend requests.
@@ -476,6 +589,27 @@ fn with_captcha(mut request: RequestBuilder, captcha: Option<&CaptchaAnswer>) ->
 mod tests {
     use crate::discord::model::{Emoji, Id};
     use crate::discord::rest::{emoji_path, percent};
+
+    #[test]
+    fn form_errors_say_what_is_wrong() {
+        let body = serde_json::json!({
+            "code": 50035,
+            "message": "Invalid Form Body",
+            "errors": { "login": { "_errors": [{ "code": "INVALID_LOGIN", "message": "Login or password is invalid." }] } }
+        });
+        assert_eq!(crate::discord::rest::form_error(&body).as_deref(), Some("Login or password is invalid."));
+        assert_eq!(crate::discord::rest::form_error(&serde_json::json!({ "message": "x" })), None);
+    }
+
+    #[test]
+    fn login_answers_a_token_or_a_second_step() {
+        let token: crate::discord::rest::LoginAnswer = serde_json::from_str(r#"{"user_id":"1","token":"t","user_settings":{}}"#).unwrap();
+        assert_eq!(token.token.as_deref(), Some("t"));
+        let mfa: crate::discord::rest::LoginAnswer =
+            serde_json::from_str(r#"{"token":null,"mfa":true,"sms":false,"ticket":"k","backup":true,"totp":true,"webauthn":null}"#).unwrap();
+        assert!(mfa.token.is_none() && mfa.mfa && mfa.totp && mfa.backup && !mfa.sms);
+        assert_eq!(mfa.ticket.as_deref(), Some("k"));
+    }
 
     #[test]
     fn reaction_paths_are_encoded() {
