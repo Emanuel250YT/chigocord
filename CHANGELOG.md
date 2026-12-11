@@ -6,6 +6,8 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
 ### Added
 
 - Zoom from 50% to 200% at Discord's levels: Ctrl+mouse wheel, Ctrl+Plus and Ctrl+Minus,
@@ -21,6 +23,11 @@ All notable changes to Chigocord are listed here. The format follows
   selected message text works too now.
 - Links (in messages, Open in Browser) did not open: eframe was built without its links support.
 - Pasting a picture with Ctrl+V into the message box.
+
+### Security
+
+- Only `http` and `https` links are opened; any other scheme in a message or embed (`file:`,
+  `search-ms:` and the like) is ignored instead of being handed to Windows.
 
 ## [0.2.0] - 2026-12-10
 
@@ -90,6 +97,7 @@ The first release.
 - Notification-area icon, start with Windows, and memory handed back to Windows when hidden or
   in the background.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Emanuel250YT/chigocord/releases/tag/v0.1.0
