@@ -421,8 +421,16 @@ impl Rest {
         if !response.status().is_success() {
             return Err(RestError::Api(format!("sound {sound}: HTTP {}", response.status())));
         }
-        let bytes = response.bytes().await.map_err(|e| RestError::Api(e.to_string()))?;
-        Ok(bytes.to_vec())
+        // Read in pieces, so a file bigger than any sound is dropped without being held.
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| RestError::Api(e.to_string()))? {
+            if bytes.len() + chunk.len() > crate::soundboard::LARGEST_FILE {
+                return Err(RestError::Api(format!("sound {sound}: the file is too big")));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     /// Someone's profile: banner, about me, mutual servers and friends.
