@@ -434,13 +434,14 @@ pub enum Page {
     Voice,
     Chat,
     Notifications,
+    Overlay,
     Windows,
     Updates,
 }
 
 impl Page {
     const USER: [Page; 2] = [Page::Account, Page::Profiles];
-    const APP: [Page; 6] = [Page::Appearance, Page::Voice, Page::Chat, Page::Notifications, Page::Windows, Page::Updates];
+    const APP: [Page; 7] = [Page::Appearance, Page::Voice, Page::Chat, Page::Notifications, Page::Overlay, Page::Windows, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -450,6 +451,7 @@ impl Page {
             Page::Voice => "Voice & Video",
             Page::Chat => "Chat & GIFs",
             Page::Notifications => "Notifications",
+            Page::Overlay => "Overlay",
             Page::Windows => "Windows Settings",
             Page::Updates => "Updates",
         }
@@ -551,6 +553,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                         gif_search(app, ui, &mut settings);
                     }
                     Page::Notifications => notifications(app, ui, &mut settings),
+                    Page::Overlay => overlay(app, ui, &mut settings),
                     Page::Windows => windows(app, ui, &mut settings),
                     Page::Updates => {
                         row(
@@ -830,6 +833,113 @@ fn notifications(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Set
     if response.drag_stopped() && playing {
         app.ring_test = Some(ring_test(settings));
     }
+}
+
+/// Settings > Overlay: turning it on, its key and corner, and what it shows.
+fn overlay(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
+    section(ui, "OVERLAY");
+    row(
+        ui,
+        "Show the overlay",
+        "Shows your call and new messages over games, in a small see-through window that never takes the focus and lets clicks through. It shows over games in borderless or windowed mode; a game in exclusive full screen covers it.",
+        &mut settings.overlay,
+        true,
+    );
+    let on = settings.overlay;
+    row(
+        ui,
+        "Only over full-screen programs",
+        "Leaves ordinary windows alone: the overlay shows over games and videos that fill the screen.",
+        &mut settings.overlay_full_screen_only,
+        on,
+    );
+    overlay_key(app, ui, settings, on);
+    ui.label(RichText::new("Corner").size(15.5).color(if on { theme::BRIGHT } else { theme::FAINT }));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for corner in crate::overlay::Corner::ALL {
+            let selected = settings.overlay_corner == corner;
+            let color = if selected { Color32::WHITE } else { theme::TEXT };
+            let button = egui::Button::new(RichText::new(corner.label()).size(13.5).color(color))
+                .fill(if selected { theme::ACCENT } else { theme::SELECTED })
+                .min_size(vec2(0.0, 30.0));
+            if ui.add_enabled(on, button).clicked() {
+                settings.overlay_corner = corner;
+            }
+        }
+    });
+    ui.add_space(20.0);
+    section(ui, "WHAT IT SHOWS");
+    row(ui, "Your call", "Who is in your call, lit while they talk, with their mute and deafen state.", &mut settings.overlay_voice, on);
+    let voice = on && settings.overlay_voice;
+    row(ui, "Only people talking", "Lists people only while they talk.", &mut settings.overlay_voice_talking_only, voice);
+    row(
+        ui,
+        "New messages",
+        "For a few seconds: messages in the channel open in Chigocord, your direct messages and messages that mention you. Muted channels and servers stay quiet.",
+        &mut settings.overlay_messages,
+        on,
+    );
+    volume_slider(ui, "Background Opacity", &mut settings.overlay_opacity, on);
+}
+
+/// The overlay's key: a click, then the keys to use. Escape leaves it as it was.
+fn overlay_key(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings, on: bool) {
+    // Waiting for keys, and whether the last ones could not be used.
+    let state_id = egui::Id::unique("overlay-key-recording");
+    let (mut recording, mut refused) = ui.ctx().data(|data| data.get_temp::<(bool, bool)>(state_id)).unwrap_or_default();
+    recording &= on;
+    if recording {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => Some((*key, *physical_key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, physical, modifiers)) = pressed {
+            if key == egui::Key::Escape {
+                recording = false;
+            } else if let Some(hotkey) = crate::overlay::Hotkey::from_press(key, physical, modifiers) {
+                settings.overlay_key = hotkey;
+                recording = false;
+            } else if !matches!(key, egui::Key::Enter | egui::Key::Tab) {
+                refused = true;
+            }
+        }
+    }
+    let color = if on { theme::BRIGHT } else { theme::FAINT };
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width() - 200.0);
+            ui.label(RichText::new("Chat Key").size(15.5).color(color));
+            let help = "Press it in a game to read and answer the chat in the overlay; press it again or Escape to go back to the game.";
+            ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if recording { "Press the keys…".to_owned() } else { settings.overlay_key.label() };
+            let color = if recording { Color32::WHITE } else { theme::BRIGHT };
+            let button = egui::Button::new(RichText::new(label).size(14.0).color(color))
+                .fill(if recording { theme::ACCENT } else { theme::SELECTED })
+                .min_size(vec2(180.0, 34.0));
+            if ui.add_enabled(on, button).clicked() {
+                recording = !recording;
+                refused = false;
+            }
+        });
+    });
+    refused &= recording;
+    if refused {
+        ui.label(RichText::new("Use Ctrl or Alt with it, or a function key alone.").size(13.0).color(theme::YELLOW));
+    } else if app.overlay.key_taken && on && !recording {
+        ui.label(RichText::new("Another program already uses this key: choose another.").size(13.0).color(theme::YELLOW));
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(state_id, (recording, refused)));
+    ui.add_space(8.0);
+    if ui.add_enabled(on, egui::Button::new("Open the Chat").min_size(vec2(120.0, 32.0))).clicked() {
+        crate::ui::overlay::open(app);
+    }
+    ui.add_space(20.0);
 }
 
 fn ring_test(settings: &crate::settings::Settings) -> (crate::ringer::Ringer, std::time::Instant) {

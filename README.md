@@ -209,6 +209,14 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 - Runs in the notification area: closing the window keeps it connected (optional), and it can
   start with Windows, minimized. Settings live in `settings.json`.
 - Settings as a full page in categories, as in Discord.
+- An overlay for playing on one screen (Settings > Overlay, off by default): a small
+  see-through window over the game shows who is in your call, lit while they talk, and new
+  messages for a few seconds. It never takes the focus and lets clicks through, and only shows
+  over full-screen programs if you like. A key (Ctrl+Shift+O, or your own) opens the chat in it
+  to read and answer without leaving the game; the key again or Escape goes back. It is a
+  window of its own, never injected into the game, so it shows over borderless and windowed
+  games but not over exclusive full screen. While it is off nothing of it runs, and while it
+  has nothing to show it has no window.
 - Zoom from 50% to 200%, at Discord's levels: Ctrl+mouse wheel or Ctrl+Plus and Ctrl+Minus,
   Ctrl+0 to reset, or the settings; it is remembered.
 - Light on memory: only the pictures on screen are loaded, and those not drawn for 20 seconds
@@ -255,7 +263,7 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-quiet
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-quiet
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo run --release -- --probe-screen shot.png   # what screen capture sees on the main monitor
@@ -283,6 +291,10 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   cleans the microphone. `src/soundboard.rs` decodes soundboard sounds (symphonia) for the
   speakers' mix, `src/ringer.rs` synthesizes the ringtones, and `src/attention.rs` flashes the
   taskbar button and places the incoming-call window.
+- `src/overlay.rs`, `src/ui/overlay.rs`: the overlay. The first holds its key
+  (`RegisterHotKey`) and a hook on the window in front (`SetWinEventHook`) on one sleeping
+  thread, tells full-screen programs apart, and places the window; the second draws the call,
+  the new messages and the chat.
 - `src/stream/`: screen sharing. `capture.rs` (DXGI duplication, grid, scaling to NV12, pointer),
   `encoder.rs` (Media Foundation H.264 on NVENC, AMF, Quick Sync or the CPU), `rate.rs` (the
   bitrate against packet loss), `rtp.rs` (H.264

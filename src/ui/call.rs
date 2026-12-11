@@ -24,7 +24,7 @@ fn strike(ui: &Ui, center: Pos2, size: f32, background: Color32) {
     ui.painter().line_segment(line, Stroke::new(2.0, theme::RED));
 }
 
-fn avatar(ui: &Ui, rect: Rect, user: Option<&User>, name: &str) {
+pub(crate) fn avatar(ui: &Ui, rect: Rect, user: Option<&User>, name: &str) {
     match user {
         Some(user) => egui::Image::from_uri(user.avatar_url(128))
             .corner_radius(rect.width() / 2.0)
@@ -83,7 +83,7 @@ pub fn device_buttons(app: &mut App, ui: &mut Ui, right: f32, y: f32) -> f32 {
 }
 
 /// Someone in voice as a `User`, even when only their id is known.
-fn voice_user(app: &App, id: Id, name: &str) -> User {
+pub(crate) fn voice_user(app: &App, id: Id, name: &str) -> User {
     app.store.person(id).cloned().unwrap_or_else(|| User { id, username: name.to_owned(), ..Default::default() })
 }
 

@@ -60,6 +60,21 @@ pub struct Settings {
     pub soundboard_volume: f32,
     /// Emoji reactions others send in a call float over their tiles.
     pub voice_reactions: bool,
+    /// The overlay over games: the call and new messages in a see-through window.
+    pub overlay: bool,
+    /// The key that opens the overlay's chat from a game.
+    pub overlay_key: crate::overlay::Hotkey,
+    pub overlay_corner: crate::overlay::Corner,
+    /// Shown only over programs that fill the screen (games, videos), not ordinary windows.
+    pub overlay_full_screen_only: bool,
+    /// Who is in the call.
+    pub overlay_voice: bool,
+    /// Only the people talking.
+    pub overlay_voice_talking_only: bool,
+    /// New messages for a few seconds.
+    pub overlay_messages: bool,
+    /// How opaque its cards are (0..1).
+    pub overlay_opacity: f32,
 }
 
 impl Settings {
@@ -106,6 +121,14 @@ impl Default for Settings {
             soundboard_sounds: true,
             soundboard_volume: 0.8,
             voice_reactions: true,
+            overlay: false,
+            overlay_key: crate::overlay::Hotkey::default(),
+            overlay_corner: crate::overlay::Corner::TopLeft,
+            overlay_full_screen_only: true,
+            overlay_voice: true,
+            overlay_voice_talking_only: false,
+            overlay_messages: true,
+            overlay_opacity: 0.8,
             last_version: None,
         }
     }
