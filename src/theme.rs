@@ -95,6 +95,12 @@ pub mod glyph {
     pub const FOLDER: &str = "\u{E838}";
     pub const RETRY: &str = "\u{E72C}";
     pub const DOCUMENT: &str = "\u{E8A5}";
+    /// A music note: the soundboard.
+    pub const SOUNDBOARD: &str = "\u{E8D6}";
+    pub const EMOJI: &str = "\u{E76E}";
+    pub const SPEAKER: &str = "\u{E767}";
+    pub const POP_OUT: &str = "\u{E8A7}";
+    pub const FULL_SCREEN: &str = "\u{E740}";
 }
 
 pub fn icon(size: f32) -> FontId {

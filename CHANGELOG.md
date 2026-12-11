@@ -17,6 +17,16 @@ All notable changes to Chigocord are listed here. The format follows
 - Settings > Profiles: change your display name, pronouns, avatar, banner (with Nitro) and about
   me with a live preview, and your nickname in each server. Pictures are cropped from the middle
   to their shape and scaled down before they are sent.
+- Call notifications: incoming calls ring, flash the taskbar button, and while Chigocord is not
+  in front show a small card in the bottom-right corner of the screen to accept or decline,
+  without taking the focus or covering full-screen games. Calls you start ring back softly.
+  Settings > Notifications turns each part off and sets the ringtone's volume.
+- Ring the members of a group who are not in its call, one by one, from the call's view.
+- Soundboard and voice reactions in calls: play your server's sounds or Discord's defaults,
+  preview them alone, and send an emoji that floats up over your tile. Others' sounds and
+  reactions show too; Settings > Voice & Video turns them off and sets the sounds' volume, and
+  the people you muted stay silent.
+- Your stream's preview pops out into a window of its own or full screen (double-click or F11).
 
 - Files in messages can be downloaded: a file card with a download button, and a button over
   pictures and GIFs on hover. Downloads go to the Windows Downloads folder with their progress
@@ -30,8 +40,13 @@ All notable changes to Chigocord are listed here. The format follows
 
 ### Changed
 
-- Settings are a full page with categories (My Account, Appearance, Voice & Video, Chat & GIFs,
-  Windows Settings, Updates) instead of a window over the chat; Escape or the X goes back.
+- Settings are a full page with categories (My Account, Profiles, Appearance, Voice & Video,
+  Chat & GIFs, Notifications, Windows Settings, Updates) instead of a window over the chat;
+  Escape or the X goes back.
+- Your stream's preview is made at the size it is drawn instead of a 480-pixel thumbnail, 30
+  times a second when it is big, on a thread of its own so the stream never waits for it, and
+  shrinking averages the picture so small text stays readable. Nothing is made while no view
+  shows it.
 - A consistent spacing scale across the app: the chat, its header and the message box keep the
   same margin on both sides, and right-click menus, dialogs, reactions and the reaction picker
   have more room and one look.

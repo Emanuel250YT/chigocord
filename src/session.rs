@@ -39,6 +39,17 @@ pub enum Command {
     SwitchAccount(Id),
     /// Deletes an account's kept token (logging out of it).
     ForgetAccount(Id),
+    /// Asks for Discord's soundboard sounds (`None`) or a server's; they come back as
+    /// `Event::Sounds`.
+    LoadSounds(Option<Id>),
+    /// Plays a soundboard sound for everyone in the call; `guild` is the sound's server.
+    SendSound { channel: Id, sound: Id, guild: Option<Id> },
+    /// An emoji over the account's tile for everyone in the call.
+    VoiceReaction { channel: Id, emoji: Emoji },
+    /// Plays a sound someone played, here only, at `volume` (0..1).
+    PlaySound { sound: Id, volume: f32 },
+    /// A sound downloaded and decoded, ready to play (internal).
+    SoundReady(Vec<f32>),
     /// Saves profile changes; the answer comes back as `Event::ProfileSaved`.
     SaveProfile(Box<ProfileChanges>),
     OpenChannel { guild: Option<Id>, channel: Id },
@@ -78,6 +89,8 @@ pub enum Command {
     JoinVoice { guild: Option<Id>, channel: Id },
     /// Starts a call in a direct message and rings the others.
     StartCall(Id),
+    /// Rings these people for the call going on in a group.
+    Ring { channel: Id, users: Vec<Id> },
     DeclineCall(Id),
     LeaveVoice,
     SetMute(bool),
@@ -105,6 +118,8 @@ pub enum Event {
     /// Profile changes saved (with the account as it is now, when its name or avatar changed),
     /// or why not.
     ProfileSaved(Result<Option<Box<User>>, String>),
+    /// Discord's soundboard sounds (`guild: None`) or a server's.
+    Sounds { guild: Option<Id>, sounds: Vec<crate::soundboard::Sound> },
     Gateway(GatewayEvent),
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     Sent { channel: Id, nonce: String, result: Result<Box<Message>, String> },
@@ -276,6 +291,8 @@ async fn run(
     let mut current_token = token.clone();
     let mut login_task: Option<JoinHandle<()>> = None;
     let mut mfa_ticket: Option<String> = None;
+    // Soundboard files played lately, so a sound played again is not downloaded again.
+    let sound_files: Arc<std::sync::Mutex<std::collections::HashMap<Id, Arc<Vec<u8>>>>> = Arc::default();
     match token {
         Some(token) => {
             rest.set_token(Some(token.clone()));
@@ -425,6 +442,69 @@ async fn run(
             Command::ForgetAccount(id) => {
                 tokio::task::spawn_blocking(move || secrets::delete_account_token(id));
             }
+            Command::LoadSounds(guild) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let result = match guild {
+                        None => rest.default_sounds().await,
+                        Some(guild) => rest.guild_sounds(guild).await,
+                    };
+                    match result {
+                        Ok(sounds) => sink.send(Event::Sounds { guild, sounds }),
+                        Err(error) => crate::cache::debug_log(&format!("soundboard sounds: {error}")),
+                    }
+                });
+            }
+            Command::SendSound { channel, sound, guild } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.send_sound(channel, sound, guild).await {
+                        sink.send(Event::Notice(format!("Couldn't play that sound: {error}")));
+                    }
+                });
+            }
+            Command::VoiceReaction { channel, emoji } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.voice_reaction(channel, &emoji).await {
+                        sink.send(Event::Notice(format!("Couldn't send that reaction: {error}")));
+                    }
+                });
+            }
+            Command::PlaySound { sound, volume } => {
+                let (rest, loopback, files) = (rest.clone(), loopback.clone(), sound_files.clone());
+                tokio::spawn(async move {
+                    let kept = files.lock().expect("sound files lock").get(&sound).cloned();
+                    let bytes = match kept {
+                        Some(bytes) => bytes,
+                        None => match rest.sound_file(sound).await {
+                            Ok(bytes) => {
+                                let bytes = Arc::new(bytes);
+                                let mut files = files.lock().expect("sound files lock");
+                                // A handful of short files at most; the oldest go all at once.
+                                if files.len() >= 24 {
+                                    files.clear();
+                                }
+                                files.insert(sound, bytes.clone());
+                                bytes
+                            }
+                            Err(error) => {
+                                crate::cache::debug_log(&format!("soundboard: {error}"));
+                                return;
+                            }
+                        },
+                    };
+                    let decoded = tokio::task::spawn_blocking(move || crate::soundboard::decode(bytes.to_vec(), volume)).await;
+                    match decoded {
+                        Ok(Ok(stereo)) => {
+                            let _ = loopback.send(Command::SoundReady(stereo));
+                        }
+                        Ok(Err(error)) => crate::cache::debug_log(&format!("soundboard {sound}: {error}")),
+                        Err(_) => {}
+                    }
+                });
+            }
+            Command::SoundReady(stereo) => link.play_sound(stereo),
             Command::SaveProfile(changes) => {
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
@@ -654,6 +734,14 @@ async fn run(
                     // Joining creates the call; ring once it exists.
                     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                     if let Err(error) = rest.ring(channel, None).await {
+                        crate::cache::debug_log(&format!("ring failed: {error}"));
+                    }
+                });
+            }
+            Command::Ring { channel, users } => {
+                let rest = rest.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = rest.ring(channel, Some(users)).await {
                         crate::cache::debug_log(&format!("ring failed: {error}"));
                     }
                 });

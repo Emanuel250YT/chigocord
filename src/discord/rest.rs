@@ -376,6 +376,55 @@ impl Rest {
         self.send(|| self.request(method.clone(), &path)).await.map(|_| ())
     }
 
+    /// Discord's own soundboard sounds, which everyone can play.
+    pub async fn default_sounds(&self) -> Result<Vec<crate::soundboard::Sound>, RestError> {
+        let response = self.send(|| self.request(Method::GET, "/soundboard-default-sounds")).await?;
+        response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
+    }
+
+    /// A server's own soundboard sounds.
+    pub async fn guild_sounds(&self, guild: Id) -> Result<Vec<crate::soundboard::Sound>, RestError> {
+        #[derive(serde::Deserialize)]
+        struct Items {
+            #[serde(default)]
+            items: Vec<crate::soundboard::Sound>,
+        }
+        let path = format!("/guilds/{guild}/soundboard-sounds");
+        let response = self.send(|| self.request(Method::GET, &path)).await?;
+        let items: Items = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(items.items)
+    }
+
+    /// Plays a soundboard sound for everyone in the voice channel or call the account is in.
+    pub async fn send_sound(&self, channel: Id, sound: Id, source_guild: Option<Id>) -> Result<(), RestError> {
+        let path = format!("/channels/{channel}/send-soundboard-sound");
+        let body = json!({ "sound_id": sound.to_string(), "source_guild_id": source_guild.map(|g| g.to_string()) });
+        self.send(|| self.request(Method::POST, &path).json(&body)).await.map(|_| ())
+    }
+
+    /// An emoji floating over the account's tile for everyone in the voice channel or call
+    /// (the basic animation, which needs no Nitro).
+    pub async fn voice_reaction(&self, channel: Id, emoji: &Emoji) -> Result<(), RestError> {
+        let path = format!("/channels/{channel}/voice-channel-effects");
+        let body = json!({
+            "emoji_id": emoji.id.map(|id| id.to_string()),
+            "emoji_name": emoji.name,
+            "animation_type": 1,
+            "animation_id": 0,
+        });
+        self.send(|| self.request(Method::POST, &path).json(&body)).await.map(|_| ())
+    }
+
+    /// A soundboard sound's file (no account needed: it is on Discord's CDN).
+    pub async fn sound_file(&self, sound: Id) -> Result<Vec<u8>, RestError> {
+        let response = self.http.get(crate::soundboard::url(sound)).send().await.map_err(|e| RestError::Api(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(RestError::Api(format!("sound {sound}: HTTP {}", response.status())));
+        }
+        let bytes = response.bytes().await.map_err(|e| RestError::Api(e.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
     /// Someone's profile: banner, about me, mutual servers and friends.
     pub async fn profile(&self, user: Id, guild: Option<Id>) -> Result<UserProfile, RestError> {
         let mut path = format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends=true");

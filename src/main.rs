@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod attention;
 mod audio;
 mod accounts;
 mod cache;
@@ -22,8 +23,10 @@ mod media;
 mod secrets;
 mod session;
 mod settings;
+mod soundboard;
 mod state;
 mod stream;
+mod ringer;
 mod theme;
 mod tray;
 mod uploads;
@@ -112,6 +115,20 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // `--probe-screen <png> [left top width height]`
+    if let Some(i) = args.iter().position(|a| a == "--probe-screen") {
+        let path = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("screen.png"));
+        let numbers: Vec<u32> = args.iter().skip(i + 2).take(4).filter_map(|s| s.parse().ok()).collect();
+        let area = <[u32; 4]>::try_from(numbers).ok();
+        match stream::probe_screen(&path, area) {
+            Ok(report) => println!("screen probe ok: {report}"),
+            Err(error) => {
+                eprintln!("screen probe failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // `--probe-stream <file.h264> [seconds] [--all-screens] [--encoder nvidia|amd|intel|software]`
     if let Some(i) = args.iter().position(|a| a == "--probe-stream") {
         let path = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("probe.h264"));
@@ -163,6 +180,11 @@ fn main() -> eframe::Result {
         "--demo-add-account",
         "--demo-switcher",
         "--demo-unsaved",
+        "--demo-call-window",
+        "--demo-group-call",
+        "--demo-soundboard",
+        "--demo-voice-reactions",
+        "--demo-stream-window",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -227,7 +249,7 @@ fn main() -> eframe::Result {
                 app.enter_demo();
                 // The demo rings with a call from Leo; the other screens and `--demo-quiet`
                 // (for screenshots) start with it declined.
-                if demo_screen.is_some() || args.iter().any(|a| a == "--demo-quiet") {
+                if (demo_screen.is_some() && demo_screen != Some("--demo-call-window")) || args.iter().any(|a| a == "--demo-quiet") {
                     app.declined.extend(app.store.incoming_call());
                 }
                 match demo_screen {
@@ -257,6 +279,22 @@ fn main() -> eframe::Result {
                     Some("--demo-add-account") => {
                         app.add_account();
                         app.qr = app::QrState::Code("https://discord.com/ra/chigocord-demo-code".into());
+                    }
+                    Some("--demo-call-window") => app.demo_call_window = true,
+                    Some("--demo-group-call") => demo::group_call(&mut app),
+                    Some("--demo-soundboard") => {
+                        app.open_call_view();
+                        ui::soundboard::open(&cc.egui_ctx, "soundboard");
+                    }
+                    Some("--demo-stream-window") => {
+                        let monitors = ui::share::Picker::demo().monitors;
+                        app.go_live(monitors, stream::Quality::P1080Smooth);
+                        app.open_call_view();
+                        app.stream_window = Some(false);
+                    }
+                    Some("--demo-voice-reactions") => {
+                        app.open_call_view();
+                        demo::voice_reactions(&mut app);
                     }
                     Some("--demo-unsaved") => {
                         app.settings_open = true;
@@ -347,6 +385,7 @@ fn main() -> eframe::Result {
                 app.updater = updater;
             }
             app.start_hidden = start_hidden && app.tray.is_some();
+            app.call_window_inline = app.demo_call_window && screenshot.is_some();
             app.screenshot = screenshot;
             Ok(Box::new(app))
         }),

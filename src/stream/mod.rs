@@ -84,10 +84,13 @@ pub struct Request {
     pub preview: Arc<Preview>,
 }
 
-/// A small copy of what is being streamed, so the person sees it in the app, about ten a second.
+/// A copy of what is being streamed, so the person sees it in the app: as big as the app draws
+/// it, 30 a second when big and 10 when small, and none while nothing shows it.
 #[derive(Default)]
 pub struct Preview {
-    frame: Mutex<Option<PreviewFrame>>,
+    frame: Mutex<Option<Arc<PreviewFrame>>>,
+    /// How wide (pixels) the app draws it, and when it last said so.
+    asked: Mutex<Option<(u32, Instant)>>,
 }
 
 #[derive(Clone)]
@@ -113,34 +116,85 @@ impl PartialEq for Preview {
 
 impl Preview {
     /// The newest picture, when it is newer than `seen`.
-    pub fn newer_than(&self, seen: u64) -> Option<PreviewFrame> {
+    pub fn newer_than(&self, seen: u64) -> Option<Arc<PreviewFrame>> {
         self.frame.lock().ok()?.as_ref().filter(|f| f.serial > seen).cloned()
     }
 
     pub fn put(&self, width: u32, height: u32, rgba: Vec<u8>) {
         if let Ok(mut frame) = self.frame.lock() {
             let serial = frame.as_ref().map_or(1, |f| f.serial + 1);
-            *frame = Some(PreviewFrame { serial, width, height, rgba });
+            *frame = Some(Arc::new(PreviewFrame { serial, width, height, rgba }));
+        }
+    }
+
+    /// The app draws the preview `width` pixels wide this frame (the widest place wins).
+    pub fn want(&self, width: u32) {
+        if let Ok(mut asked) = self.asked.lock() {
+            let width = match *asked {
+                Some((before, at)) if at.elapsed() < Duration::from_millis(100) => before.max(width),
+                _ => width,
+            };
+            *asked = Some((width, Instant::now()));
+        }
+    }
+
+    /// How often a new preview comes: 30 a second when it is drawn big, else 10.
+    pub fn interval(&self) -> Duration {
+        match self.wanted() {
+            Some(width) if width >= PREVIEW_BIG => Duration::from_millis(33),
+            _ => Duration::from_millis(100),
+        }
+    }
+
+    /// How wide to make previews; `None` once nothing has drawn one for a second.
+    fn wanted(&self) -> Option<u32> {
+        let asked = *self.asked.lock().ok()?;
+        asked.filter(|(_, at)| at.elapsed() < Duration::from_secs(1)).map(|(width, _)| width)
+    }
+
+    /// Lets go of the last picture (nothing shows it any more).
+    fn clear(&self) {
+        if let Ok(mut frame) = self.frame.lock()
+            && let Some(old) = frame.take()
+        {
+            *frame = Some(Arc::new(PreviewFrame { serial: old.serial, width: 0, height: 0, rgba: Vec::new() }));
         }
     }
 }
 
-/// The widest preview kept.
-const PREVIEW_WIDTH: u32 = 480;
+/// The narrowest and widest previews made.
+const PREVIEW_NARROWEST: u32 = 160;
+const PREVIEW_WIDEST: u32 = 2560;
+/// Wider than this, the preview is big on screen and comes 30 times a second instead of 10.
+const PREVIEW_BIG: u32 = 400;
 
 /// An NV12 picture (BT.601, limited range, as the encoder gets it) scaled down to at most
-/// `max_width` wide, as RGBA.
+/// `max_width` wide, as RGBA. Shrinking averages four samples per pixel, so small text stays
+/// readable instead of breaking into stray pixels.
 pub fn thumbnail(nv12: &[u8], width: u32, height: u32, max_width: u32) -> (u32, u32, Vec<u8>) {
     let scale = (width as f32 / max_width as f32).max(1.0);
     let (out_w, out_h) = (((width as f32 / scale) as u32).max(1), ((height as f32 / scale) as u32).max(1));
     let (w, h) = (width as usize, height as usize);
     let chroma = &nv12[w * h..];
+    // Four luma samples a quarter of a pixel's footprint around its center; one when not shrinking.
+    let spread = if scale > 1.01 { scale / 4.0 } else { 0.0 };
+    let at = |v: f32, most: usize| (v.max(0.0) as usize).min(most - 1);
     let mut rgba = Vec::with_capacity(out_w as usize * out_h as usize * 4);
     for ty in 0..out_h {
-        let y = (((ty as f32 + 0.5) * scale) as usize).min(h - 1);
+        let cy = (ty as f32 + 0.5) * scale;
+        let y = at(cy, h);
+        let (y0, y1) = (at(cy - spread, h), at(cy + spread, h));
         for tx in 0..out_w {
-            let x = (((tx as f32 + 0.5) * scale) as usize).min(w - 1);
-            let luma = 1.164 * (f32::from(nv12[y * w + x]) - 16.0);
+            let cx = (tx as f32 + 0.5) * scale;
+            let x = at(cx, w);
+            let luma = if spread > 0.0 {
+                let (x0, x1) = (at(cx - spread, w), at(cx + spread, w));
+                let sum = u32::from(nv12[y0 * w + x0]) + u32::from(nv12[y0 * w + x1]) + u32::from(nv12[y1 * w + x0]) + u32::from(nv12[y1 * w + x1]);
+                sum as f32 / 4.0
+            } else {
+                f32::from(nv12[y * w + x])
+            };
+            let luma = 1.164 * (luma - 16.0);
             let at = (y / 2) * w + (x / 2) * 2;
             let (u, v) = (f32::from(chroma[at]) - 128.0, f32::from(chroma[at + 1]) - 128.0);
             let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
@@ -425,6 +479,25 @@ fn produce(
     };
     let (width, height) = capturer.size();
     let _ = started.send(Ok(Started { name: encoder.name.clone(), hardware: encoder.hardware, width, height, fps, bitrate }));
+    // Previews are made on a thread of their own, so a big one never slows the stream: this
+    // loop hands over a copy of the picture and goes on; while one is being made, new ones are
+    // skipped. The thread ends with this function.
+    let (preview_tx, preview_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32)>(1);
+    let preview_busy = Arc::new(AtomicBool::new(false));
+    {
+        let preview = request.preview.clone();
+        let busy = preview_busy.clone();
+        let spawned = std::thread::Builder::new().name("stream-preview".into()).spawn(move || {
+            while let Ok((nv12, most)) = preview_rx.recv() {
+                let (w, h, rgba) = thumbnail(&nv12, width, height, most);
+                preview.put(w, h, rgba);
+                busy.store(false, Ordering::Release);
+            }
+        });
+        if let Err(error) = spawned {
+            crate::cache::debug_log(&format!("stream preview thread: {error}"));
+        }
+    }
 
     let mut sets = ParameterSets::default();
     if let Some(header) = encoder.sequence_header() {
@@ -494,10 +567,24 @@ fn produce(
             Ok(picture) => picture,
             Err(error) => return fail(error),
         };
-        if previewed.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
-            previewed = Some(Instant::now());
-            let (w, h, rgba) = thumbnail(picture, width, height, PREVIEW_WIDTH);
-            request.preview.put(w, h, rgba);
+        match request.preview.wanted() {
+            // The picture is copied only when the preview thread is free to take it.
+            Some(wanted)
+                if previewed.is_none_or(|at| at.elapsed() >= request.preview.interval())
+                    && !preview_busy.swap(true, Ordering::AcqRel) =>
+            {
+                previewed = Some(Instant::now());
+                if preview_tx.try_send((picture.to_vec(), wanted.clamp(PREVIEW_NARROWEST, PREVIEW_WIDEST))).is_err() {
+                    preview_busy.store(false, Ordering::Release);
+                }
+            }
+            Some(_) => {}
+            // Nothing shows the preview: none is made, and the last one leaves memory.
+            None if previewed.is_some() => {
+                previewed = None;
+                request.preview.clear();
+            }
+            None => {}
         }
         let force = keyframe.swap(false, Ordering::Relaxed);
         let units = match encoder.encode(picture, force, (elapsed.as_nanos() / 100) as i64) {
@@ -514,6 +601,28 @@ fn produce(
             }
         }
     }
+}
+
+/// `--probe-screen <png> [left top width height]`: the main screen as the stream capture sees it
+/// (desktop duplication, so OpenGL and Direct3D windows show too), saved as a picture; for
+/// checking windows such as the incoming-call one, which other screenshot tools see blank.
+pub fn probe_screen(path: &std::path::Path, area: Option<[u32; 4]>) -> anyhow::Result<String> {
+    let monitor = capture::monitors().into_iter().next().ok_or_else(|| anyhow::anyhow!("no screen"))?;
+    let mut capturer = capture::Capturer::new(std::slice::from_ref(&monitor), (monitor.width, monitor.height))?;
+    let (width, height) = capturer.size();
+    // The first picture comes with the first change on screen; give it a moment.
+    let mut nv12 = Vec::new();
+    for _ in 0..10 {
+        nv12 = capturer.frame()?.to_vec();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (_, _, rgba) = thumbnail(&nv12, width, height, width);
+    let mut picture = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(|| anyhow::anyhow!("bad picture size"))?;
+    if let Some([left, top, w, h]) = area {
+        picture = image::imageops::crop_imm(&picture, left, top, w.min(width.saturating_sub(left)), h.min(height.saturating_sub(top))).to_image();
+    }
+    picture.save(path)?;
+    Ok(format!("{}x{} from {}", picture.width(), picture.height(), monitor.name))
 }
 
 /// `--probe-stream`: captures and encodes for a while exactly as a stream does (the same thread,
@@ -543,6 +652,8 @@ pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Q
     let (mut count, mut bytes, mut packets, mut keyframes, mut forced) = (0usize, 0usize, 0usize, 0usize, false);
     let (mut first_half, mut reported) = (0usize, begin);
     while begin.elapsed() < Duration::from_secs(seconds) {
+        // Shown big, as in a popped-out window.
+        preview.want(1280);
         // Halfway, ask for a keyframe as a new viewer would.
         if !forced && begin.elapsed() > Duration::from_secs(seconds) / 2 {
             keyframe.store(true, Ordering::Relaxed);
@@ -570,7 +681,7 @@ pub fn probe(path: &std::path::Path, seconds: u64, all_screens: bool, quality: Q
     if let Some(error) = failure.lock().ok().and_then(|f| f.clone()) {
         anyhow::bail!(error);
     }
-    let preview = match preview.newer_than(0) {
+    let preview = match preview.newer_than(0).filter(|frame| frame.width > 0) {
         Some(frame) => format!("{}x{}", frame.width, frame.height),
         None => "none".into(),
     };
@@ -609,6 +720,19 @@ mod tests {
         assert_eq!(nal_units(&fixed), vec![&[0x67, 1][..], &[0x68, 2][..], &[0x65, 4][..]]);
         let delta = annex_b([&[0x41u8, 5][..]]);
         assert_eq!(sets.complete(delta.clone()), delta);
+    }
+
+    #[test]
+    fn shrunk_previews_average_fine_detail() {
+        // One-pixel black and white stripes, halved: grey, not black or white stripes.
+        let (w, h) = (8u32, 4u32);
+        let mut nv12: Vec<u8> = (0..w * h).map(|i| if i % 2 == 0 { 16 } else { 235 }).collect();
+        nv12.extend(std::iter::repeat_n(128, (w * h / 2) as usize));
+        let (tw, th, rgba) = thumbnail(&nv12, w, h, 4);
+        assert_eq!((tw, th), (4, 2));
+        for pixel in rgba.chunks(4) {
+            assert!((100..=155).contains(&pixel[0]), "{pixel:?}");
+        }
     }
 
     #[test]

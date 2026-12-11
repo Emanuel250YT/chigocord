@@ -294,3 +294,54 @@ pub fn fill(store: &mut Store) -> View {
     store.reindex();
     View::Guild { guild: Id(10), channel: Some(Id(101)) }
 }
+
+/// `--demo-group-call`: this account and Ana in the Weekend crew group's call; Leo can be rung.
+pub fn group_call(app: &mut crate::app::App) {
+    let group = Id(502);
+    let Some(me) = app.store.me.clone() else { return };
+    let Some(ana) = app.store.people.values().find(|u| u.username == "ana").cloned() else { return };
+    let states: Vec<VoiceState> =
+        [&me, &ana].iter().map(|u| VoiceState { channel_id: Some(group), user_id: u.id, ..Default::default() }).collect();
+    for state in &states {
+        app.store.voice_state_update(state.clone());
+    }
+    app.store.call_upsert(Call { channel_id: group, ringing: Vec::new(), voice_states: states });
+    let speaking = std::iter::once(ana.id).collect();
+    app.call = Some(crate::app::Call { guild: None, channel: group, state: crate::voice::CallState::Connected, speaking });
+    app.open_dm(group);
+}
+
+/// The soundboard of the demo: a few sounds of its own (no files: the demo plays nothing) and
+/// two of the Rust Club server's.
+pub fn sounds() -> std::collections::BTreeMap<Option<Id>, Vec<crate::soundboard::Sound>> {
+    let sound = |id: u64, name: &str, emoji: &str, guild: Option<Id>| crate::soundboard::Sound {
+        sound_id: Id(id),
+        name: name.into(),
+        volume: 1.0,
+        emoji_name: Some(emoji.into()),
+        guild_id: guild,
+        available: true,
+        ..Default::default()
+    };
+    let defaults = [("Applause", "👏"), ("Drum roll", "🥁"), ("Duck", "🦆"), ("Crickets", "🦗"), ("Air horn", "📯"), ("Sad trombone", "🎺")]
+        .iter()
+        .enumerate()
+        .map(|(i, (name, emoji))| sound(900 + i as u64, name, emoji, None))
+        .collect();
+    let club = vec![sound(950, "GG", "🏆", Some(Id(10))), sound(951, "Ship it", "🚀", Some(Id(10))), sound(952, "Compiling…", "⏳", Some(Id(10)))];
+    [(None, defaults), (Some(Id(10)), club)].into_iter().collect()
+}
+
+/// `--demo-voice-reactions`: reactions on their way up in the voice channel.
+pub fn voice_reactions(app: &mut crate::app::App) {
+    let later = |ms: u64| std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let ana = app.store.people.values().find(|u| u.username == "ana").map(|u| u.id);
+    let me = app.store.me_id();
+    let emoji = |name: &str| Emoji { name: Some(name.into()), ..Default::default() };
+    // The screenshot is taken 4 s in: these are then half a second to a second on their way.
+    for (user, name, at) in [(ana, "🔥", 3_000), (ana, "😂", 3_500), (me, "🎉", 3_200)] {
+        if let Some(user) = user {
+            app.voice_effects.push(crate::app::VoiceFx { user, emoji: emoji(name), at: later(at) });
+        }
+    }
+}

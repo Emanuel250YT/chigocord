@@ -48,6 +48,18 @@ pub struct Settings {
     pub gif_providers: Vec<crate::gifs::Provider>,
     /// The version last opened: a newer one shows what changed since.
     pub last_version: Option<String>,
+    /// A ringtone plays while someone calls, and a ring back while calling someone.
+    pub call_sound: bool,
+    /// While the window is not in front, an incoming call shows in a corner of the screen.
+    pub call_window: bool,
+    /// How loud the ringtone plays (0..1).
+    pub call_volume: f32,
+    /// Soundboard sounds others play in a call are heard.
+    pub soundboard_sounds: bool,
+    /// How loud soundboard sounds play (0..1).
+    pub soundboard_volume: f32,
+    /// Emoji reactions others send in a call float over their tiles.
+    pub voice_reactions: bool,
 }
 
 impl Settings {
@@ -88,6 +100,12 @@ impl Default for Settings {
             zoom: 1.0,
             gif_provider: "KLIPY".to_owned(),
             gif_providers: Vec::new(),
+            call_sound: true,
+            call_window: true,
+            call_volume: 0.6,
+            soundboard_sounds: true,
+            soundboard_volume: 0.8,
+            voice_reactions: true,
             last_version: None,
         }
     }

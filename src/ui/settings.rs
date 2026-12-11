@@ -433,13 +433,14 @@ pub enum Page {
     Appearance,
     Voice,
     Chat,
+    Notifications,
     Windows,
     Updates,
 }
 
 impl Page {
     const USER: [Page; 2] = [Page::Account, Page::Profiles];
-    const APP: [Page; 5] = [Page::Appearance, Page::Voice, Page::Chat, Page::Windows, Page::Updates];
+    const APP: [Page; 6] = [Page::Appearance, Page::Voice, Page::Chat, Page::Notifications, Page::Windows, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -448,6 +449,7 @@ impl Page {
             Page::Appearance => "Appearance",
             Page::Voice => "Voice & Video",
             Page::Chat => "Chat & GIFs",
+            Page::Notifications => "Notifications",
             Page::Windows => "Windows Settings",
             Page::Updates => "Updates",
         }
@@ -548,6 +550,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                         section(ui, "GIF SEARCH");
                         gif_search(app, ui, &mut settings);
                     }
+                    Page::Notifications => notifications(app, ui, &mut settings),
                     Page::Windows => windows(app, ui, &mut settings),
                     Page::Updates => {
                         row(
@@ -752,8 +755,86 @@ fn voice(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
         &mut settings.auto_gain,
         true,
     );
+    section(ui, "SOUNDBOARD AND REACTIONS");
+    row(
+        ui,
+        "Play soundboard sounds",
+        "Hear the sounds others play from the soundboard in calls. Muting someone silences theirs too.",
+        &mut settings.soundboard_sounds,
+        true,
+    );
+    volume_slider(ui, "Soundboard Volume", &mut settings.soundboard_volume, true);
+    row(
+        ui,
+        "Show voice reactions",
+        "Emoji reactions others send in calls float over their tiles. Yours always show.",
+        &mut settings.voice_reactions,
+        true,
+    );
     section(ui, "SCREEN SHARING");
     encoder_choice(ui, &mut settings.stream_encoder);
+}
+
+/// A 0..1 level as Discord's volume sliders: a track filled up to a knob, the percent at the right.
+fn volume_slider(ui: &mut Ui, title: &str, value: &mut f32, enabled: bool) -> egui::Response {
+    ui.horizontal(|ui| {
+        let color = if enabled { theme::BRIGHT } else { theme::FAINT };
+        ui.label(RichText::new(title).size(15.5).color(color));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("{:.0}%", *value * 100.0)).size(13.0).color(theme::MUTED));
+        });
+    });
+    ui.add_space(6.0);
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let (rect, mut response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), sense);
+    if let Some(pointer) = response.interact_pointer_pos() {
+        let new = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        if new != *value {
+            *value = (new * 100.0).round() / 100.0;
+            response.mark_changed();
+        }
+    }
+    let fade = if enabled { 1.0 } else { 0.4 };
+    let bar = Rect::from_min_max(pos2(rect.left(), rect.center().y - 4.0), pos2(rect.right(), rect.center().y + 4.0));
+    let knob = egui::lerp(rect.left()..=rect.right(), *value);
+    ui.painter().rect_filled(bar, 4.0, theme::SELECTED.gamma_multiply(fade));
+    ui.painter().rect_filled(Rect::from_min_max(bar.min, pos2(knob, bar.max.y)), 4.0, theme::ACCENT.gamma_multiply(fade));
+    ui.painter().circle_filled(pos2(knob, rect.center().y), 8.0, Color32::WHITE.gamma_multiply(fade));
+    ui.add_space(14.0);
+    response.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+}
+
+fn notifications(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
+    section(ui, "CALLS");
+    row(
+        ui,
+        "Ringtone",
+        "Plays a ringtone while someone calls you, and a soft ring back while you call someone, on the speakers chosen in Voice & Video.",
+        &mut settings.call_sound,
+        true,
+    );
+    row(
+        ui,
+        "Show incoming calls over other windows",
+        "While Chigocord is not in front, an incoming call shows in the bottom-right corner of the screen without taking the focus, and its taskbar button flashes. Full-screen games and presentations are left alone.",
+        &mut settings.call_window,
+        true,
+    );
+    let response = volume_slider(ui, "Ringtone Volume", &mut settings.call_volume, settings.call_sound);
+    let playing = app.ring_test.is_some();
+    let label = if playing { "Stop" } else { "Hear It" };
+    if ui.add_enabled(settings.call_sound && !app.demo, egui::Button::new(label).min_size(vec2(96.0, 32.0))).clicked() {
+        app.ring_test = if playing { None } else { Some(ring_test(settings)) };
+    }
+    // Dragging the volume plays it again at the new level.
+    if response.drag_stopped() && playing {
+        app.ring_test = Some(ring_test(settings));
+    }
+}
+
+fn ring_test(settings: &crate::settings::Settings) -> (crate::ringer::Ringer, std::time::Instant) {
+    let ringer = crate::ringer::Ringer::start(crate::ringer::Tone::Incoming, settings.output_device.clone(), settings.call_volume);
+    (ringer, std::time::Instant::now() + Duration::from_millis(2_200))
 }
 
 fn windows(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {

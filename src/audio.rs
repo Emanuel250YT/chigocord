@@ -189,6 +189,11 @@ pub fn list_devices() -> DeviceList {
     }
 }
 
+/// The speakers chosen in the settings, else Windows' default.
+pub fn output_device(id: Option<&str>) -> Option<cpal::Device> {
+    pick(false, id).0
+}
+
 /// The chosen device, or Windows' default when none was chosen. A chosen device that is gone
 /// falls back to the default, with a note saying so.
 fn pick(input: bool, id: Option<&str>) -> (Option<cpal::Device>, Option<String>) {
@@ -212,13 +217,28 @@ fn pick(input: bool, id: Option<&str>) -> (Option<cpal::Device>, Option<String>)
 /// Interleaved f32 samples between the voice driver and the speakers.
 pub struct Buffer {
     samples: Mutex<VecDeque<f32>>,
+    /// Soundboard sounds, played over the voices (summed where they overlap).
+    effects: Mutex<VecDeque<f32>>,
     channels: usize,
     rate: AtomicU32,
 }
 
 impl Buffer {
     pub fn new(channels: usize, rate: u32) -> Arc<Self> {
-        Arc::new(Self { samples: Mutex::new(VecDeque::new()), channels, rate: AtomicU32::new(rate) })
+        Arc::new(Self { samples: Mutex::new(VecDeque::new()), effects: Mutex::new(VecDeque::new()), channels, rate: AtomicU32::new(rate) })
+    }
+
+    /// Plays `data` (interleaved, at `rate()`) over whatever plays now, sounds already waiting
+    /// included.
+    pub fn mix(&self, data: &[f32]) {
+        let mut effects = self.effects.lock().expect("audio buffer lock");
+        let limit = self.rate() as usize * self.channels * 10;
+        for (i, sample) in data.iter().enumerate().take(limit) {
+            match effects.get_mut(i) {
+                Some(pending) => *pending += sample,
+                None => effects.push_back(*sample),
+            }
+        }
     }
 
     pub fn rate(&self) -> u32 {
@@ -242,6 +262,7 @@ impl Buffer {
 
     fn clear(&self) {
         self.samples.lock().expect("audio buffer lock").clear();
+        self.effects.lock().expect("audio buffer lock").clear();
     }
 }
 
@@ -935,12 +956,22 @@ fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>
         if !primed && samples.len() >= prime {
             primed = true;
         }
-        let (left, right) = if primed && samples.len() >= 2 {
+        let (mut left, mut right) = if primed && samples.len() >= 2 {
             (samples.pop_front().unwrap_or(0.0), samples.pop_front().unwrap_or(0.0))
         } else {
             primed = false;
             (0.0, 0.0)
         };
+        drop(samples);
+        let mut effects = speaker.effects.lock().expect("audio buffer lock");
+        if controls.deafened.load(Ordering::Relaxed) {
+            effects.clear();
+        }
+        if effects.len() >= 2 {
+            left = soft_clip(left + effects.pop_front().unwrap_or(0.0));
+            right = soft_clip(right + effects.pop_front().unwrap_or(0.0));
+        }
+        drop(effects);
         for c in 0..channels {
             let value = match (channels, c) {
                 (1, _) => (left + right) / 2.0,
@@ -991,6 +1022,18 @@ mod tests {
     use std::io::Read;
 
     use crate::audio::*;
+
+    #[test]
+    fn sounds_mix_over_each_other() {
+        let buffer = Buffer::new(2, 48_000);
+        buffer.mix(&[0.25; 4]);
+        // A second sound starting at the same time adds to the first, and runs past it.
+        buffer.mix(&[0.25; 6]);
+        let effects: Vec<f32> = buffer.effects.lock().unwrap().iter().copied().collect();
+        assert_eq!(effects, vec![0.5, 0.5, 0.5, 0.5, 0.25, 0.25]);
+        buffer.clear();
+        assert!(buffer.effects.lock().unwrap().is_empty());
+    }
 
     /// Steady hiss like a fan's, at about -30 dBFS (a fixed sequence, so the test is repeatable).
     fn fan_noise(samples: usize) -> Vec<f32> {
