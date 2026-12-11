@@ -1957,8 +1957,9 @@ fn file_card(ui: &mut Ui, attachment: &Attachment) {
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width() - 48.0);
                 ui.spacing_mut().item_spacing.y = theme::space::XS;
-                // A long name is cut before its extension, so the real one always shows.
-                let name = crate::downloads::without_hidden(&attachment.filename);
+                // The name it is saved under; a long one is cut before its extension, so the real
+                // one always shows.
+                let name = crate::downloads::clean_name(&attachment.filename);
                 let (stem, extension) = crate::downloads::split_extension(&name);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
