@@ -267,7 +267,21 @@ fn masked_link(rest: &str) -> Option<(&str, &str, usize)> {
     let end = after.find(')')?;
     let url = after[..end].trim().trim_start_matches('<').trim_end_matches('>');
     let web = url.starts_with("https://") || url.starts_with("http://");
-    (web && !url.contains(char::is_whitespace)).then_some((label, url, close + 2 + end + 1))
+    // As in Discord, a label that reads as an address stays text: `[discord.com](https://evil.example)`
+    // would otherwise show one site and open another.
+    (web && !url.contains(char::is_whitespace) && !looks_like_address(label)).then_some((label, url, close + 2 + end + 1))
+}
+
+/// Whether a link's label could pass for an address (`x.com`, `https://…`, `www.…`).
+fn looks_like_address(label: &str) -> bool {
+    label.contains("://")
+        || label.split_whitespace().any(|word| word.to_ascii_lowercase().starts_with("www."))
+        || label.split(|c: char| c.is_whitespace() || c == '/').any(|word| {
+            let mut parts = word.split('.');
+            let first = parts.next().unwrap_or_default();
+            let rest: Vec<&str> = parts.collect();
+            !first.is_empty() && rest.last().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+        })
 }
 
 fn parse_angle(inner: &str, resolve: &dyn Fn(Ref) -> String) -> Option<Inline> {
@@ -439,7 +453,10 @@ fn inline(ui: &mut Ui, items: &[Inline], base_color: Color32, size: f32, jumbo: 
                     ui.label(RichText::new(label).size(size).color(theme::MENTION_TEXT).background_color(theme::MENTION_BG));
                 }
                 Inline::Link { label, url } => {
-                    if ui.hyperlink_to(RichText::new(label).size(size).color(theme::LINK), url).secondary_clicked() {
+                    // The address the link opens, on hover, whatever its label says.
+                    let link = ui.hyperlink_to(RichText::new(label).size(size).color(theme::LINK), url);
+                    let link = if label != url { link.on_hover_text(url) } else { link };
+                    if link.secondary_clicked() {
                         right_clicked = Some(url.clone());
                     }
                 }
@@ -527,6 +544,15 @@ mod tests {
         // Not a web address: left as text.
         let items = texts(&parse("[x](javascript:alert(1))", &resolve));
         assert!(matches!(&items[0], Inline::Text(text, _) if text.starts_with("[x]")));
+        // A label that passes for an address: never a masked link, so every link shown reads as
+        // the address it opens.
+        for spoof in ["[discord.com](https://x.dev)", "[https://a.dev](https://x.dev)", "[go to www.a](https://x.dev)", "[see steam.com/gift](https://x.dev)"] {
+            let items = texts(&parse(spoof, &resolve));
+            assert!(!items.iter().any(|item| matches!(item, Inline::Link { label, url } if label != url)), "{spoof}: {items:?}");
+        }
+        // Words with dots that are not addresses still work.
+        let items = texts(&parse("[v1.2 notes](https://x.dev)", &resolve));
+        assert_eq!(items[0], Inline::Link { label: "v1.2 notes".into(), url: "https://x.dev".into() });
     }
 
     #[test]

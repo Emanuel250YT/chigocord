@@ -1954,7 +1954,7 @@ fn file_card(ui: &mut Ui, attachment: &Attachment) {
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width() - 48.0);
                 ui.spacing_mut().item_spacing.y = theme::space::XS;
-                ui.add(egui::Label::new(RichText::new(&attachment.filename).font(theme::bold(14.5)).color(theme::LINK)).truncate());
+                ui.add(egui::Label::new(RichText::new(crate::downloads::without_hidden(&attachment.filename)).font(theme::bold(14.5)).color(theme::LINK)).truncate());
                 match &state {
                     Some(state @ State::Running { done, total }) => {
                         let fraction = state.fraction().unwrap_or(0.0);
