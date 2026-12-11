@@ -11,6 +11,7 @@ mod cache;
 mod captcha;
 mod demo;
 mod folders;
+mod gifs;
 mod discord;
 mod images;
 mod markup;
@@ -148,6 +149,10 @@ fn main() -> eframe::Result {
         "--demo-full-profile",
         "--demo-picker",
         "--demo-join",
+        "--demo-gifs",
+        "--demo-stickers",
+        "--demo-emoji",
+        "--demo-settings-gifs",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -188,11 +193,16 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::install(&cc.egui_ctx);
-            images::install(&cc.egui_ctx, handle, http);
+            images::install(&cc.egui_ctx, handle.clone(), http.clone());
             // The demo keeps screenshots at 100% unless `--zoom <level>` asks otherwise.
             let zoom = args.iter().position(|a| a == "--zoom").and_then(|i| args.get(i + 1)).and_then(|z| z.parse().ok());
             ui::zoom::install(&cc.egui_ctx, zoom.unwrap_or(if demo { 1.0 } else { settings.zoom }));
             let mut app = App::new(started, bench, commands, events, snapshot, settings);
+            app.gif_searcher = Some(gifs::Searcher::new(handle, http, cc.egui_ctx.clone()));
+            if !demo {
+                let names = gifs::all(&app.settings.gif_providers).into_iter().map(|p| p.name);
+                app.gif_keys = names.filter_map(|name| secrets::load_provider_key(&name).map(|key| (name, key))).collect();
+            }
             if let Some(level) = zoom {
                 app.settings.zoom = ui::zoom::sanitize(level);
             } else if demo {
@@ -212,6 +222,10 @@ fn main() -> eframe::Result {
                         app.go_live(monitors, stream::Quality::P1080Smooth);
                     }
                     Some("--demo-settings") => app.settings_open = true,
+                    Some("--demo-settings-gifs") => {
+                        app.settings_open = true;
+                        app.settings_to_gifs = true;
+                    }
                     Some("--demo-stage") => {
                         let monitors = ui::share::Picker::demo().monitors;
                         app.go_live(monitors, stream::Quality::P1080Smooth);
@@ -256,6 +270,24 @@ fn main() -> eframe::Result {
                             preview: Some(Ok(Box::new(invite))),
                             joining: false,
                         });
+                    }
+                    Some(tab @ ("--demo-gifs" | "--demo-stickers" | "--demo-emoji")) => {
+                        let tab = match tab {
+                            "--demo-gifs" => ui::expressions::Tab::Gifs,
+                            "--demo-stickers" => ui::expressions::Tab::Stickers,
+                            _ => ui::expressions::Tab::Emoji,
+                        };
+                        if let Some(channel) = app.view.channel() {
+                            // The message box moves it into place on the first frame.
+                            let anchor = egui::Rect::from_min_size(egui::pos2(300.0, 780.0), egui::vec2(760.0, 46.0));
+                            // `--gif-search <text>` and `--gif-provider <name>` for screenshots of results.
+                            let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+                            if let Some(provider) = flag("--gif-provider") {
+                                app.settings.gif_provider = provider;
+                            }
+                            let search = flag("--gif-search").unwrap_or_default();
+                            app.expressions = Some(ui::expressions::Picker::new(channel, tab, anchor, 0).with_search(&search));
+                        }
                     }
                     Some("--demo-group") => {
                         let group = discord::model::Id(502);

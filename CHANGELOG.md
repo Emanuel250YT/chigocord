@@ -6,6 +6,33 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- GIF, sticker and emoji picker in the message box. GIFs come from KLIPY (what Discord's own
+  picker searches since Google shut down Tenor's API on 2026-06-30), Giphy with your own API key,
+  and image boards searched by tags for animated posts: Danbooru, Safebooru, e926 and Konachan,
+  plus Rule34.xxx and Gelbooru (with your account's API key), e621 and Xbooru, which are adult
+  sites searched only in age-restricted channels and direct messages. Any other Gelbooru,
+  Danbooru, e621 or Moebooru site can be added in Settings, under GIF search. Outside
+  age-restricted channels boards return general-rated posts only, and posts with tags that
+  sexualize minors are always dropped. Keys stay in the Windows Credential Manager.
+- Stickers: your servers' stickers and Discord's own packs; a click sends one. Emojis from every
+  server go into the message at the cursor. Without Nitro, other servers' stickers and emojis and
+  animated emojis show dimmed and can't be picked; the reaction picker follows the same rules
+  and now lists every server's emojis.
+- Ctrl+Shift+V pastes only the text of the clipboard.
+
+### Changed
+
+- A paste takes one thing, the clipboard's latest: files, else a picture, else text (a copy from
+  a spreadsheet arrives as its picture, as in Discord). Pasting a picture after some text, or
+  text after a picture, replaces the earlier paste when nothing was typed in between, instead of
+  sending both.
+
+### Fixed
+
+- Holding Ctrl+V on a picture attached it once per key repeat.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

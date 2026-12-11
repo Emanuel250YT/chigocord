@@ -1,5 +1,5 @@
-//! The settings window: how the app behaves on Windows, voice devices, screen sharing, and
-//! logging out.
+//! The settings window: how the app behaves on Windows, voice devices, screen sharing, GIF
+//! search, and logging out.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -130,6 +130,141 @@ fn zoom_row(ui: &mut Ui, level: &mut f32) {
     let y = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::SELECTED));
     ui.add_space(14.0);
+}
+
+/// A board being added in the GIF search settings.
+#[derive(Clone, Default)]
+struct NewBoard {
+    name: String,
+    base: String,
+    engine: Option<crate::gifs::Engine>,
+    adult: bool,
+    key: crate::gifs::ProviderKey,
+    problem: Option<String>,
+}
+
+/// API keys for the GIF sites that ask for one, and image boards someone adds.
+fn gif_search(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
+    use crate::gifs::{Engine, Provider};
+    let help = "KLIPY (what Discord's own GIF picker searches) and most boards need nothing. Adult sites are only searched in \
+                age-restricted channels and direct messages. Keys stay in the Windows Credential Manager.";
+    ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
+    ui.add_space(10.0);
+    let keyed = [
+        ("Giphy", "A free key from developers.giphy.com."),
+        ("Rule34.xxx", "The API key and user id on the Options page of your rule34.xxx account."),
+        ("Gelbooru", "The API key and user id on the Options page of your Gelbooru account."),
+    ];
+    for (name, help) in keyed {
+        key_fields(app, ui, name, help, name != "Giphy");
+    }
+
+    ui.label(RichText::new("Other image boards").size(15.5).color(theme::BRIGHT));
+    let help = "Any site running Gelbooru, Danbooru, e621 or Moebooru software, searched by tags for animated posts.";
+    ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
+    ui.add_space(6.0);
+    let mut remove = None;
+    for (index, board) in settings.gif_providers.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let adult = if board.adult { " · adult" } else { "" };
+            ui.label(RichText::new(&board.name).size(14.0).color(theme::TEXT));
+            ui.label(RichText::new(format!("{} · {}{adult}", board.base, board.engine.label())).size(12.5).color(theme::MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("Remove").size(13.0)).min_size(vec2(70.0, 24.0))).clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove {
+        let board = settings.gif_providers.remove(index);
+        app.gif_keys.remove(&board.name);
+        if !app.demo {
+            crate::secrets::save_provider_key(&board.name, &crate::gifs::ProviderKey::default());
+        }
+    }
+    let form_id = egui::Id::unique("new-gif-board");
+    let mut form = ui.data_mut(|data| data.get_temp::<NewBoard>(form_id)).unwrap_or_default();
+    let mut add = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Name").desired_width(110.0));
+        ui.add(egui::TextEdit::singleline(&mut form.base).hint_text("https://address").desired_width(170.0));
+        let chosen = form.engine.map_or("Software", |e| e.label());
+        egui::ComboBox::from_id_salt("new-gif-board-engine").width(ui.available_width() - 4.0).selected_text(chosen).truncate().show_ui(ui, |ui| {
+            for engine in Engine::BOARDS {
+                ui.selectable_value(&mut form.engine, Some(engine), engine.label());
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(egui::TextEdit::singleline(&mut form.key.key).hint_text("API key (if it asks)").password(true).desired_width(150.0));
+        ui.add(egui::TextEdit::singleline(&mut form.key.user).hint_text("User id or login").desired_width(130.0));
+        ui.checkbox(&mut form.adult, "Adult site");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            add = ui.add(egui::Button::new(RichText::new("Add").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(60.0, 26.0))).clicked();
+        });
+    });
+    if add {
+        let all = crate::gifs::all(&settings.gif_providers);
+        let name = form.name.trim().to_owned();
+        let base = form.base.trim().trim_end_matches('/').to_owned();
+        let valid_base = reqwest::Url::parse(&base).is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some());
+        form.problem = if name.is_empty() {
+            Some("Give it a name.".into())
+        } else if all.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+            Some("There is a site with that name already.".into())
+        } else if !valid_base {
+            Some("The address has to start with https://.".into())
+        } else if form.engine.is_none() {
+            Some("Pick the software the site runs.".into())
+        } else {
+            None
+        };
+        if form.problem.is_none()
+            && let Some(engine) = form.engine
+        {
+            if !form.key.is_empty() {
+                if !app.demo {
+                    crate::secrets::save_provider_key(&name, &form.key);
+                }
+                app.gif_keys.insert(name.clone(), form.key.clone());
+            }
+            settings.gif_providers.push(Provider { name, engine, base, adult: form.adult, needs_key: false });
+            form = NewBoard::default();
+        }
+    }
+    if let Some(problem) = &form.problem {
+        ui.label(RichText::new(problem).size(13.0).color(theme::RED));
+    }
+    ui.data_mut(|data| data.insert_temp(form_id, form));
+    ui.add_space(10.0);
+}
+
+/// A site's API key (and user id) fields, saved as they are typed.
+fn key_fields(app: &mut App, ui: &mut Ui, name: &str, help: &str, with_user: bool) {
+    ui.label(RichText::new(name).size(15.5).color(theme::BRIGHT));
+    ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
+    ui.add_space(4.0);
+    let key = app.gif_keys.entry(name.to_owned()).or_default();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let width = if with_user { 280.0 } else { ui.available_width() };
+        changed |= ui.add(egui::TextEdit::singleline(&mut key.key).hint_text("API key").password(true).desired_width(width)).changed();
+        if with_user {
+            changed |= ui.add(egui::TextEdit::singleline(&mut key.user).hint_text("User id").desired_width(ui.available_width())).changed();
+        }
+    });
+    if changed && !app.demo {
+        let key = key.clone();
+        if !crate::secrets::save_provider_key(name, &key) {
+            crate::cache::debug_log(&format!("could not save the {name} API key in the Credential Manager"));
+        }
+    }
+    ui.add_space(10.0);
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -382,6 +517,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
             section(ui, "SCREEN SHARING");
             encoder_choice(ui, &mut settings.stream_encoder);
+
+            section(ui, "GIF SEARCH");
+            if std::mem::take(&mut app.settings_to_gifs) {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
+            gif_search(app, ui, &mut settings);
 
             section(ui, "UPDATES");
             row(

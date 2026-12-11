@@ -118,8 +118,18 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   picture opens large, and View Full Profile shows mutual servers and friends and connected
   accounts. Right-clicking opens their menu (Message, Call, Mention, add or remove as a friend,
   Block, their volume or mute in a call, Copy ID).
-- Reactions: click one to add or take back yours, or open the emoji picker (server emojis and
-  the common ones, with search) from a message's hover button, its reactions or its menu.
+- Reactions: click one to add or take back yours, or open the emoji picker (every server's
+  emojis and the common ones, with search) from a message's hover button, its reactions or its
+  menu.
+- GIFs, stickers and emojis from the message box, as in Discord: the GIF picker searches KLIPY
+  (what Discord's own picker uses since Google shut down Tenor's API), Giphy with your own key,
+  and image boards for animated posts: Danbooru, Safebooru, e926, Konachan, and in
+  age-restricted channels and direct messages Rule34.xxx and Gelbooru (with your account's API
+  key), e621 and Xbooru. Any other Gelbooru, Danbooru, e621 or Moebooru site can be added in the
+  settings. Outside age-restricted channels boards only return general-rated posts, and posts
+  tagged with anything sexualizing minors are always left out. Stickers come from your servers
+  and Discord's own packs; emojis from every server. Without Nitro, other servers' stickers and
+  emojis and animated emojis show dimmed, as Discord does.
 - Join servers from an invite link or code, leave them, and mute servers, channels and direct
   messages.
 - Friends: the home screen lists friends online or all of them, pending requests (accept,
@@ -130,7 +140,9 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   to 10 files per message, uploaded straight to Discord's storage with a progress bar.
 - Ctrl+C, Ctrl+X and Ctrl+V work with the Windows clipboard everywhere: in text boxes, on
   selected message text, and Ctrl+C copies the picture open in the viewer. A paste with no box
-  focused goes to the message box, as in Discord.
+  focused goes to the message box, as in Discord. A paste takes the clipboard's latest thing
+  (files, else a picture, else text; Ctrl+Shift+V for just the text), and replaces the previous
+  paste of the other kind if nothing was typed in between.
 - Server folders: drag servers onto each other or into folders, rename and recolor them. The
   first run imports the folders from your Discord settings; after that they are kept locally
   (`folders.json`) and not synced back.
@@ -182,7 +194,7 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 ## Status
 
 Not yet: watching other people's streams, camera video, threads and forums, editing or deleting
-your own messages, adding reactions, notifications.
+your own messages, favorite GIFs, Lottie stickers, notifications.
 
 Screen sharing was tested locally (capture, layout and encoding with `--probe-stream`, NVENC and
 the CPU encoder) but the Go Live protocol is written from the desktop client's behavior and other

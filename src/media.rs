@@ -10,15 +10,36 @@ use crate::discord::model::{Attachment, CDN, Embed, EmbedMedia, Emoji, MEDIA_IS_
 
 /// Hosts pictures are fetched from. Everything else is loaded through Discord's media proxy
 /// (`proxy_url`), as the official client does, so a posted link can't learn anyone's IP. The GIF
-/// services are fetched directly because their GIF renditions have no proxied URL.
-const HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net", "media.tenor.com", "i.imgur.com", "i.giphy.com"];
+/// services are fetched directly because their GIF renditions have no proxied URL; KLIPY's
+/// previews are what Discord's own GIF picker loads.
+const HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net", "media.tenor.com", "i.imgur.com", "i.giphy.com", "static.klipy.com"];
 const HOST_SUFFIXES: &[&str] = &[".discordapp.net", ".giphy.com"];
+
+/// Hosts of the GIF sites searched in this run, added as their results arrive: the picker loads
+/// their previews straight from them, which searching them already reveals.
+static SEARCHED: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
 
 pub fn allowed(url: &str) -> bool {
     let Ok(url) = Url::parse(url) else { return false };
     url.scheme() == "https"
         && url.port().is_none()
-        && url.host_str().is_some_and(|host| HOSTS.contains(&host) || HOST_SUFFIXES.iter().any(|suffix| host.ends_with(suffix)))
+        && url.host_str().is_some_and(|host| {
+            HOSTS.contains(&host)
+                || HOST_SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
+                || SEARCHED.read().is_ok_and(|searched| searched.contains(host))
+        })
+}
+
+/// Lets the picker load a search result's preview from its site.
+pub fn allow_searched(url: &str) {
+    if let Ok(url) = Url::parse(url)
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && let Some(host) = url.host_str()
+        && let Ok(mut searched) = SEARCHED.write()
+    {
+        searched.insert(host.to_owned());
+    }
 }
 
 pub fn animated(url: &str, extension: &str) -> String {

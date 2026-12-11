@@ -177,8 +177,11 @@ impl Rest {
         response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
     }
 
-    pub async fn send_message(&self, channel: Id, content: &str, nonce: &str) -> Result<Message, RestError> {
-        let body = json!({ "content": content, "nonce": nonce, "tts": false, "flags": 0, "mobile_network_type": "unknown" });
+    pub async fn send_message(&self, channel: Id, content: &str, nonce: &str, stickers: &[Id]) -> Result<Message, RestError> {
+        let mut body = json!({ "content": content, "nonce": nonce, "tts": false, "flags": 0, "mobile_network_type": "unknown" });
+        if !stickers.is_empty() {
+            body["sticker_ids"] = json!(stickers.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+        }
         let path = format!("/channels/{channel}/messages");
         let response = self.send(|| self.request(Method::POST, &path).json(&body)).await?;
         response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))

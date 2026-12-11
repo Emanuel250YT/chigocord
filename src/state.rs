@@ -28,9 +28,12 @@ pub struct Guild {
     pub muted: bool,
     #[serde(skip)]
     pub tree: Vec<TreeItem>,
-    /// The server's own emojis, for reactions; not in the startup snapshot.
+    /// The server's own emojis, for reactions and messages; not in the startup snapshot.
     #[serde(skip)]
     pub emojis: Vec<Emoji>,
+    /// The server's stickers, for the sticker picker; not in the startup snapshot either.
+    #[serde(skip)]
+    pub stickers: Vec<crate::discord::model::Sticker>,
 }
 
 impl Guild {
@@ -191,6 +194,24 @@ impl Store {
 
     pub fn guild(&self, id: Id) -> Option<&Guild> {
         self.guilds.iter().find(|g| g.id == id)
+    }
+
+    /// Whether the account has Nitro (any tier): custom emojis and stickers from every server,
+    /// animated emojis.
+    pub fn has_nitro(&self) -> bool {
+        self.me.as_ref().and_then(|me| me.premium_type).is_some_and(|tier| tier > 0)
+    }
+
+    pub fn guild_emojis(&mut self, update: crate::discord::model::GuildEmojisUpdate) {
+        if let Some(guild) = self.guild_mut(update.guild_id) {
+            guild.emojis = update.emojis;
+        }
+    }
+
+    pub fn guild_stickers(&mut self, update: crate::discord::model::GuildStickersUpdate) {
+        if let Some(guild) = self.guild_mut(update.guild_id) {
+            guild.stickers = update.stickers;
+        }
     }
 
     fn guild_mut(&mut self, id: Id) -> Option<&mut Guild> {
@@ -1038,6 +1059,7 @@ fn normalize_guild(raw: RawGuild, me: Id, merged: &[Member]) -> Guild {
         muted: false,
         tree: Vec::new(),
         emojis: raw.emojis,
+        stickers: raw.stickers,
     }
 }
 

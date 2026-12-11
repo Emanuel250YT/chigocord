@@ -104,6 +104,34 @@ pub struct Timings {
     pub gateway: Option<Duration>,
 }
 
+/// The GIF picker's search: what is on screen and what is on its way.
+#[derive(Default)]
+pub struct GifSearch {
+    /// Numbers each search, so a late answer to an older one is dropped.
+    pub request: u64,
+    pub query: Option<crate::gifs::Query>,
+    pub page: crate::gifs::Page,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl GifSearch {
+    fn answer(&mut self, answer: crate::gifs::Answer) {
+        if answer.request != self.request {
+            return;
+        }
+        self.loading = false;
+        match answer.result {
+            Ok(page) if answer.page > 0 => {
+                self.page.gifs.extend(page.gifs);
+                self.page.more = page.more;
+            }
+            Ok(page) => self.page = page,
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
 pub struct App {
     pub started: Instant,
     pub bench: bool,
@@ -140,8 +168,26 @@ pub struct App {
     pub deafened: bool,
     pub settings: Settings,
     pub settings_open: bool,
+    /// Scroll the settings to their GIF search section once (from the GIF picker).
+    pub settings_to_gifs: bool,
     /// Ctrl+V was down in the last frame's input (see `ui::clipboard`).
     pub paste_key_held: bool,
+    /// This frame's paste came from Ctrl+Shift+V: plain text, even when the clipboard also holds
+    /// a picture.
+    pub paste_plain: bool,
+    /// The last thing pasted into each channel's message box, so the next paste of another kind
+    /// replaces it (see `ui::clipboard::LastPaste`).
+    pub last_paste: HashMap<Id, crate::ui::clipboard::LastPaste>,
+    /// The GIF, sticker and emoji picker of the message box.
+    pub expressions: Option<crate::ui::expressions::Picker>,
+    pub gifs: GifSearch,
+    /// Runs GIF searches; set at startup.
+    pub gif_searcher: Option<crate::gifs::Searcher>,
+    /// The GIF sites' API keys, by site name (from the Windows Credential Manager).
+    pub gif_keys: HashMap<String, crate::gifs::ProviderKey>,
+    /// Discord's own sticker packs, once loaded (asked for when the sticker picker first opens).
+    pub sticker_packs: Option<Vec<crate::discord::model::StickerPack>>,
+    pub packs_asked: bool,
     /// While the settings are open: the microphone level meter (with the device it measures)
     /// and the device lists, filled in by a background thread.
     pub mic_meter: Option<(Option<String>, crate::audio::Meter)>,
@@ -215,6 +261,15 @@ impl App {
             settings,
             settings_open: false,
             paste_key_held: false,
+            settings_to_gifs: false,
+            paste_plain: false,
+            last_paste: HashMap::new(),
+            expressions: None,
+            gifs: GifSearch::default(),
+            gif_searcher: None,
+            gif_keys: HashMap::new(),
+            sticker_packs: None,
+            packs_asked: false,
             mic_meter: None,
             audio_devices: None,
             tray: None,
@@ -330,6 +385,16 @@ impl App {
             }
         while let Ok(event) = self.events.try_recv() {
             self.apply(event, ctx);
+        }
+        let answers = self.gif_searcher.as_ref().map(crate::gifs::Searcher::answers).unwrap_or_default();
+        for answer in answers {
+            self.gifs.answer(answer);
+        }
+        if let Some(packs) = self.gif_searcher.as_ref().and_then(crate::gifs::Searcher::packs) {
+            if let Err(error) = &packs {
+                cache::debug_log(&format!("sticker packs: {error}"));
+            }
+            self.sticker_packs = Some(packs.unwrap_or_default());
         }
         if self.save_after.is_some_and(|at| Instant::now() >= at) {
             self.save_after = None;
@@ -690,6 +755,8 @@ impl App {
             }
             GatewayEvent::RoleUpsert(event) => self.store.role_upsert(event),
             GatewayEvent::RoleDelete(event) => self.store.role_delete(event),
+            GatewayEvent::GuildEmojis(update) => self.store.guild_emojis(*update),
+            GatewayEvent::GuildStickers(update) => self.store.guild_stickers(*update),
             GatewayEvent::MemberUpdate(event) => self.store.member_update(event),
             GatewayEvent::VoiceStateUpdate(state) => self.store.voice_state_update(*state),
             // Taken by the session for the voice connection.
@@ -1040,6 +1107,7 @@ impl App {
     pub fn send_message(&mut self, channel: Id, content: String) {
         let content = content.trim().to_owned();
         let files = self.attachments.remove(&channel).unwrap_or_default();
+        self.last_paste.remove(&channel);
         if content.is_empty() && files.is_empty() {
             return;
         }
@@ -1053,7 +1121,58 @@ impl App {
             progress: (!files.is_empty()).then(|| progress.clone()),
         });
         self.last_typing = None;
-        self.send(Command::Send { channel, content, nonce, files, progress });
+        self.send(Command::Send { channel, content, nonce, files, stickers: Vec::new(), progress });
+    }
+
+    /// Posts a GIF's link on its own, leaving the draft and its files for the next message, as
+    /// Discord's picker does.
+    pub fn send_link(&mut self, channel: Id, link: String) {
+        let nonce = Id::now().to_string();
+        self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: link.clone(), error: None, files: Vec::new(), progress: None });
+        self.last_typing = None;
+        self.send(Command::Send { channel, content: link, nonce, files: Vec::new(), stickers: Vec::new(), progress: Progress::new(0) });
+    }
+
+    /// Sends a sticker as a message of its own.
+    pub fn send_sticker(&mut self, channel: Id, sticker: &crate::discord::model::Sticker) {
+        let nonce = Id::now().to_string();
+        let shown = format!("Sticker: {}", sticker.name);
+        self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: shown, error: None, files: Vec::new(), progress: None });
+        self.last_typing = None;
+        let progress = Progress::new(0);
+        self.send(Command::Send { channel, content: String::new(), nonce, files: Vec::new(), stickers: vec![sticker.id], progress });
+    }
+
+    /// Starts a GIF search, unless the same one is already showing or on its way.
+    pub fn search_gifs(&mut self, query: crate::gifs::Query) {
+        if self.gifs.query.as_ref().is_some_and(|current| current.same_search(&query)) {
+            return;
+        }
+        let key = self.gif_keys.get(&query.provider.name).cloned();
+        self.gifs.request += 1;
+        self.gifs.query = Some(query.clone());
+        self.gifs.page = crate::gifs::Page::default();
+        self.gifs.error = None;
+        self.gifs.loading = true;
+        if let Some(searcher) = &self.gif_searcher {
+            searcher.start(self.gifs.request, query, key);
+        }
+    }
+
+    /// The next page of the GIF search on screen.
+    pub fn more_gifs(&mut self) {
+        if self.gifs.loading || !self.gifs.page.more {
+            return;
+        }
+        let Some(mut query) = self.gifs.query.clone() else { return };
+        query.page += 1;
+        let key = self.gif_keys.get(&query.provider.name).cloned();
+        self.gifs.request += 1;
+        self.gifs.query = Some(query.clone());
+        self.gifs.loading = true;
+        if let Some(searcher) = &self.gif_searcher {
+            searcher.start(self.gifs.request, query, key);
+        }
     }
 
     /// Adds files to the next message of a channel (at most 10, as Discord allows).
