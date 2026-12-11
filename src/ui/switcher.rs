@@ -40,7 +40,7 @@ pub fn show(app: &mut App, response: &egui::Response) {
         ui.add_space(theme::space::XS);
         ui.horizontal(|ui| {
             ui.add_space(theme::space::S);
-            ui.label(RichText::new("SWITCH ACCOUNTS").font(theme::bold(12.0)).color(theme::MUTED));
+            ui.label(RichText::new(t!("SWITCH ACCOUNTS")).font(theme::bold(12.0)).color(theme::MUTED));
         });
         ui.add_space(theme::space::XS);
         for account in &accounts {
@@ -50,12 +50,12 @@ pub fn show(app: &mut App, response: &egui::Response) {
         }
         ui.separator();
         let full = accounts.len() >= MOST;
-        let add = ui.add_enabled(!full, egui::Button::new("Add an Account"));
-        let add = if full { add.on_disabled_hover_text("Discord allows up to five accounts.") } else { add };
+        let add = ui.add_enabled(!full, egui::Button::new(t!("Add an Account")));
+        let add = if full { add.on_disabled_hover_text(t!("Discord allows up to five accounts.")) } else { add };
         if add.clicked() {
             pick = Some(Pick::Add);
         }
-        if ui.button("Manage Accounts").clicked() {
+        if ui.button(t!("Manage Accounts")).clicked() {
             pick = Some(Pick::Manage);
         }
     });

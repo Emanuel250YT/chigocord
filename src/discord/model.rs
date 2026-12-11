@@ -1015,12 +1015,12 @@ impl Activity {
     pub fn line(&self) -> Option<String> {
         let name = &self.name;
         match self.kind {
-            0 => Some(format!("Playing {name}")),
-            1 => Some(format!("Streaming {}", self.details.as_deref().unwrap_or(name))),
-            2 => Some(format!("Listening to {name}")),
-            3 => Some(format!("Watching {name}")),
+            0 => Some(t!("Playing {name}", name = name)),
+            1 => Some(t!("Streaming {name}", name = self.details.as_deref().unwrap_or(name))),
+            2 => Some(t!("Listening to {name}", name = name)),
+            3 => Some(t!("Watching {name}", name = name)),
             4 => self.state.clone().filter(|s| !s.is_empty()),
-            5 => Some(format!("Competing in {name}")),
+            5 => Some(t!("Competing in {name}", name = name)),
             _ => None,
         }
     }

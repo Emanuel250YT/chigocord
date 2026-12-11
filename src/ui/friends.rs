@@ -71,17 +71,17 @@ fn header(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     let y = rect.center().y;
     ui.painter().text(pos2(rect.left() + 10.0, y), Align2::CENTER_CENTER, glyph::PEOPLE, theme::icon(20.0), theme::FAINT);
-    let title = paint_text(ui, pos2(rect.left() + 30.0, y), "Friends", theme::bold(16.0), theme::BRIGHT, 120.0);
+    let title = paint_text(ui, pos2(rect.left() + 30.0, y), t!("Friends"), theme::bold(16.0), theme::BRIGHT, 120.0);
     let divider = title.right() + 16.0;
     ui.painter().vline(divider, (y - 12.0)..=(y + 12.0), Stroke::new(1.0, theme::SELECTED));
     let incoming = app.store.relations(&[kind::INCOMING]).len();
     let mut x = divider + 16.0;
-    for (tab, label) in [(Tab::Online, "Online"), (Tab::All, "All"), (Tab::Pending, "Pending"), (Tab::Blocked, "Blocked")] {
+    for (tab, label) in [(Tab::Online, t!("Online")), (Tab::All, t!("All")), (Tab::Pending, t!("Pending")), (Tab::Blocked, t!("Blocked"))] {
         let count = if tab == Tab::Pending { incoming } else { 0 };
         x = tab_button(app, ui, pos2(x, y), tab, label, count) + 12.0;
     }
     // Add Friend stands out, as in Discord: green, or green text once open.
-    let galley = ui.painter().layout_no_wrap("Add Friend".into(), theme::bold(14.0), Color32::PLACEHOLDER);
+    let galley = ui.painter().layout_no_wrap(t!("Add Friend").into(), theme::bold(14.0), Color32::PLACEHOLDER);
     let button = Rect::from_min_size(pos2(x, y - 12.0), vec2(galley.size().x + 16.0, 24.0));
     let response = ui.interact(button, egui::Id::unique("friends-tab-add"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let open = app.friends.tab == Tab::Add;
@@ -131,20 +131,20 @@ fn list(app: &mut App, ui: &mut Ui, tab: Tab) {
         people.sort_by_key(|r| r.kind != kind::INCOMING);
     }
     let heading = match tab {
-        Tab::Online => "ONLINE",
-        Tab::All => "ALL FRIENDS",
-        Tab::Pending => "PENDING",
-        Tab::Blocked | Tab::Add => "BLOCKED",
+        Tab::Online => t!("ONLINE"),
+        Tab::All => t!("ALL FRIENDS"),
+        Tab::Pending => t!("PENDING"),
+        Tab::Blocked | Tab::Add => t!("BLOCKED"),
     };
     ui.add_space(20.0);
     ui.label(RichText::new(format!("{heading} — {}", people.len())).font(theme::bold(12.0)).color(theme::MUTED));
     ui.add_space(8.0);
     if people.is_empty() {
         let empty = match tab {
-            Tab::Online => "None of your friends is online right now.",
-            Tab::All => "No friends here yet. Add some with their username in Add Friend.",
-            Tab::Pending => "No friend requests waiting.",
-            Tab::Blocked | Tab::Add => "You have not blocked anyone.",
+            Tab::Online => t!("None of your friends is online right now."),
+            Tab::All => t!("No friends here yet. Add some with their username in Add Friend."),
+            Tab::Pending => t!("No friend requests waiting."),
+            Tab::Blocked | Tab::Add => t!("You have not blocked anyone."),
         };
         ui.add_space(60.0);
         ui.vertical_centered(|ui| ui.label(RichText::new(empty).size(15.0).color(theme::MUTED)));
@@ -174,9 +174,9 @@ fn list(app: &mut App, ui: &mut Ui, tab: Tab) {
             }
             let name = relationship.nickname.as_deref().filter(|n| !n.is_empty()).unwrap_or(user.display_name());
             let detail = match relationship.kind {
-                kind::INCOMING => "Incoming Friend Request".to_owned(),
-                kind::OUTGOING => "Outgoing Friend Request".to_owned(),
-                kind::BLOCKED => "Blocked".to_owned(),
+                kind::INCOMING => t!("Incoming Friend Request").to_owned(),
+                kind::OUTGOING => t!("Outgoing Friend Request").to_owned(),
+                kind::BLOCKED => t!("Blocked").to_owned(),
                 _ => status.and_then(|s| s.activity.clone()).unwrap_or_else(|| status_label(presence).to_owned()),
             };
             let text_left = face.right() + 12.0;
@@ -195,28 +195,28 @@ fn list(app: &mut App, ui: &mut Ui, tab: Tab) {
             };
             match relationship.kind {
                 kind::INCOMING => {
-                    if button(glyph::CLOSE, "Ignore", theme::RED).clicked() {
+                    if button(glyph::CLOSE, t!("Ignore"), theme::RED).clicked() {
                         commands.push(Command::Unfriend(user.id));
                     }
-                    if button(glyph::CHECK, "Accept", theme::GREEN).clicked() {
+                    if button(glyph::CHECK, t!("Accept"), theme::GREEN).clicked() {
                         commands.push(Command::Befriend(user.id));
                     }
                 }
                 kind::OUTGOING => {
-                    if button(glyph::CLOSE, "Cancel", theme::RED).clicked() {
+                    if button(glyph::CLOSE, t!("Cancel"), theme::RED).clicked() {
                         commands.push(Command::Unfriend(user.id));
                     }
                 }
                 kind::BLOCKED => {
-                    if button(glyph::CLOSE, "Unblock", theme::RED).clicked() {
+                    if button(glyph::CLOSE, t!("Unblock"), theme::RED).clicked() {
                         commands.push(Command::Unfriend(user.id));
                     }
                 }
                 _ => {
-                    let more = button(glyph::MORE, "More", theme::BRIGHT);
+                    let more = button(glyph::MORE, t!("More"), theme::BRIGHT);
                     let anchor = more.rect;
                     egui::Popup::menu(&more).show(|ui| profile::items(ui, user, None, me, anchor));
-                    if button(glyph::MESSAGE, "Message", theme::BRIGHT).clicked() {
+                    if button(glyph::MESSAGE, t!("Message"), theme::BRIGHT).clicked() {
                         open = Some(user.id);
                     }
                 }
@@ -244,10 +244,10 @@ fn list(app: &mut App, ui: &mut Ui, tab: Tab) {
 
 fn status_label(status: Status) -> &'static str {
     match status {
-        Status::Online => "Online",
-        Status::Idle => "Idle",
-        Status::DoNotDisturb => "Do Not Disturb",
-        Status::Offline => "Offline",
+        Status::Online => t!("Online"),
+        Status::Idle => t!("Idle"),
+        Status::DoNotDisturb => t!("Do Not Disturb"),
+        Status::Offline => t!("Offline"),
     }
 }
 
@@ -264,9 +264,9 @@ fn action_button(ui: &mut Ui, center: Pos2, id: impl std::hash::Hash + std::fmt:
 
 fn add_friend(app: &mut App, ui: &mut Ui) {
     ui.add_space(20.0);
-    ui.label(RichText::new("ADD FRIEND").font(theme::bold(16.0)).color(theme::BRIGHT));
+    ui.label(RichText::new(t!("ADD FRIEND")).font(theme::bold(16.0)).color(theme::BRIGHT));
     ui.add_space(6.0);
-    ui.label(RichText::new("You can add friends with their Discord username.").size(14.0).color(theme::MUTED));
+    ui.label(RichText::new(t!("You can add friends with their Discord username.")).size(14.0).color(theme::MUTED));
     ui.add_space(14.0);
     let mut send = false;
     egui::Frame::new().fill(theme::RAIL).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -274,7 +274,7 @@ fn add_friend(app: &mut App, ui: &mut Ui) {
             let button_width = 170.0;
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut app.friends.username)
-                    .hint_text("You can add friends with their Discord username.")
+                    .hint_text(t!("You can add friends with their Discord username."))
                     .frame(egui::Frame::NONE)
                     .font(FontId::proportional(15.0))
                     .desired_width(ui.available_width() - button_width - 12.0)
@@ -286,7 +286,7 @@ fn add_friend(app: &mut App, ui: &mut Ui) {
             send |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let ready = !username_of(&app.friends.username).is_empty();
             let fill = if ready { theme::ACCENT } else { theme::ACCENT.gamma_multiply(0.5) };
-            let button = egui::Button::new(RichText::new("Send Friend Request").font(theme::bold(14.0)).color(Color32::WHITE))
+            let button = egui::Button::new(RichText::new(t!("Send Friend Request")).font(theme::bold(14.0)).color(Color32::WHITE))
                 .fill(fill)
                 .corner_radius(4.0)
                 .min_size(vec2(button_width, 32.0));
@@ -313,24 +313,24 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(confirm) = app.confirm.clone() else { return };
     let (title, text, button) = match &confirm {
         Confirm::RemoveFriend { name, .. } => (
-            format!("Remove '{name}'"),
-            format!("Are you sure you want to remove {name} from your friends?"),
-            "Remove Friend",
+            t!("Remove '{name}'", name = name),
+            t!("Are you sure you want to remove {name} from your friends?", name = name),
+            t!("Remove Friend"),
         ),
         Confirm::RemoveFromGroup { name, .. } => (
-            format!("Remove '{name}'"),
-            format!("{name} will leave the group. They can be added back later."),
-            "Remove From Group",
+            t!("Remove '{name}'", name = name),
+            t!("{name} will leave the group. They can be added back later.", name = name),
+            t!("Remove From Group"),
         ),
         Confirm::Block { name, .. } => (
-            format!("Block '{name}'"),
-            format!("{name} won't be able to message you, and their messages will be hidden. Blocking also removes them from your friends."),
-            "Block",
+            t!("Block '{name}'", name = name),
+            t!("{name} won't be able to message you, and their messages will be hidden. Blocking also removes them from your friends.", name = name),
+            t!("Block"),
         ),
         Confirm::LeaveServer { name, .. } => (
-            format!("Leave '{name}'"),
-            format!("Are you sure you want to leave {name}? You won't be able to rejoin it unless you are invited again."),
-            "Leave Server",
+            t!("Leave '{name}'", name = name),
+            t!("Are you sure you want to leave {name}? You won't be able to rejoin it unless you are invited again.", name = name),
+            t!("Leave Server"),
         ),
     };
     let mut answer = None;
@@ -345,7 +345,7 @@ pub fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
             if ui.add(remove).clicked() {
                 answer = Some(true);
             }
-            if ui.add(egui::Button::new(RichText::new("Cancel").size(14.0)).frame(false).min_size(vec2(0.0, 32.0))).clicked() {
+            if ui.add(egui::Button::new(RichText::new(t!("Cancel")).size(14.0)).frame(false).min_size(vec2(0.0, 32.0))).clicked() {
                 answer = Some(false);
             }
         });
@@ -368,7 +368,7 @@ pub fn add_members_button(app: &mut App, ui: &mut Ui, center: Pos2, channel: Id)
     let rect = Rect::from_center_size(center, vec2(32.0, 32.0));
     let response = ui
         .interact(rect, egui::Id::unique("add-group-members"), Sense::click())
-        .on_hover_text("Add Friends to Group")
+        .on_hover_text(t!("Add Friends to Group"))
         .on_hover_cursor(CursorIcon::PointingHand);
     let color = if response.hovered() { theme::BRIGHT } else { theme::MUTED };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph::ADD_FRIEND, theme::icon(20.0), color);
@@ -400,22 +400,23 @@ pub fn group_picker(app: &mut App, ctx: &egui::Context) {
     let mut done = None;
     let modal = egui::Modal::new(egui::Id::unique("group-picker")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(RichText::new("Add Friends to Group").font(theme::bold(18.0)).color(theme::BRIGHT));
+        ui.label(RichText::new(t!("Add Friends to Group")).font(theme::bold(18.0)).color(theme::BRIGHT));
         ui.add_space(4.0);
         let left = room.saturating_sub(picker.picked.len());
         let note = match room {
-            0 => "This group is full: a group holds 10 people.".to_owned(),
-            _ => format!("You can add {left} more {}.", if left == 1 { "friend" } else { "friends" }),
+            0 => t!("This group is full: a group holds 10 people.").to_owned(),
+            _ if left == 1 => t!("You can add 1 more friend.").to_owned(),
+            _ => t!("You can add {count} more friends.", count = left),
         };
         ui.label(RichText::new(note).size(13.0).color(theme::MUTED));
         ui.add_space(10.0);
-        let edit = ui.add(egui::TextEdit::singleline(&mut picker.search).hint_text("Type the username of a friend").desired_width(f32::INFINITY));
+        let edit = ui.add(egui::TextEdit::singleline(&mut picker.search).hint_text(t!("Type the username of a friend")).desired_width(f32::INFINITY));
         crate::ui::menus::text_box(&edit, &mut picker.search);
         ui.add_space(8.0);
         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
             if friends.is_empty() {
                 ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new("No friends to add.").color(theme::MUTED)));
+                ui.vertical_centered(|ui| ui.label(RichText::new(t!("No friends to add.")).color(theme::MUTED)));
             }
             for friend in &friends {
                 let Some(user) = friend.user.as_ref() else { continue };
@@ -445,13 +446,13 @@ pub fn group_picker(app: &mut App, ctx: &egui::Context) {
         ui.add_space(12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let ready = !picker.picked.is_empty();
-            let add = egui::Button::new(RichText::new("Add").font(theme::bold(14.0)).color(Color32::WHITE))
+            let add = egui::Button::new(RichText::new(t!("Add")).font(theme::bold(14.0)).color(Color32::WHITE))
                 .fill(if ready { theme::ACCENT } else { theme::ACCENT.gamma_multiply(0.5) })
                 .min_size(vec2(90.0, 32.0));
             if ui.add_enabled(ready, add).clicked() {
                 done = Some(true);
             }
-            if ui.add(egui::Button::new(RichText::new("Cancel").size(14.0)).frame(false).min_size(vec2(0.0, 32.0))).clicked() {
+            if ui.add(egui::Button::new(RichText::new(t!("Cancel")).size(14.0)).frame(false).min_size(vec2(0.0, 32.0))).clicked() {
                 done = Some(false);
             }
         });

@@ -331,7 +331,7 @@ fn decode(frames: Receiver<Assembled>, preview: Arc<Preview>, keyframe: Arc<Atom
         Err(error) => {
             crate::cache::debug_log(&format!("watch: decoder: {error:#}"));
             if let Ok(mut failure) = failure.lock() {
-                *failure = Some(format!("Could not start the video decoder: {error}"));
+                *failure = Some(t!("Could not start the video decoder: {error}", error = error));
             }
             return;
         }

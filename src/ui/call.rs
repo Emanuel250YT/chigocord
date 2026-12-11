@@ -67,11 +67,11 @@ pub fn device_buttons(app: &mut App, ui: &mut Ui, right: f32, y: f32) -> f32 {
     let headphones = Rect::from_center_size(pos2(right - 16.0, y), vec2(32.0, 32.0));
     let mic = headphones.translate(vec2(-34.0, 0.0));
     let mic_off = app.muted || app.deafened;
-    let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, "Unmute") } else { (glyph::MIC, theme::MUTED, "Mute") };
+    let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, t!("Unmute")) } else { (glyph::MIC, theme::MUTED, t!("Mute")) };
     if icon_button(ui, mic, "mic", tip, icon, color).clicked() {
         app.toggle_mute();
     }
-    let (color, tip) = if app.deafened { (theme::RED, "Undeafen") } else { (theme::MUTED, "Deafen") };
+    let (color, tip) = if app.deafened { (theme::RED, t!("Undeafen")) } else { (theme::MUTED, t!("Deafen")) };
     let response = icon_button(ui, headphones, "deafen", tip, glyph::HEADPHONES, color);
     if app.deafened {
         strike(ui, headphones.center(), 18.0, if response.hovered() { theme::SELECTED } else { theme::PANEL });
@@ -107,7 +107,7 @@ pub fn voice_members(app: &App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
         }
         let mut right = rect.right() - 14.0;
         if state.self_stream {
-            let galley = ui.painter().layout_no_wrap("LIVE".to_owned(), theme::bold(10.0), Color32::WHITE);
+            let galley = ui.painter().layout_no_wrap(t!("LIVE").to_owned(), theme::bold(10.0), Color32::WHITE);
             let pill = Rect::from_min_max(pos2(right - galley.size().x - 10.0, y - 8.0), pos2(right, y + 8.0));
             ui.painter().rect_filled(pill, 8.0, theme::RED);
             ui.painter().galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
@@ -139,9 +139,9 @@ pub fn voice_panel(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     ui.painter().hline(rect.x_range().expand(8.0), rect.top(), Stroke::new(1.0, theme::SIDEBAR));
     let (color, status) = match &call.state {
-        CallState::Connecting => (theme::YELLOW, "Connecting…"),
-        CallState::Connected => (theme::GREEN, "Voice Connected"),
-        CallState::Failed(_) => (theme::RED, "Voice Failed"),
+        CallState::Connecting => (theme::YELLOW, t!("Connecting…")),
+        CallState::Connected => (theme::GREEN, t!("Voice Connected")),
+        CallState::Failed(_) => (theme::RED, t!("Voice Failed")),
     };
     let hang_up = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(32.0, 32.0));
     let share = hang_up.translate(vec2(-34.0, 0.0));
@@ -156,7 +156,7 @@ pub fn voice_panel(app: &mut App, ui: &mut Ui) {
             let channel = guild.and_then(|g| g.channel(call.channel)).and_then(|c| c.name.clone()).unwrap_or_default();
             format!("{channel} / {}", guild.map(|g| g.name.as_str()).unwrap_or_default())
         }
-        None => app.store.dm(call.channel).map(|c| app.store.dm_name(c)).unwrap_or_else(|| "Call".to_owned()),
+        None => app.store.dm(call.channel).map(|c| app.store.dm_name(c)).unwrap_or_else(|| t!("Voice Call").to_owned()),
     };
     let place_rect = paint_text(ui, pos2(rect.left() + 4.0, rect.center().y + 9.0), &place, FontId::proportional(12.0), theme::MUTED, width);
     let place_response = ui.interact(place_rect, egui::Id::unique("voice-place"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -167,7 +167,7 @@ pub fn voice_panel(app: &mut App, ui: &mut Ui) {
         app.open_call_view();
     }
     share_button(app, ui, share);
-    if icon_button(ui, hang_up, "hang-up", "Disconnect", glyph::HANG_UP, theme::MUTED).clicked() {
+    if icon_button(ui, hang_up, "hang-up", t!("Disconnect"), glyph::HANG_UP, theme::MUTED).clicked() {
         app.send(Command::LeaveVoice);
     }
 }
@@ -175,7 +175,7 @@ pub fn voice_panel(app: &mut App, ui: &mut Ui) {
 /// Opens the screen picker, or stops the stream going on.
 fn share_button(app: &mut App, ui: &mut Ui, rect: Rect) {
     let live = app.streaming.is_some();
-    let (color, tip) = if live { (theme::GREEN, "Stop Streaming") } else { (theme::MUTED, "Share Your Screen") };
+    let (color, tip) = if live { (theme::GREEN, t!("Stop Streaming")) } else { (theme::MUTED, t!("Share Your Screen")) };
     if icon_button(ui, rect, "share-screen", tip, glyph::SCREEN, color).clicked() {
         if live {
             app.stop_stream();
@@ -196,7 +196,7 @@ pub fn has_call(app: &App, channel: Id) -> bool {
 pub fn call_button(app: &mut App, ui: &mut Ui, center: Pos2, channel: Id) {
     let in_call = app.call.as_ref().is_some_and(|c| c.channel == channel);
     let rect = Rect::from_center_size(center, vec2(32.0, 32.0));
-    let tip = if app.store.calls.contains_key(&channel) { "Join Call" } else { "Start Voice Call" };
+    let tip = if app.store.calls.contains_key(&channel) { t!("Join Call") } else { t!("Start Voice Call") };
     if in_call {
         paint_glyph(ui, center, glyph::PHONE, 18.0, theme::GREEN);
     } else if icon_button(ui, rect, "start-call", tip, glyph::PHONE, theme::MUTED).clicked() {
@@ -276,13 +276,13 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
         let response = ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::click());
         // Streaming: a LIVE mark under the face that opens their stream.
         if live.contains(id) && Some(*id) != me && watched != Some(*id) {
-            let galley = ui.painter().layout_no_wrap("LIVE".to_owned(), theme::bold(9.0), Color32::WHITE);
+            let galley = ui.painter().layout_no_wrap(t!("LIVE").to_owned(), theme::bold(9.0), Color32::WHITE);
             let mark = Rect::from_center_size(pos2(face.center().x, face.bottom()), galley.size() + vec2(8.0, 3.0));
             ui.painter().rect_filled(mark.expand(2.0), 4.0, theme::RAIL);
             ui.painter().rect_filled(mark, 3.0, theme::RED);
             ui.painter().galley(mark.center() - galley.size() / 2.0, galley, Color32::WHITE);
             let mark = ui.interact(mark.expand(2.0), egui::Id::unique(("call-watch", *id)), Sense::click());
-            if mark.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Watch {name}'s stream")).clicked() {
+            if mark.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t!("Watch {name}'s stream", name = name)).clicked() {
                 watch = Some(*id);
             }
         }
@@ -292,7 +292,7 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
                 profile::interact(&response, &voice_user(app, *id, name), None, me);
             }
             Presence::Ringing => {
-                let response = response.on_hover_text(format!("{name} · Ringing…"));
+                let response = response.on_hover_text(t!("{name} · Ringing…", name = name));
                 profile::interact(&response, &voice_user(app, *id, name), None, me);
             }
             Presence::Away => {
@@ -301,7 +301,7 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
                 ui.painter().circle_filled(badge, size * 0.17, theme::RAIL);
                 ui.painter().circle_filled(badge, size * 0.14, theme::GREEN);
                 paint_glyph(ui, badge, glyph::PHONE, size * 0.16, Color32::WHITE);
-                let response = response.on_hover_text(format!("Ring {name}")).on_hover_cursor(CursorIcon::PointingHand);
+                let response = response.on_hover_text(t!("Ring {name}", name = name)).on_hover_cursor(CursorIcon::PointingHand);
                 if response.clicked() {
                     ring = Some(*id);
                 }
@@ -314,7 +314,7 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     }
     if let Some(texture) = &preview {
         let tile = Rect::from_min_size(pos2(x, y - size / 2.0), vec2(preview_width, size));
-        stream_tile(app, ui, tile, StreamSource::Own, Some(texture), "Your stream");
+        stream_tile(app, ui, tile, StreamSource::Own, Some(texture), t!("Your stream"));
         x += preview_width + gap;
     }
     // A stream watched in this call: small here, as big as wanted in its own window.
@@ -322,7 +322,7 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
         let name = people.iter().find(|p| p.0 == user).map_or(String::new(), |p| p.1.clone());
         let tile = Rect::from_min_size(pos2(x, y - size / 2.0), vec2(preview_width, size));
         let texture = app.watched_frame(ui.ctx());
-        stream_tile(app, ui, tile, StreamSource::Watched, texture.as_ref(), &format!("{name}'s stream"));
+        stream_tile(app, ui, tile, StreamSource::Watched, texture.as_ref(), &t!("{name}'s stream", name = name));
     }
     if let Some(user) = watch {
         app.watch(user);
@@ -333,7 +333,7 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     let cx = rect.center().x;
     if in_call {
         call_controls(app, ui, pos2(cx, y));
-    } else if join_button(ui, pos2(cx, y), "Join Call") {
+    } else if join_button(ui, pos2(cx, y), t!("Join Call")) {
         app.join_voice(None, channel);
     }
 }
@@ -343,11 +343,11 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
 fn call_controls(app: &mut App, ui: &mut Ui, center: Pos2) {
     let (cx, y) = (center.x, center.y);
     let mic_off = app.muted || app.deafened;
-    let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, "Unmute") } else { (glyph::MIC, theme::BRIGHT, "Mute") };
+    let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, t!("Unmute")) } else { (glyph::MIC, theme::BRIGHT, t!("Mute")) };
     if round_button(ui, pos2(cx - 150.0, y), 22.0, "call-mic", tip, icon, theme::SELECTED, color).clicked() {
         app.toggle_mute();
     }
-    let (color, tip) = if app.deafened { (theme::RED, "Undeafen") } else { (theme::BRIGHT, "Deafen") };
+    let (color, tip) = if app.deafened { (theme::RED, t!("Undeafen")) } else { (theme::BRIGHT, t!("Deafen")) };
     let response = round_button(ui, pos2(cx - 90.0, y), 22.0, "call-deafen", tip, glyph::HEADPHONES, theme::SELECTED, color);
     if app.deafened {
         strike(ui, pos2(cx - 90.0, y), 17.6, theme::SELECTED);
@@ -356,7 +356,7 @@ fn call_controls(app: &mut App, ui: &mut Ui, center: Pos2) {
         app.toggle_deaf();
     }
     let live = app.streaming.is_some();
-    let (fill, color, tip) = if live { (theme::GREEN, Color32::WHITE, "Stop Streaming") } else { (theme::SELECTED, theme::BRIGHT, "Share Your Screen") };
+    let (fill, color, tip) = if live { (theme::GREEN, Color32::WHITE, t!("Stop Streaming")) } else { (theme::SELECTED, theme::BRIGHT, t!("Share Your Screen")) };
     if round_button(ui, pos2(cx - 30.0, y), 22.0, "call-share", tip, glyph::SCREEN, fill, color).clicked() {
         if live {
             app.stop_stream();
@@ -366,7 +366,7 @@ fn call_controls(app: &mut App, ui: &mut Ui, center: Pos2) {
     }
     soundboard::reaction_button(app, ui, pos2(cx + 30.0, y));
     soundboard::button(app, ui, pos2(cx + 90.0, y));
-    if round_button(ui, pos2(cx + 150.0, y), 22.0, "call-hang-up", "Disconnect", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
+    if round_button(ui, pos2(cx + 150.0, y), 22.0, "call-hang-up", t!("Disconnect"), glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
         app.send(Command::LeaveVoice);
     }
 }
@@ -407,7 +407,7 @@ fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, tex
         None => {
             app.want_pictures(ui.ctx(), source, tile.width());
             let connected = source == StreamSource::Own || app.watching.as_ref().is_some_and(|w| w.connected);
-            let text = if connected { "Waiting for the picture…" } else { "Connecting…" };
+            let text = if connected { t!("Waiting for the picture…") } else { t!("Connecting…") };
             if tile.height() >= 80.0 {
                 ui.put(Rect::from_center_size(tile.center() - vec2(0.0, 14.0), vec2(20.0, 20.0)), egui::Spinner::new().color(theme::MUTED));
                 ui.painter().text(tile.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, text, FontId::proportional(13.0), theme::MUTED);
@@ -415,7 +415,7 @@ fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, tex
         }
     }
     let small = tile.height() < 120.0;
-    pill(ui, tile.min + vec2(6.0, 6.0), "LIVE", theme::RED);
+    pill(ui, tile.min + vec2(6.0, 6.0), t!("LIVE"), theme::RED);
     if !small {
         let label = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::WHITE);
         let back = Rect::from_min_size(pos2(tile.left() + 8.0, tile.bottom() - 32.0), label.size() + vec2(16.0, 8.0));
@@ -427,11 +427,11 @@ fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, tex
     if hovered && tile.height() >= 60.0 {
         let mut buttons = Vec::new();
         if source == StreamSource::Watched {
-            buttons.push(("stop-watching", "Stop Watching", glyph::CLOSE, None));
+            buttons.push(("stop-watching", t!("Stop Watching"), glyph::CLOSE, None));
         }
         if app.stream_window.is_none() {
-            buttons.push(("stream-full", "Full Screen", glyph::FULL_SCREEN, Some(true)));
-            buttons.push(("stream-pop", "Pop Out", glyph::POP_OUT, Some(false)));
+            buttons.push(("stream-full", t!("Full Screen"), glyph::FULL_SCREEN, Some(true)));
+            buttons.push(("stream-pop", t!("Pop Out"), glyph::POP_OUT, Some(false)));
         }
         let side = if small { 24.0 } else { 32.0 };
         let mut x = tile.right() - 6.0 - side / 2.0;
@@ -449,7 +449,7 @@ fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, tex
         }
     }
     if small && source == StreamSource::Own {
-        ui.interact(tile, egui::Id::unique("stream-tile"), Sense::hover()).on_hover_text("Your stream, as it goes out");
+        ui.interact(tile, egui::Id::unique("stream-tile"), Sense::hover()).on_hover_text(t!("Your stream, as it goes out"));
     }
 }
 
@@ -459,11 +459,11 @@ fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, tex
 pub fn stream_window(app: &mut App, ctx: &egui::Context) {
     let Some((source, full)) = app.stream_window else { return };
     let (texture, title) = match source {
-        StreamSource::Own if app.streaming.is_some() => (app.stream_preview(ctx), "Chigocord - Your stream".to_owned()),
+        StreamSource::Own if app.streaming.is_some() => (app.stream_preview(ctx), t!("Chigocord - Your stream").to_owned()),
         StreamSource::Watched if app.watching.is_some() => {
             let user = app.watching.as_ref().map(|w| w.user);
-            let name = user.and_then(|id| app.store.person(id)).map_or("Someone".to_owned(), |u| u.display_name().to_owned());
-            (app.watched_frame(ctx), format!("Chigocord - {name}'s stream"))
+            let name = user.and_then(|id| app.store.person(id)).map_or(t!("Someone").to_owned(), |u| u.display_name().to_owned());
+            (app.watched_frame(ctx), t!("Chigocord - {name}'s stream", name = name))
         }
         // The stream is over.
         _ => {
@@ -494,7 +494,7 @@ pub fn stream_window(app: &mut App, ctx: &egui::Context) {
             }
             None => {
                 ui.put(Rect::from_center_size(rect.center() - vec2(0.0, 16.0), vec2(24.0, 24.0)), egui::Spinner::new().color(theme::MUTED));
-                ui.painter().text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "Waiting for the picture…", FontId::proportional(14.0), theme::MUTED);
+                ui.painter().text(rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, t!("Waiting for the picture…"), FontId::proportional(14.0), theme::MUTED);
             }
         }
         let response = ui.interact(rect, egui::Id::unique("stream-window-area"), Sense::click());
@@ -513,7 +513,7 @@ pub fn stream_window(app: &mut App, ctx: &egui::Context) {
             close = true;
         }
         if response.hovered() && !fullscreen {
-            response.on_hover_text("Double-click for full screen");
+            response.on_hover_text(t!("Double-click for full screen"));
         }
     });
     app.want_pictures(ctx, source, want);
@@ -575,12 +575,12 @@ fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Optio
     }
     let mut watch = false;
     if person.live {
-        let live = pill(ui, tile.min + vec2(8.0, 8.0), "LIVE", theme::RED);
+        let live = pill(ui, tile.min + vec2(8.0, 8.0), t!("LIVE"), theme::RED);
         let watched = app.watching.as_ref().is_some_and(|w| w.user == person.user.id);
         if Some(person.user.id) != me && !watched {
             // A button under the face; on small tiles the LIVE mark is the button.
             let button = if tile.height() >= 120.0 {
-                let galley = ui.painter().layout_no_wrap("Watch Stream".to_owned(), theme::bold(13.0), Color32::WHITE);
+                let galley = ui.painter().layout_no_wrap(t!("Watch Stream").to_owned(), theme::bold(13.0), Color32::WHITE);
                 let rect = Rect::from_center_size(pos2(tile.center().x, face.bottom() + 22.0), galley.size() + vec2(24.0, 12.0));
                 let response = ui.interact(rect, egui::Id::unique(("watch-stream", person.user.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 let fill = if response.hovered() { theme::ACCENT.gamma_multiply(0.85) } else { theme::ACCENT };
@@ -590,7 +590,7 @@ fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Optio
             } else {
                 ui.interact(live, egui::Id::unique(("watch-stream", person.user.id)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Watch Stream")
+                    .on_hover_text(t!("Watch Stream"))
             };
             watch = button.clicked();
         }
@@ -661,19 +661,19 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
         let main = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 8.0));
         let name = people.iter().find(|p| p.user.id == user).map_or(String::new(), |p| p.name.clone());
         let texture = app.watched_frame(ui.ctx());
-        stream_tile(app, ui, main, StreamSource::Watched, texture.as_ref(), &format!("{name}'s stream"));
+        stream_tile(app, ui, main, StreamSource::Watched, texture.as_ref(), &t!("{name}'s stream", name = name));
         area = Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max);
     }
     let count = people.len() + usize::from(preview.is_some());
     let mut watch = None;
     if count == 0 {
-        ui.painter().text(area.center(), Align2::CENTER_CENTER, "No one is here yet", FontId::proportional(16.0), theme::MUTED);
+        ui.painter().text(area.center(), Align2::CENTER_CENTER, t!("No one is here yet"), FontId::proportional(16.0), theme::MUTED);
     } else {
         let mut places = tile_grid(area, count, 8.0).into_iter();
         if let Some(texture) = &preview
             && let Some(tile) = places.next()
         {
-            stream_tile(app, ui, tile, StreamSource::Own, Some(texture), "Your stream");
+            stream_tile(app, ui, tile, StreamSource::Own, Some(texture), t!("Your stream"));
         }
         for (person, tile) in people.iter().zip(places) {
             if person_tile(app, ui, tile, person, guild, me) {
@@ -688,7 +688,7 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
     let center = pos2(rect.center().x, rect.bottom() - 42.0);
     if in_call {
         call_controls(app, ui, center);
-    } else if join_button(ui, center, "Join Voice") {
+    } else if join_button(ui, center, t!("Join Voice")) {
         app.join_voice(guild, channel);
     }
 }
@@ -826,13 +826,13 @@ fn call_card(ui: &mut Ui, rect: Rect, name: &str, icon: Option<&str>, group: boo
     let x = face.right() + 14.0;
     let text_width = rect.right() - 112.0 - x;
     paint_text(ui, pos2(x, rect.center().y - 10.0), name, theme::bold(15.5), theme::BRIGHT, text_width);
-    let what = if group { "Incoming group call…" } else { "Incoming call…" };
+    let what = if group { t!("Incoming group call…") } else { t!("Incoming call…") };
     ui.painter().text(pos2(x, rect.center().y + 11.0), Align2::LEFT_CENTER, what, FontId::proportional(13.0), theme::MUTED);
     let y = rect.center().y;
-    if round_button(ui, pos2(rect.right() - 82.0, y), 20.0, "window-decline", "Decline", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
+    if round_button(ui, pos2(rect.right() - 82.0, y), 20.0, "window-decline", t!("Decline"), glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
         answer = Some(false);
     }
-    if round_button(ui, pos2(rect.right() - 34.0, y), 20.0, "window-accept", "Accept", glyph::PHONE, theme::GREEN, Color32::WHITE).clicked() {
+    if round_button(ui, pos2(rect.right() - 34.0, y), 20.0, "window-accept", t!("Accept"), glyph::PHONE, theme::GREEN, Color32::WHITE).clicked() {
         answer = Some(true);
     }
     answer
@@ -866,12 +866,12 @@ pub fn incoming_call(app: &mut App, ctx: &egui::Context) {
             // 20 frames a second is enough for a slow pulse.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             ui.painter().text(pos2(card.center().x, card.top() + 124.0), Align2::CENTER_CENTER, &name, theme::bold(17.0), theme::BRIGHT);
-            ui.painter().text(pos2(card.center().x, card.top() + 146.0), Align2::CENTER_CENTER, "Incoming call…", FontId::proportional(13.0), theme::MUTED);
+            ui.painter().text(pos2(card.center().x, card.top() + 146.0), Align2::CENTER_CENTER, t!("Incoming call…"), FontId::proportional(13.0), theme::MUTED);
             let y = card.bottom() - 40.0;
-            if round_button(ui, pos2(card.center().x - 40.0, y), 24.0, "decline", "Decline", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
+            if round_button(ui, pos2(card.center().x - 40.0, y), 24.0, "decline", t!("Decline"), glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
                 answer = Some(false);
             }
-            if round_button(ui, pos2(card.center().x + 40.0, y), 24.0, "accept", "Accept", glyph::PHONE, theme::GREEN, Color32::WHITE).clicked() {
+            if round_button(ui, pos2(card.center().x + 40.0, y), 24.0, "accept", t!("Accept"), glyph::PHONE, theme::GREEN, Color32::WHITE).clicked() {
                 answer = Some(true);
             }
         });

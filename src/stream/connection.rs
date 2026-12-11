@@ -134,10 +134,10 @@ impl Socket {
 
 fn closed(code: u16) -> String {
     match code {
-        4014 | 4022 => "The stream was ended by Discord.".into(),
-        4004 | 4006 => "Discord no longer accepts this stream session.".into(),
-        4017 => "Discord requires end-to-end encryption for this stream.".into(),
-        _ => format!("The stream server closed the connection ({code})."),
+        4014 | 4022 => t!("The stream was ended by Discord.").into(),
+        4004 | 4006 => t!("Discord no longer accepts this stream session.").into(),
+        4017 => t!("Discord requires end-to-end encryption for this stream.").into(),
+        _ => t!("The stream server closed the connection ({code}).", code = code),
     }
 }
 

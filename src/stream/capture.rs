@@ -63,7 +63,7 @@ pub fn monitors() -> Vec<Monitor> {
             let primary = unsafe { GetMonitorInfoW(desc.Monitor, &mut info) }.as_bool() && info.dwFlags & 1 != 0;
             found.push(Monitor {
                 id: (adapter_index, output_index),
-                name: format!("Screen {number}"),
+                name: t!("Screen {number}", number = number),
                 primary,
                 left,
                 top,

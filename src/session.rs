@@ -212,7 +212,7 @@ impl Connection {
 /// then the token, or the ticket for a second step (sent back as `Command::MfaTicket`).
 async fn password_login(rest: &Rest, sink: &Sink, loopback: &UnboundedSender<Command>, login: &str, password: &str) -> Result<Option<String>, String> {
     let wrong = |error: RestError| match error {
-        RestError::Unauthorized => "Login or password is invalid.".to_owned(),
+        RestError::Unauthorized => t!("Login or password is invalid.").to_owned(),
         other => other.to_string(),
     };
     rest.ensure_fingerprint().await.map_err(wrong)?;
@@ -220,15 +220,15 @@ async fn password_login(rest: &Rest, sink: &Sink, loopback: &UnboundedSender<Com
         Ok(answer) => answer,
         Err(RestError::Captcha(challenge)) => {
             if challenge.captcha_sitekey.is_empty() {
-                return Err("Discord asked for a captcha it didn't describe. Try again, or log in with the QR code.".into());
+                return Err(t!("Discord asked for a captcha it didn't describe. Try again, or log in with the QR code.").into());
             }
             sink.send(Event::Login(LoginEvent::Captcha));
             let Some(key) = crate::captcha::solve(&challenge).await else {
-                return Err("The captcha window closed before it was solved.".into());
+                return Err(t!("The captcha window closed before it was solved.").into());
             };
             let answer = CaptchaAnswer { key, rqtoken: challenge.captcha_rqtoken.clone(), session_id: challenge.captcha_session_id.clone() };
             rest.login(login, password, Some(&answer)).await.map_err(|error| match error {
-                RestError::Captcha(_) => "Discord didn't accept the captcha. Try again.".to_owned(),
+                RestError::Captcha(_) => t!("Discord didn't accept the captcha. Try again.").to_owned(),
                 other => wrong(other),
             })?
         }
@@ -246,7 +246,7 @@ async fn password_login(rest: &Rest, sink: &Sink, loopback: &UnboundedSender<Com
             sink.send(Event::Login(LoginEvent::Mfa { app: answer.totp || none_named, sms: answer.sms, backup: answer.backup || none_named }));
             Ok(None)
         }
-        _ => Err("Discord didn't finish the login. Try again, or log in with the QR code.".into()),
+        _ => Err(t!("Discord didn't finish the login. Try again, or log in with the QR code.").into()),
     }
 }
 
@@ -385,7 +385,7 @@ async fn run(
                 let saved = token.clone();
                 let stored = tokio::task::spawn_blocking(move || secrets::save_token(&saved)).await.unwrap_or(false);
                 if !stored {
-                    sink.send(Event::Notice("Could not save the login in Windows Credential Manager; you will need to log in again next time.".into()));
+                    sink.send(Event::Notice(t!("Could not save the login in Windows Credential Manager; you will need to log in again next time.").into()));
                 }
                 rest.set_token(Some(token.clone()));
                 mfa_ticket = None;
@@ -422,7 +422,7 @@ async fn run(
             Command::MfaTicket(ticket) => mfa_ticket = Some(ticket),
             Command::MfaCode { method, code } => {
                 let Some(ticket) = mfa_ticket.clone() else {
-                    sink.send(Event::Login(LoginEvent::Failed("This login expired. Go back and log in again.".into())));
+                    sink.send(Event::Login(LoginEvent::Failed(t!("This login expired. Go back and log in again.").into())));
                     continue;
                 };
                 let (rest, sink, loopback) = (rest.clone(), sink.clone(), loopback.clone());
@@ -431,7 +431,7 @@ async fn run(
                         Ok(token) => {
                             let _ = loopback.send(Command::LoginWithToken(token));
                         }
-                        Err(RestError::Unauthorized) => sink.send(Event::Login(LoginEvent::Failed("That code is not valid. Try again.".into()))),
+                        Err(RestError::Unauthorized) => sink.send(Event::Login(LoginEvent::Failed(t!("That code is not valid. Try again.").into()))),
                         Err(error) => sink.send(Event::Login(LoginEvent::Failed(error.to_string()))),
                     }
                 }));
@@ -487,7 +487,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.send_sound(channel, sound, guild).await {
-                        sink.send(Event::Notice(format!("Couldn't play that sound: {error}")));
+                        sink.send(Event::Notice(t!("Couldn't play that sound: {error}", error = error)));
                     }
                 });
             }
@@ -495,7 +495,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.voice_reaction(channel, &emoji).await {
-                        sink.send(Event::Notice(format!("Couldn't send that reaction: {error}")));
+                        sink.send(Event::Notice(t!("Couldn't send that reaction: {error}", error = error)));
                     }
                 });
             }
@@ -604,7 +604,7 @@ async fn run(
                 tokio::spawn(async move {
                     match rest.open_dm(user).await {
                         Ok(channel) => sink.send(Event::DmOpened(Box::new(channel))),
-                        Err(error) => sink.send(Event::Notice(format!("Could not open the conversation: {error}"))),
+                        Err(error) => sink.send(Event::Notice(t!("Could not open the conversation: {error}", error = error))),
                     }
                 });
             }
@@ -618,11 +618,11 @@ async fn run(
                     })
                     .await;
                     sink.send(Event::Notice(match result {
-                        Ok(()) => format!("Friend request sent to {name}."),
+                        Ok(()) => t!("Friend request sent to {name}.", name = name),
                         Err(RestError::Api(message)) if message.contains("DiscordTag") || message.contains("Unknown User") => {
-                            format!("No one is called {name}. Check the username (not the display name).")
+                            t!("No one is called {name}. Check the username (not the display name).", name = name)
                         }
-                        Err(error) => format!("Could not send the friend request: {error}"),
+                        Err(error) => t!("Could not send the friend request: {error}", error = error),
                     }));
                 });
             }
@@ -635,7 +635,7 @@ async fn run(
                     })
                     .await;
                     if let Err(error) = result {
-                        sink.send(Event::Notice(format!("Could not do that: {error}")));
+                        sink.send(Event::Notice(t!("Could not do that: {error}", error = error)));
                     }
                 });
             }
@@ -643,7 +643,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.remove_relationship(user).await {
-                        sink.send(Event::Notice(format!("Could not do that: {error}")));
+                        sink.send(Event::Notice(t!("Could not do that: {error}", error = error)));
                     }
                 });
             }
@@ -651,7 +651,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.add_recipient(channel, user).await {
-                        sink.send(Event::Notice(format!("Could not add them to the group: {error}")));
+                        sink.send(Event::Notice(t!("Could not add them to the group: {error}", error = error)));
                     }
                 });
             }
@@ -659,7 +659,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.block(user).await {
-                        sink.send(Event::Notice(format!("Could not block them: {error}")));
+                        sink.send(Event::Notice(t!("Could not block them: {error}", error = error)));
                     }
                 });
             }
@@ -668,9 +668,9 @@ async fn run(
                 tokio::spawn(async move {
                     if let Err(error) = rest.react(channel, message, &emoji, add).await {
                         let text = match error {
-                            RestError::Forbidden => "You can't add reactions here.".to_owned(),
-                            RestError::Api(message) if message.contains("Unknown Emoji") => "That emoji can't be used here.".to_owned(),
-                            error => format!("Could not react: {error}"),
+                            RestError::Forbidden => t!("You can't add reactions here.").to_owned(),
+                            RestError::Api(message) if message.contains("Unknown Emoji") => t!("That emoji can't be used here.").to_owned(),
+                            error => t!("Could not react: {error}", error = error),
                         };
                         sink.send(Event::Notice(text));
                     }
@@ -687,7 +687,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.set_muted(guild, channel, muted).await {
-                        sink.send(Event::Notice(format!("Could not change the notification settings: {error}")));
+                        sink.send(Event::Notice(t!("Could not change the notification settings: {error}", error = error)));
                     }
                 });
             }
@@ -695,7 +695,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     let result = rest.invite(&code).await.map(Box::new).map_err(|error| match error {
-                        RestError::Api(message) if message.contains("Unknown Invite") => "This invite is invalid or has expired.".to_owned(),
+                        RestError::Api(message) if message.contains("Unknown Invite") => t!("This invite is invalid or has expired.").to_owned(),
                         error => error.to_string(),
                     });
                     sink.send(Event::Invite { code, result });
@@ -703,7 +703,7 @@ async fn run(
             }
             Command::JoinGuild(invite) => {
                 let Some(session_id) = link.session_id() else {
-                    sink.send(Event::Notice("Not connected yet. Try again in a moment.".into()));
+                    sink.send(Event::Notice(t!("Not connected yet. Try again in a moment.").into()));
                     continue;
                 };
                 let (rest, sink) = (rest.clone(), sink.clone());
@@ -718,8 +718,8 @@ async fn run(
                         (Ok(()), Some((id, _))) => sink.send(Event::Joined(id)),
                         (Ok(()), None) => {}
                         (Err(error), name) => {
-                            let name = name.map(|(_, name)| name).unwrap_or_else(|| "the server".into());
-                            sink.send(Event::Notice(format!("Could not join {name}: {error}")));
+                            let name = name.map(|(_, name)| name).unwrap_or_else(|| t!("the server").into());
+                            sink.send(Event::Notice(t!("Could not join {name}: {error}", name = name, error = error)));
                         }
                     }
                 });
@@ -728,7 +728,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.leave_guild(guild).await {
-                        sink.send(Event::Notice(format!("Could not leave the server: {error}")));
+                        sink.send(Event::Notice(t!("Could not leave the server: {error}", error = error)));
                     }
                 });
             }
@@ -736,7 +736,7 @@ async fn run(
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     if let Err(error) = rest.remove_recipient(channel, user).await {
-                        sink.send(Event::Notice(format!("Could not remove them from the group: {error}")));
+                        sink.send(Event::Notice(t!("Could not remove them from the group: {error}", error = error)));
                     }
                 });
             }
@@ -809,7 +809,7 @@ async fn run(
                         to_gateway(&connection, Some(command));
                     }
                 }
-                _ => sink.send(Event::Stream(StreamEvent::Ended(Some("Join a call first to share your screen.".into())))),
+                _ => sink.send(Event::Stream(StreamEvent::Ended(Some(t!("Join a call first to share your screen.").into())))),
             },
             Command::StopStream => to_gateway(&connection, streaming.stop()),
             Command::WatchStream { streamer, preview } => match (link.current(), link.me(), link.session_id()) {
@@ -818,7 +818,7 @@ async fn run(
                         to_gateway(&connection, Some(command));
                     }
                 }
-                _ => sink.send(Event::Watch(stream::watch::WatchEvent::Ended(Some("Join the call first to watch its streams.".into())))),
+                _ => sink.send(Event::Watch(stream::watch::WatchEvent::Ended(Some(t!("Join the call first to watch its streams.").into())))),
             },
             Command::StopWatching => to_gateway(&connection, watcher.stop()),
             Command::StreamSound { user, stereo } => link.stream_sound(user, stereo),

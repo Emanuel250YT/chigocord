@@ -37,7 +37,7 @@ pub fn invite_code(text: &str) -> Option<String> {
 /// The + at the end of the server rail.
 pub fn add_button(ui: &mut Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(72.0, 56.0), Sense::click());
-    let response = response.on_hover_text("Add a Server").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = response.on_hover_text(t!("Add a Server")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let circle = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
     let hovered = response.hovered();
     ui.painter().rect_filled(circle, if hovered { 16.0 } else { 24.0 }, if hovered { theme::GREEN } else { theme::SIDEBAR });
@@ -57,12 +57,12 @@ pub fn join_dialog(app: &mut App, ctx: &egui::Context) {
     let modal = egui::Modal::new(egui::Id::unique("join-server")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(440.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Join a Server").font(theme::bold(22.0)).color(theme::BRIGHT));
+            ui.label(RichText::new(t!("Join a Server")).font(theme::bold(22.0)).color(theme::BRIGHT));
             ui.add_space(4.0);
-            ui.label(RichText::new("Enter an invite below to join an existing server.").size(14.0).color(theme::MUTED));
+            ui.label(RichText::new(t!("Enter an invite below to join an existing server.")).size(14.0).color(theme::MUTED));
         });
         ui.add_space(16.0);
-        ui.label(RichText::new("INVITE LINK").font(theme::bold(12.0)).color(theme::MUTED));
+        ui.label(RichText::new(t!("INVITE LINK")).font(theme::bold(12.0)).color(theme::MUTED));
         ui.add_space(4.0);
         let edit = ui.add(egui::TextEdit::singleline(&mut dialog.text).hint_text("https://discord.gg/rust-club").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 8)));
         crate::ui::menus::text_box(&edit, &mut dialog.text);
@@ -82,7 +82,7 @@ pub fn join_dialog(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(10.0);
             }
             (None, true) => {
-                ui.label(RichText::new("Looking up the invite…").size(14.0).color(theme::MUTED));
+                ui.label(RichText::new(t!("Looking up the invite…")).size(14.0).color(theme::MUTED));
                 ui.add_space(10.0);
             }
             _ => {}
@@ -94,9 +94,9 @@ pub fn join_dialog(app: &mut App, ctx: &egui::Context) {
             };
             let member = ready.as_ref().and_then(|i| i.guild.as_ref()).map(|g| g.id).filter(|id| app.store.guild(*id).is_some());
             let (label, enabled) = match (&ready, member) {
-                (_, Some(_)) => ("Open Server", true),
-                (Some(_), None) => (if dialog.joining { "Joining…" } else { "Join Server" }, !dialog.joining),
-                (None, None) => ("Continue", code.is_some() && !previewed),
+                (_, Some(_)) => (t!("Open Server"), true),
+                (Some(_), None) => (if dialog.joining { t!("Joining…") } else { t!("Join Server") }, !dialog.joining),
+                (None, None) => (t!("Continue"), code.is_some() && !previewed),
             };
             let button = egui::Button::new(RichText::new(label).font(theme::bold(14.0)).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(120.0, 36.0));
             let clicked = ui.add_enabled(enabled, button).clicked() || (entered && enabled);
@@ -107,7 +107,7 @@ pub fn join_dialog(app: &mut App, ctx: &egui::Context) {
                     (None, None) => look_up = code.clone(),
                 }
             }
-            if ui.add(egui::Button::new(RichText::new("Cancel").size(14.0)).frame(false).min_size(vec2(0.0, 36.0))).clicked() {
+            if ui.add(egui::Button::new(RichText::new(t!("Cancel")).size(14.0)).frame(false).min_size(vec2(0.0, 36.0))).clicked() {
                 close = true;
             }
         });
@@ -140,7 +140,7 @@ pub fn join_dialog(app: &mut App, ctx: &egui::Context) {
 /// The server an invite leads to: icon, name, who is online.
 fn preview(ui: &mut Ui, invite: &Invite) {
     let Some(guild) = invite.guild.as_ref() else {
-        ui.label(RichText::new("This invite is not for a server.").color(theme::MUTED));
+        ui.label(RichText::new(t!("This invite is not for a server.")).color(theme::MUTED));
         return;
     };
     egui::Frame::new().fill(theme::RAIL).corner_radius(8.0).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -160,12 +160,12 @@ fn preview(ui: &mut Ui, invite: &Invite) {
         let left = face.right() + 14.0;
         let width = rect.right() - left;
         if let Some(inviter) = &invite.inviter {
-            paint_text(ui, pos2(left, rect.top() + 8.0), &format!("{} invited you to join", inviter.display_name()), egui::FontId::proportional(12.5), theme::MUTED, width);
+            paint_text(ui, pos2(left, rect.top() + 8.0), &t!("{name} invited you to join", name = inviter.display_name()), egui::FontId::proportional(12.5), theme::MUTED, width);
         }
         paint_text(ui, pos2(left, rect.center().y + 2.0), &guild.name, theme::bold(17.0), theme::BRIGHT, width);
         let counts = match (invite.approximate_presence_count, invite.approximate_member_count) {
-            (Some(online), Some(members)) => format!("{} Online   ·   {} Members", thousands(online), thousands(members)),
-            (None, Some(members)) => format!("{} Members", thousands(members)),
+            (Some(online), Some(members)) => t!("{online} Online   ·   {members} Members", online = thousands(online), members = thousands(members)),
+            (None, Some(members)) => t!("{members} Members", members = thousands(members)),
             _ => String::new(),
         };
         paint_text(ui, pos2(left, rect.bottom() - 7.0), &counts, egui::FontId::proportional(12.5), theme::MUTED, width);

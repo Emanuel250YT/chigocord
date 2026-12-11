@@ -42,6 +42,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// The interface's zoom (1.0 = 100%), one of `ui::zoom::LEVELS`.
     pub zoom: f32,
+    /// The interface's language; none follows Windows.
+    pub language: Option<crate::i18n::Language>,
     /// The GIF site the picker searches, by name.
     pub gif_provider: String,
     /// Image boards added in the settings, after the built-in sites.
@@ -100,6 +102,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             close_to_tray: true,
+            language: None,
             start_minimized: true,
             show_members: true,
             stream_encoder: Choice::Automatic,

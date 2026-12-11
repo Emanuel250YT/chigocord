@@ -209,6 +209,9 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 - Runs in the notification area: closing the window keeps it connected (optional), and it can
   start with Windows, minimized. Settings live in `settings.json`.
 - Settings as a full page in categories, as in Discord.
+- In English, Spanish, Brazilian Portuguese, French, German, Italian, Polish, Russian and
+  Turkish. It follows the language Windows is in, or the one chosen in Settings > Appearance,
+  and switches at once. Only the language in use is read, the first time it is needed.
 - An overlay for playing on one screen (Settings > Overlay, off by default): a small
   see-through window over the game shows who is in your call, lit while they talk, and new
   messages for a few seconds. It never takes the focus, lets clicks through, stays out of screen
@@ -264,7 +267,7 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-quiet
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-quiet, --language es
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo run --release -- --probe-screen shot.png   # what screen capture sees on the main monitor
@@ -292,6 +295,9 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   cleans the microphone. `src/soundboard.rs` decodes soundboard sounds (symphonia) for the
   speakers' mix, `src/ringer.rs` synthesizes the ringtones, and `src/attention.rs` flashes the
   taskbar button and places the incoming-call window.
+- `src/i18n.rs`, `locales/`: the languages. The interface's English text is the key
+  (`t!("Mute")`, `t!("{name}'s stream", name = …)`), and each `locales/*.json` maps it to a
+  translation; a test checks that every language has every text with the same blanks.
 - `src/overlay.rs`, `src/ui/overlay.rs`: the overlay. The first holds its key
   (`RegisterHotKey`) and a hook on the window in front (`SetWinEventHook`) on one sleeping
   thread, tells full-screen programs apart, and places the window; the second draws the call,

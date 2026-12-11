@@ -16,13 +16,13 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
         Status::Downloading { version, done, total } => {
             let fraction = total.map(|total| (*done as f32 / total.max(1) as f32).clamp(0.0, 1.0));
             let line = match fraction {
-                Some(fraction) => format!("Downloading {version} · {:.0}%", fraction * 100.0),
-                None => format!("Downloading {version} · {:.1} MB", *done as f32 / 1_048_576.0),
+                Some(fraction) => t!("Downloading {version} · {percent}%", version = version, percent = (fraction * 100.0).round()),
+                None => t!("Downloading {version} · {size} MB", version = version, size = format!("{:.1}", *done as f32 / 1_048_576.0)),
             };
-            ("Updating Chigocord", line, Some(fraction.unwrap_or(0.0)), version)
+            (t!("Updating Chigocord"), line, Some(fraction.unwrap_or(0.0)), version)
         }
-        Status::Installing(version) => ("Updating Chigocord", format!("Checking and installing {version}…"), Some(1.0), version),
-        Status::Ready(version) => ("Update ready", format!("Chigocord {version} is installed. Restart to use it."), None, version),
+        Status::Installing(version) => (t!("Updating Chigocord"), t!("Checking and installing {version}…", version = version), Some(1.0), version),
+        Status::Ready(version) => (t!("Update ready"), t!("Chigocord {version} is installed. Restart to use it.", version = version), None, version),
         _ => return,
     };
     // Hiding it lasts for that stage: a download hidden still shows its "ready".
@@ -56,7 +56,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
                             ui.label(RichText::new(&line).size(13.0).color(theme::MUTED));
                         });
                         let (close, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                        let response = response.on_hover_text("Hide");
+                        let response = response.on_hover_text(t!("Hide"));
                         let tint = if response.hovered() { theme::BRIGHT } else { theme::FAINT };
                         ui.painter().text(close.center(), Align2::CENTER_CENTER, theme::glyph::CLOSE, theme::icon(11.0), tint);
                         hide = response.clicked();
@@ -72,9 +72,9 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(theme::space::M);
                         ui.horizontal(|ui| {
                             ui.add_space(36.0 + theme::space::M);
-                            let button = egui::Button::new(RichText::new("Restart now").color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(108.0, 32.0));
+                            let button = egui::Button::new(RichText::new(t!("Restart now")).color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(108.0, 32.0));
                             restart = ui.add(button).clicked();
-                            hide |= ui.add(egui::Button::new("Later").min_size(vec2(72.0, 32.0))).clicked();
+                            hide |= ui.add(egui::Button::new(t!("Later")).min_size(vec2(72.0, 32.0))).clicked();
                         });
                     }
                 });

@@ -6,16 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::discord::model::{DiscordFolder, Id};
 
 /// Colors offered for folders (Discord's palette).
-pub const COLORS: [(u32, &str); 8] = [
-    (0x7385d8, "Blurple"),
-    (0x5865f2, "Indigo"),
-    (0x3ba55c, "Green"),
-    (0xfaa61a, "Yellow"),
-    (0xed4245, "Red"),
-    (0xeb459e, "Pink"),
-    (0x9b59b6, "Purple"),
-    (0x95a5a6, "Gray"),
-];
+pub const COLORS: [u32; 8] = [0x7385d8, 0x5865f2, 0x3ba55c, 0xfaa61a, 0xed4245, 0xeb459e, 0x9b59b6, 0x95a5a6];
+
+/// The names of `COLORS`, in the interface's language.
+pub fn color_names() -> [&'static str; 8] {
+    [t!("Blurple"), t!("Indigo"), t!("Green"), t!("Yellow"), t!("Red"), t!("Pink"), t!("Purple"), t!("Gray")]
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
@@ -78,7 +74,7 @@ impl Layout {
                 (id, guilds) => layout.entries.push(Entry::Folder(Folder {
                     id: id.unwrap_or_else(|| layout.next_id()),
                     name: folder.name.clone().unwrap_or_default(),
-                    color: folder.color.unwrap_or(COLORS[0].0),
+                    color: folder.color.unwrap_or(COLORS[0]),
                     guilds: guilds.to_vec(),
                     open: false,
                 })),
@@ -176,7 +172,7 @@ impl Layout {
             Slot::Top(i) => i,
             Slot::InFolder(f, _) => f + 1,
         };
-        let folder = Folder { id, name: String::new(), color: COLORS[0].0, guilds: vec![guild], open: true };
+        let folder = Folder { id, name: String::new(), color: COLORS[0], guilds: vec![guild], open: true };
         self.entries.insert(at.min(self.entries.len()), Entry::Folder(folder));
         self.drop_empty_folders();
         Some(id)
@@ -220,7 +216,7 @@ impl Layout {
                         (Some(Slot::Top(i)), Place::After) => self.entries.insert(i + 1, Entry::Guild(guild)),
                         (Some(Slot::Top(i)), Place::Into) => {
                             let folder =
-                                Folder { id: self.next_id(), name: String::new(), color: COLORS[0].0, guilds: vec![target, guild], open: true };
+                                Folder { id: self.next_id(), name: String::new(), color: COLORS[0], guilds: vec![target, guild], open: true };
                             self.entries[i] = Entry::Folder(folder);
                         }
                         (Some(Slot::InFolder(f, j)), place) => {

@@ -26,13 +26,16 @@ pub fn show(ctx: &egui::Context) {
     let mut visit = false;
     let modal = egui::Modal::new(egui::Id::unique("leaving-link-modal")).frame(theme::dialog()).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(RichText::new("Leaving Chigocord").font(theme::bold(20.0)).color(theme::BRIGHT));
+        ui.label(RichText::new(t!("Leaving Chigocord")).font(theme::bold(20.0)).color(theme::BRIGHT));
         ui.add_space(theme::space::S);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(RichText::new("This link goes to ").size(14.0).color(theme::TEXT));
+            // One sentence, so languages keep their word order; the site is drawn bold where its blank is.
+            let sentence = t!("This link goes to {site}. Are you sure you want to go there?");
+            let (before, after) = sentence.split_once("{site}").unwrap_or((sentence, ""));
+            ui.label(RichText::new(before).size(14.0).color(theme::TEXT));
             ui.label(RichText::new(&host).font(theme::bold(14.0)).color(theme::BRIGHT));
-            ui.label(RichText::new(". Are you sure you want to go there?").size(14.0).color(theme::TEXT));
+            ui.label(RichText::new(after).size(14.0).color(theme::TEXT));
         });
         ui.add_space(theme::space::M);
         egui::Frame::new().fill(theme::RAIL).corner_radius(theme::radius::SMALL).inner_margin(egui::Margin::same(theme::space::S as i8)).show(ui, |ui| {
@@ -41,9 +44,9 @@ pub fn show(ctx: &egui::Context) {
         });
         ui.add_space(theme::space::L);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = egui::Button::new(RichText::new("Visit Site").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(96.0, 36.0));
+            let button = egui::Button::new(RichText::new(t!("Visit Site")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(96.0, 36.0));
             visit = ui.add(button).clicked();
-            close = ui.add(egui::Button::new("Go Back").frame(false).min_size(vec2(80.0, 36.0))).clicked();
+            close = ui.add(egui::Button::new(t!("Go Back")).frame(false).min_size(vec2(80.0, 36.0))).clicked();
         });
     });
     if modal.should_close() {

@@ -68,7 +68,7 @@ pub fn strip(ui: &mut Ui, message: &Message) {
             }
         }
         let (rect, response) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-        let response = response.on_hover_text("Add Reaction").on_hover_cursor(CursorIcon::PointingHand);
+        let response = response.on_hover_text(t!("Add Reaction")).on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() {
             ui.painter().rect_filled(rect, theme::radius::MEDIUM, theme::EMBED);
         }
@@ -134,7 +134,7 @@ pub fn hover_button(ui: &mut Ui, row: Rect, message: &Message) {
     let rect = Rect::from_min_size(pos2(row.right() - theme::GUTTER - 36.0, row.top() + 2.0), vec2(36.0, 26.0));
     let response = ui
         .interact(rect, egui::Id::unique(("react-button", message.id)), Sense::click())
-        .on_hover_text("Add Reaction")
+        .on_hover_text(t!("Add Reaction"))
         .on_hover_cursor(CursorIcon::PointingHand);
     ui.painter().rect(rect, 6.0, theme::CHAT, Stroke::new(1.0, theme::RAIL), egui::StrokeKind::Inside);
     smiley(ui, rect.center(), 7.0, if response.hovered() { theme::BRIGHT } else { theme::MUTED });
@@ -163,7 +163,7 @@ pub fn picker(app: &mut App, ctx: &egui::Context) {
             .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(140) })
             .show(ui, |ui| {
                 ui.set_width(PICKER.x - 20.0);
-                let edit = ui.add(egui::TextEdit::singleline(&mut picker.search).hint_text("Find the perfect emoji").desired_width(f32::INFINITY));
+                let edit = ui.add(egui::TextEdit::singleline(&mut picker.search).hint_text(t!("Find the perfect emoji")).desired_width(f32::INFINITY));
                 if ctx.cumulative_frame_nr() <= picker.opened + 1 {
                     edit.request_focus();
                 }
@@ -219,8 +219,8 @@ pub fn emoji_grid(ui: &mut Ui, store: &crate::state::Store, here: Option<Id>, se
                 let name = format!(":{}:", emoji.name.as_deref().unwrap_or_default());
                 let tip = match (usable, emoji.animated) {
                     (true, _) => name,
-                    (false, true) => format!("{name} Nitro lets you use animated emojis."),
-                    (false, false) => format!("{name} Nitro lets you use emojis from other servers."),
+                    (false, true) => t!("{name} Nitro lets you use animated emojis.", name = name),
+                    (false, false) => t!("{name} Nitro lets you use emojis from other servers.", name = name),
                 };
                 if response.on_hover_text(tip).clicked() && usable {
                     chosen = Some(emoji.clone());

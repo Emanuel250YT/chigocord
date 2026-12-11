@@ -41,10 +41,10 @@ impl Quality {
 
     pub fn label(self) -> &'static str {
         match self {
-            Quality::P720 => "720p · 30 fps",
-            Quality::P1080 => "1080p · 30 fps",
-            Quality::P1080Smooth => "1080p · 60 fps",
-            Quality::P1440Smooth => "1440p · 60 fps",
+            Quality::P720 => t!("720p · 30 fps"),
+            Quality::P1080 => t!("1080p · 30 fps"),
+            Quality::P1080Smooth => t!("1080p · 60 fps"),
+            Quality::P1440Smooth => t!("1440p · 60 fps"),
         }
     }
 
@@ -108,7 +108,7 @@ pub struct PreviewFrame {
 
 impl std::fmt::Debug for Preview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Preview")
+        f.write_str(t!("Preview"))
     }
 }
 
@@ -265,11 +265,11 @@ pub fn key(guild: Option<Id>, channel: Id, me: Id) -> String {
 
 fn reason_text(reason: &str) -> String {
     match reason {
-        "user_requested" => "The stream ended.".into(),
-        "stream_full" => "The stream is full.".into(),
-        "unauthorized" => "You are not allowed to stream here.".into(),
-        "" => "Discord ended the stream.".into(),
-        other => format!("Discord ended the stream ({other})."),
+        "user_requested" => t!("The stream ended.").into(),
+        "stream_full" => t!("The stream is full.").into(),
+        "unauthorized" => t!("You are not allowed to stream here.").into(),
+        "" => t!("Discord ended the stream.").into(),
+        other => t!("Discord ended the stream ({other}).", other = other),
     }
 }
 
@@ -429,7 +429,7 @@ impl Link {
             };
             // Asked to stop: nothing to report.
             if current.load(Ordering::SeqCst) == generation {
-                report(Update::Failed { generation, reason: Some(reason.unwrap_or_else(|| "The stream stopped.".into())) });
+                report(Update::Failed { generation, reason: Some(reason.unwrap_or_else(|| t!("The stream stopped.").into())) });
             }
         });
     }
@@ -513,7 +513,7 @@ impl Watcher {
             }
             Update::Deleted { key, reason } if key == watching.key => {
                 let reason = match reason.as_deref() {
-                    None | Some("user_requested") => "The stream ended.".to_owned(),
+                    None | Some("user_requested") => t!("The stream ended.").to_owned(),
                     Some(other) => reason_text(other),
                 };
                 return self.end(Some(reason), false);
@@ -557,7 +557,7 @@ impl Watcher {
                         crate::cache::debug_log(&format!("watch: {error:#}"));
                         error.to_string()
                     }
-                    Ok(()) => "The stream stopped.".into(),
+                    Ok(()) => t!("The stream stopped.").into(),
                 };
                 report(Update::WatchFailed { generation, reason: Some(reason) });
             }
@@ -630,7 +630,7 @@ fn produce(
         Ok(pair) => pair,
         Err(error) => {
             crate::cache::debug_log(&format!("stream setup: {error:#}"));
-            let _ = started.send(Err(format!("Could not start the stream: {error}")));
+            let _ = started.send(Err(t!("Could not start the stream: {error}", error = error)));
             return;
         }
     };
@@ -674,7 +674,7 @@ fn produce(
     let fail = |error: anyhow::Error| {
         crate::cache::debug_log(&format!("stream: {error:#}"));
         if let Ok(mut slot) = failure.lock() {
-            *slot = Some(format!("The stream stopped: {error}"));
+            *slot = Some(t!("The stream stopped: {error}", error = error));
         }
     };
     while !stop.load(Ordering::Relaxed) && !frames.is_closed() {
