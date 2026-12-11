@@ -6,6 +6,8 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
 ### Added
 
 - Log in with your email or phone number and password, as on discord.com, including the captcha
@@ -30,7 +32,6 @@ All notable changes to Chigocord are listed here. The format follows
 - Watch other people's streams, with their sound, from the Watch Stream button on their tile in
   a voice channel or the LIVE mark in a call. The stream takes the stage and pops out into its
   own window or full screen.
-
 - Files in messages can be downloaded: a file card with a download button, and a button over
   pictures and GIFs on hover. Downloads go to the Windows Downloads folder with their progress
   shown, and the finished file can be shown in Explorer.
@@ -61,7 +62,6 @@ All notable changes to Chigocord are listed here. The format follows
 ### Fixed
 
 - The message box ran 24 points past the chat's right edge.
-- Your stream's preview could stay empty: nothing asked for it until it was already showing.
 
 ## [0.2.2] - 2026-12-11
 
@@ -183,7 +183,8 @@ The first release.
 - Notification-area icon, start with Windows, and memory handed back to Windows when hidden or
   in the background.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.1.0...v0.2.0
