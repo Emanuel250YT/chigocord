@@ -189,7 +189,15 @@ fn main() -> eframe::Result {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             theme::install(&cc.egui_ctx);
             images::install(&cc.egui_ctx, handle, http);
+            // The demo keeps screenshots at 100% unless `--zoom <level>` asks otherwise.
+            let zoom = args.iter().position(|a| a == "--zoom").and_then(|i| args.get(i + 1)).and_then(|z| z.parse().ok());
+            ui::zoom::install(&cc.egui_ctx, zoom.unwrap_or(if demo { 1.0 } else { settings.zoom }));
             let mut app = App::new(started, bench, commands, events, snapshot, settings);
+            if let Some(level) = zoom {
+                app.settings.zoom = ui::zoom::sanitize(level);
+            } else if demo {
+                app.settings.zoom = 1.0;
+            }
             if demo {
                 app.enter_demo();
                 // The demo rings with a call from Leo; the other screens and `--demo-quiet`

@@ -43,6 +43,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(viewer) = app.viewer.clone() else { return };
     let screen = ctx.content_rect();
     let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    // Ctrl+C copies the picture, as its menu's Copy Image does.
+    if ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Copy))) {
+        menus::copy_picture(ctx, &viewer);
+    }
     egui::Area::new(egui::Id::unique("picture-viewer")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (rect, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(220));

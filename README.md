@@ -125,9 +125,12 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 - Friends: the home screen lists friends online or all of them, pending requests (accept,
   ignore, cancel) and blocked people, and adds friends by username.
 - Group DMs: add friends to a group from its header; the owner removes people from their menu.
-- Sending images and any file: the `+` button, drag and drop onto the window, or paste an image
-  with Ctrl+V. Up to 10 files per message, uploaded straight to Discord's storage with a
-  progress bar.
+- Sending images and any file: the `+` button, drag and drop onto the window, or Ctrl+V of a
+  picture (a screenshot, an image copied in a browser) or of files copied in File Explorer. Up
+  to 10 files per message, uploaded straight to Discord's storage with a progress bar.
+- Ctrl+C, Ctrl+X and Ctrl+V work with the Windows clipboard everywhere: in text boxes, on
+  selected message text, and Ctrl+C copies the picture open in the viewer. A paste with no box
+  focused goes to the message box, as in Discord.
 - Server folders: drag servers onto each other or into folders, rename and recolor them. The
   first run imports the folders from your Discord settings; after that they are kept locally
   (`folders.json`) and not synced back.
@@ -164,6 +167,8 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 
 - Runs in the notification area: closing the window keeps it connected (optional), and it can
   start with Windows, minimized. Settings live in `settings.json`.
+- Zoom from 50% to 200%, at Discord's levels: Ctrl+mouse wheel or Ctrl+Plus and Ctrl+Minus,
+  Ctrl+0 to reset, or the settings; it is remembered.
 - Light on memory: only the pictures on screen are loaded, and those not drawn for 20 seconds
   leave memory (the disk cache keeps them); animations are decoded at the size they are drawn
   with one texture each, and big GIFs a frame at a time as they play; messages far off screen
