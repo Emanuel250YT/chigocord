@@ -268,7 +268,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                 });
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
-                    section_title(ui, "PREVIEW");
+                    section_title(ui, t!("PREVIEW"));
                     preview(ui, &me, &editor.draft, profile.as_deref());
                 });
             });
@@ -289,7 +289,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
 fn tabs(ui: &mut Ui, tab: &mut Tab) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::space::XL;
-        for (value, title) in [(Tab::User, "User Profile"), (Tab::Server, "Server Profiles")] {
+        for (value, title) in [(Tab::User, t!("User Profile")), (Tab::Server, t!("Server Profiles"))] {
             let selected = *tab == value;
             let color = if selected { theme::BRIGHT } else { theme::MUTED };
             let response = ui.add(egui::Label::new(RichText::new(title).size(15.5).color(color)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -321,25 +321,25 @@ fn limited(ui: &mut Ui, value: &mut String, most: usize, hint: &str, enabled: bo
 }
 
 fn user_form(ui: &mut Ui, editor: &mut Editor, nitro: u8, has_avatar: bool, has_banner: bool) {
-    section_title(ui, "DISPLAY NAME");
-    let username_hint = "Shown instead of your username";
+    section_title(ui, t!("DISPLAY NAME"));
+    let username_hint = t!("Shown instead of your username");
     limited(ui, &mut editor.draft.name, NAME_MOST, username_hint, true);
     ui.add_space(theme::space::XL);
-    section_title(ui, "PRONOUNS");
-    limited(ui, &mut editor.draft.pronouns, PRONOUNS_MOST, if editor.loaded { "Add your pronouns" } else { "Loading your profile…" }, editor.loaded);
+    section_title(ui, t!("PRONOUNS"));
+    limited(ui, &mut editor.draft.pronouns, PRONOUNS_MOST, if editor.loaded { t!("Add your pronouns") } else { t!("Loading your profile…") }, editor.loaded);
     ui.add_space(theme::space::XL);
-    section_title(ui, "AVATAR");
+    section_title(ui, t!("AVATAR"));
     picture_buttons(ui, editor, Shape::Avatar, true, nitro > 0 && nitro != 3, has_avatar);
     ui.add_space(theme::space::XL);
-    section_title(ui, "PROFILE BANNER");
+    section_title(ui, t!("PROFILE BANNER"));
     let banners = nitro == 2;
     picture_buttons(ui, editor, Shape::Banner, banners, banners, has_banner);
     if !banners {
         ui.add_space(theme::space::XS);
-        ui.label(RichText::new("Profile banners come with Discord Nitro.").size(12.5).color(theme::FAINT));
+        ui.label(RichText::new(t!("Profile banners come with Discord Nitro.")).size(12.5).color(theme::FAINT));
     }
     ui.add_space(theme::space::XL);
-    section_title(ui, "ABOUT ME");
+    section_title(ui, t!("ABOUT ME"));
     let response = ui.add_enabled(
         editor.loaded,
         egui::TextEdit::multiline(&mut editor.draft.bio)
@@ -347,7 +347,7 @@ fn user_form(ui: &mut Ui, editor: &mut Editor, nitro: u8, has_avatar: bool, has_
             .desired_rows(4)
             .desired_width(f32::INFINITY)
             .margin(Margin::symmetric(10, 9))
-            .hint_text(RichText::new("Say something about yourself").color(theme::FAINT)),
+            .hint_text(RichText::new(t!("Say something about yourself")).color(theme::FAINT)),
     );
     crate::ui::menus::text_box(&response, &mut editor.draft.bio);
     ui.add_space(theme::space::XS);
@@ -359,7 +359,7 @@ fn user_form(ui: &mut Ui, editor: &mut Editor, nitro: u8, has_avatar: bool, has_
 
 /// `has_one`: the account has this picture now (there is something to remove).
 fn picture_buttons(ui: &mut Ui, editor: &mut Editor, shape: Shape, allowed: bool, animated: bool, has_one: bool) {
-    let what = if shape == Shape::Avatar { "Avatar" } else { "Banner" };
+    let what = if shape == Shape::Avatar { t!("Avatar") } else { t!("Banner") };
     let current = if shape == Shape::Avatar { &editor.draft.avatar } else { &editor.draft.banner };
     let removable = match current {
         Picture::Keep => has_one,
@@ -368,12 +368,12 @@ fn picture_buttons(ui: &mut Ui, editor: &mut Editor, shape: Shape, allowed: bool
     };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::space::S;
-        let change = egui::Button::new(RichText::new(format!("Change {what}")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(0.0, 32.0));
+        let change = egui::Button::new(RichText::new(t!("Change {what}", what = what)).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(0.0, 32.0));
         let busy = editor.picking.is_some();
         if ui.add_enabled(allowed && !busy, change).clicked() {
             editor.picking = Some(pick(ui.ctx().clone(), shape, animated));
         }
-        if ui.add_enabled(allowed && removable && !busy, egui::Button::new(format!("Remove {what}")).frame(false).min_size(vec2(0.0, 32.0))).clicked() {
+        if ui.add_enabled(allowed && removable && !busy, egui::Button::new(t!("Remove {what}", what = what)).frame(false).min_size(vec2(0.0, 32.0))).clicked() {
             let slot = if shape == Shape::Avatar { &mut editor.draft.avatar } else { &mut editor.draft.banner };
             if let Picture::New { preview, .. } = slot {
                 ui.ctx().forget_image(preview);
@@ -390,7 +390,7 @@ fn picture_buttons(ui: &mut Ui, editor: &mut Editor, shape: Shape, allowed: bool
 fn pick(ctx: egui::Context, shape: Shape, animated: bool) -> Receiver<Result<Picked, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let file = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file();
+        let file = rfd::FileDialog::new().add_filter(t!("Pictures"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file();
         let result = match file {
             None => Err(String::new()),
             Some(path) => read(&path).and_then(|bytes| prepare(&bytes, shape, animated)),
@@ -407,9 +407,9 @@ fn pick(ctx: egui::Context, shape: Shape, animated: bool) -> Receiver<Result<Pic
 fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size > FILE_MOST {
-        return Err("That picture is over 15 MB.".into());
+        return Err(t!("That picture is over 15 MB.").into());
     }
-    std::fs::read(path).map_err(|e| format!("Could not read the picture: {e}"))
+    std::fs::read(path).map_err(|e| t!("Could not read the picture: {e}", e = e))
 }
 
 /// The picture as Discord gets it: cropped to its shape from the middle and scaled down, as
@@ -417,18 +417,18 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, String> {
 fn prepare(bytes: &[u8], shape: Shape, animated: bool) -> Result<Picked, String> {
     if animated && shape == Shape::Avatar && bytes.starts_with(b"GIF8") {
         if bytes.len() > 10 << 20 {
-            return Err("Animated avatars can be up to 10 MB.".into());
+            return Err(t!("Animated avatars can be up to 10 MB.").into());
         }
         let data_uri = format!("data:image/gif;base64,{}", STANDARD.encode(bytes));
         return Ok(Picked { shape, data_uri, preview: bytes.to_vec() });
     }
-    let image = image::load_from_memory(bytes).map_err(|_| "That file is not a picture Chigocord can read (PNG, JPEG, GIF or WebP).".to_owned())?;
+    let image = image::load_from_memory(bytes).map_err(|_| t!("That file is not a picture Chigocord can read (PNG, JPEG, GIF or WebP).").to_owned())?;
     let (width, height) = shape.size();
     let (x, y, crop_width, crop_height) = crop(image.width(), image.height(), width as f32 / height as f32);
     let cropped = image.crop_imm(x, y, crop_width, crop_height);
     let scaled = if crop_width > width { cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3) } else { cropped };
     let mut png = Vec::new();
-    scaled.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("Could not prepare the picture: {e}"))?;
+    scaled.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| t!("Could not prepare the picture: {e}", e = e))?;
     let data_uri = format!("data:image/png;base64,{}", STANDARD.encode(&png));
     Ok(Picked { shape, data_uri, preview: png })
 }
@@ -489,7 +489,7 @@ fn preview(ui: &mut Ui, me: &crate::discord::model::User, draft: &Draft, profile
     if !draft.bio.trim().is_empty() {
         ui.painter().hline((x)..=(card.right() - 16.0), y, egui::Stroke::new(1.0, theme::SELECTED));
         y += 10.0;
-        ui.painter().text(pos2(x, y), Align2::LEFT_TOP, "ABOUT ME", theme::bold(11.5), theme::MUTED);
+        ui.painter().text(pos2(x, y), Align2::LEFT_TOP, t!("ABOUT ME"), theme::bold(11.5), theme::MUTED);
         y += 18.0;
         let galley = ui.painter().layout(draft.bio.trim().to_owned(), egui::FontId::proportional(13.5), theme::TEXT, text_width);
         let room = card.bottom() - 12.0 - y;
@@ -503,10 +503,10 @@ fn preview(ui: &mut Ui, me: &crate::discord::model::User, draft: &Draft, profile
 }
 
 fn server_form(app: &mut App, ui: &mut Ui, editor: &mut Editor, guilds: &[(Id, String)]) {
-    ui.label(RichText::new("A nickname for yourself in one server, instead of your display name.").size(13.5).color(theme::MUTED));
+    ui.label(RichText::new(t!("A nickname for yourself in one server, instead of your display name.")).size(13.5).color(theme::MUTED));
     ui.add_space(theme::space::L);
-    section_title(ui, "CHOOSE A SERVER");
-    let current = editor.guild.and_then(|id| guilds.iter().find(|(g, _)| *g == id)).map(|(_, name)| name.clone()).unwrap_or_else(|| "Pick a server".into());
+    section_title(ui, t!("CHOOSE A SERVER"));
+    let current = editor.guild.and_then(|id| guilds.iter().find(|(g, _)| *g == id)).map(|(_, name)| name.clone()).unwrap_or_else(|| t!("Pick a server").into());
     let mut picked = None;
     egui::ComboBox::from_id_salt("profile-server").width(360.0).selected_text(current).show_ui(ui, |ui| {
         crate::ui::menus::look(ui);
@@ -527,10 +527,10 @@ fn server_form(app: &mut App, ui: &mut Ui, editor: &mut Editor, guilds: &[(Id, S
     }
     if editor.guild.is_some() {
         ui.add_space(theme::space::XL);
-        section_title(ui, "SERVER NICKNAME");
+        section_title(ui, t!("SERVER NICKNAME"));
         ui.scope(|ui| {
             ui.set_max_width(360.0);
-            limited(ui, &mut editor.nick, NAME_MOST, "No nickname: your display name shows", true);
+            limited(ui, &mut editor.nick, NAME_MOST, t!("No nickname: your display name shows"), true);
         });
     }
 }
@@ -544,9 +544,9 @@ fn save_bar(app: &mut App, ui: &mut Ui, editor: &mut Editor) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Careful — you have unsaved changes!").size(14.5).color(theme::BRIGHT));
+                ui.label(RichText::new(t!("Careful — you have unsaved changes!")).size(14.5).color(theme::BRIGHT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if editor.saving { "Saving…" } else { "Save Changes" };
+                    let label = if editor.saving { t!("Saving…") } else { t!("Save Changes") };
                     let save = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(120.0, 32.0));
                     if ui.add_enabled(!editor.saving && editor.picking.is_none(), save).clicked() {
                         editor.saving = true;
@@ -560,7 +560,7 @@ fn save_bar(app: &mut App, ui: &mut Ui, editor: &mut Editor) {
                             app.send(Command::SaveProfile(Box::new(editor.changes())));
                         }
                     }
-                    if ui.add_enabled(!editor.saving, egui::Button::new("Reset").frame(false).min_size(vec2(64.0, 32.0))).clicked() {
+                    if ui.add_enabled(!editor.saving, egui::Button::new(t!("Reset")).frame(false).min_size(vec2(64.0, 32.0))).clicked() {
                         editor.reset(ui.ctx());
                     }
                 });

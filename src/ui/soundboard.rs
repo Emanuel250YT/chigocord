@@ -67,7 +67,7 @@ pub fn reaction_button(app: &mut App, ui: &mut Ui, center: Pos2) {
     let Some((guild, channel)) = app.call.as_ref().map(|c| (c.guild, c.channel)) else { return };
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id("reactions"));
     let fill = if open { theme::ACCENT } else { theme::SELECTED };
-    let response = crate::ui::call::round_button(ui, center, 22.0, "call-reactions", "Send a Reaction", glyph::EMOJI, fill, theme::BRIGHT);
+    let response = crate::ui::call::round_button(ui, center, 22.0, "call-reactions", t!("Send a Reaction"), glyph::EMOJI, fill, theme::BRIGHT);
     let mut chosen = None;
     egui::Popup::menu(&response)
         .id(popup_id("reactions"))
@@ -99,7 +99,7 @@ pub fn button(app: &mut App, ui: &mut Ui, center: Pos2) {
     let Some((guild, channel)) = app.call.as_ref().map(|c| (c.guild, c.channel)) else { return };
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id("soundboard"));
     let fill = if open { theme::ACCENT } else { theme::SELECTED };
-    let response = crate::ui::call::round_button(ui, center, 22.0, "call-soundboard", "Soundboard", glyph::SOUNDBOARD, fill, theme::BRIGHT);
+    let response = crate::ui::call::round_button(ui, center, 22.0, "call-soundboard", t!("Soundboard"), glyph::SOUNDBOARD, fill, theme::BRIGHT);
     if response.clicked() {
         app.load_sounds(guild);
     }
@@ -111,7 +111,7 @@ pub fn button(app: &mut App, ui: &mut Ui, center: Pos2) {
         groups.push((name, sounds.clone()));
     }
     if let Some(sounds) = app.sounds.get(&None) {
-        groups.push(("DEFAULT".into(), sounds.clone()));
+        groups.push((t!("DEFAULT").into(), sounds.clone()));
     }
     let loading = !app.sounds.contains_key(&None);
     let mut pick: Option<(Sound, bool)> = None;
@@ -125,7 +125,7 @@ pub fn button(app: &mut App, ui: &mut Ui, center: Pos2) {
             ui.set_width(SOUNDBOARD_WIDTH);
             ui.horizontal(|ui| {
                 ui.add_space(theme::space::XS);
-                ui.label(RichText::new("Soundboard").font(theme::bold(15.0)).color(theme::BRIGHT));
+                ui.label(RichText::new(t!("Soundboard")).font(theme::bold(15.0)).color(theme::BRIGHT));
             });
             ui.add_space(theme::space::S);
             if loading {
@@ -195,9 +195,9 @@ fn tile(ui: &mut Ui, sound: &Sound) -> Option<bool> {
         let color = if preview.hovered() { theme::BRIGHT } else { theme::MUTED };
         ui.painter().text(speaker.center(), Align2::CENTER_CENTER, glyph::SPEAKER, theme::icon(14.0), color);
     }
-    if preview.on_hover_text("Preview").clicked() && sound.available {
+    if preview.on_hover_text(t!("Preview")).clicked() && sound.available {
         return Some(true);
     }
-    let response = if sound.available { response.on_hover_text(&sound.name) } else { response.on_hover_text("Not available: the server lost the boosts it needs.") };
+    let response = if sound.available { response.on_hover_text(&sound.name) } else { response.on_hover_text(t!("Not available: the server lost the boosts it needs.")) };
     response.clicked().then_some(false)
 }

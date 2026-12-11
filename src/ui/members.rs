@@ -46,7 +46,7 @@ pub fn status_mark(ui: &Ui, center: Pos2, radius: f32, status: Status, backgroun
 pub fn toggle(app: &mut App, ui: &mut Ui, center: Pos2) {
     let rect = Rect::from_center_size(center, vec2(32.0, 32.0));
     let shown = app.settings.show_members;
-    let tip = if shown { "Hide Member List" } else { "Show Member List" };
+    let tip = if shown { t!("Hide Member List") } else { t!("Show Member List") };
     let response = ui.interact(rect, egui::Id::unique("member-list-toggle"), Sense::click()).on_hover_text(tip);
     let color = if shown || response.hovered() { theme::BRIGHT } else { theme::MUTED };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, theme::glyph::PEOPLE, theme::icon(20.0), color);
@@ -130,14 +130,14 @@ fn watch(app: &mut App, guild: Id, channel: Id, ranges: Vec<[u32; 2]>) {
 
 fn group_title(guild: &Guild, group: &ListGroup) -> String {
     let name = match group.id.as_str() {
-        "online" => "Online".to_owned(),
-        "offline" => "Offline".to_owned(),
+        "online" => t!("Online").to_owned(),
+        "offline" => t!("Offline").to_owned(),
         id => id
             .parse()
             .ok()
             .and_then(|id: u64| guild.roles.iter().find(|r| r.id == Id(id)))
             .map(|r| r.name.clone())
-            .unwrap_or_else(|| "Members".to_owned()),
+            .unwrap_or_else(|| t!("Members").to_owned()),
     };
     format!("{} — {}", name.to_uppercase(), group.count)
 }
@@ -179,7 +179,7 @@ fn group_list(app: &mut App, ui: &mut Ui, channel: Id) {
     people.sort_by_key(|p| (p.status == Status::Offline, p.name.to_lowercase()));
     egui::ScrollArea::vertical().id_salt(("group-members", channel)).auto_shrink([false, false]).show(ui, |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        heading(ui, rect, &format!("MEMBERS — {}", people.len()));
+        heading(ui, rect, &t!("MEMBERS — {count}", count = people.len()));
         for person in &people {
             let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             row(ui, rect, &response, person);

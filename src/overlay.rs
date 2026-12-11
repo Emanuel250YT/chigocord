@@ -54,7 +54,7 @@ impl Hotkey {
     /// As the keyboard shows it, such as "Ctrl + Shift + O".
     pub fn label(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        for (on, name) in [(self.ctrl, "Ctrl"), (self.shift, "Shift"), (self.alt, "Alt")] {
+        for (on, name) in [(self.ctrl, t!("Ctrl")), (self.shift, t!("Shift")), (self.alt, t!("Alt"))] {
             if on {
                 parts.push(name.to_owned());
             }
@@ -122,7 +122,7 @@ fn key_name(code: u32) -> String {
         let extended = if (0x21..=0x2E).contains(&code) { 1 << 24 } else { 0 };
         let mut name = [0u16; 32];
         let length = GetKeyNameTextW(((scan << 16) | extended) as i32, &mut name);
-        if length > 0 { String::from_utf16_lossy(&name[..length as usize]) } else { format!("Key {code}") }
+        if length > 0 { String::from_utf16_lossy(&name[..length as usize]) } else { t!("Key {code}", code = code) }
     }
 }
 
@@ -141,10 +141,10 @@ impl Corner {
 
     pub fn label(self) -> &'static str {
         match self {
-            Corner::TopLeft => "Top Left",
-            Corner::TopRight => "Top Right",
-            Corner::BottomLeft => "Bottom Left",
-            Corner::BottomRight => "Bottom Right",
+            Corner::TopLeft => t!("Top Left"),
+            Corner::TopRight => t!("Top Right"),
+            Corner::BottomLeft => t!("Bottom Left"),
+            Corner::BottomRight => t!("Bottom Right"),
         }
     }
 

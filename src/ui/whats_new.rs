@@ -113,8 +113,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(notes) = app.whats_new.as_ref() else { return };
     let mut close = false;
     let title = match notes.first() {
-        Some(release) => format!("What's new in Chigocord {}", release.version),
-        None => "What's new".to_owned(),
+        Some(release) => t!("What's new in Chigocord {version}", version = release.version),
+        None => t!("What's new").to_owned(),
     };
     let modal = egui::Modal::new(egui::Id::unique("whats-new"))
         .frame(theme::dialog())
@@ -122,7 +122,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.set_width(520.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
             ui.label(RichText::new(title).font(theme::bold(22.0)).color(theme::BRIGHT));
-            ui.label(RichText::new("Here is what changed since you last opened it.").size(14.0).color(theme::MUTED));
+            ui.label(RichText::new(t!("Here is what changed since you last opened it.")).size(14.0).color(theme::MUTED));
             ui.add_space(theme::space::M);
             let room = (ctx.content_rect().height() - 220.0).max(160.0);
             egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
@@ -135,7 +135,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             ui.add_space(theme::space::L);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let button = egui::Button::new(RichText::new("Got it").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(96.0, 36.0));
+                let button = egui::Button::new(RichText::new(t!("Got it")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(96.0, 36.0));
                 if ui.add(button).clicked() {
                     close = true;
                 }

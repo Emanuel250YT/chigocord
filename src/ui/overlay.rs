@@ -346,7 +346,7 @@ fn voice_card(app: &App, ui: &mut Ui, rect: Rect, rows: &[VoiceRow], opacity: f3
     let title = match channel {
         Some(c) if c.guild_id.is_none() => app.store.dm_name(c),
         Some(c) => c.name.clone().unwrap_or_default(),
-        None => "Call".to_owned(),
+        None => t!("Voice Call").to_owned(),
     };
     let header = pos2(rect.left() + 10.0, rect.top() + 14.0);
     ui.painter().text(header, Align2::LEFT_CENTER, glyph::SPEAKER, theme::icon(12.0), theme::MUTED);
@@ -371,7 +371,7 @@ fn voice_card(app: &App, ui: &mut Ui, rect: Rect, rows: &[VoiceRow], opacity: f3
         y += ROW;
     }
     if rows.len() > MOST_ROWS {
-        let more = format!("and {} more", rows.len() - MOST_ROWS);
+        let more = t!("and {count} more", count = rows.len() - MOST_ROWS);
         ui.painter().text(pos2(rect.left() + 40.0, y + 8.0), Align2::LEFT_CENTER, more, FontId::proportional(12.0), theme::MUTED);
     }
 }
@@ -418,11 +418,11 @@ fn summary(app: &App, message: &Message) -> String {
             let name = match (embed.title.as_deref(), embed.kind.as_deref()) {
                 (Some(title), _) => title,
                 (None, Some("gifv")) => "GIF",
-                (None, Some("image")) => "Image",
-                (None, Some("video")) => "Video",
-                _ => "Link",
+                (None, Some("image")) => t!("Image"),
+                (None, Some("video")) => t!("Video"),
+                _ => t!("Link"),
             };
-            push_part(&mut text, &format!("[{name}]"));
+            push_part(&mut text, &t!("[{name}]", name = name));
         }
     }
     text
@@ -457,14 +457,14 @@ fn chat(app: &mut App, ui: &mut Ui, rect: Rect) {
 
     // The header: where, and how to go back.
     ui.horizontal(|ui| {
-        let title = channel.map(|c| place_name(app, c)).unwrap_or_else(|| "Chat".to_owned());
+        let title = channel.map(|c| place_name(app, c)).unwrap_or_else(|| t!("Chat").to_owned());
         ui.label(egui::RichText::new(title).font(theme::bold(15.0)).color(theme::BRIGHT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close_button = ui.add(egui::Button::new(egui::RichText::new(glyph::CLOSE).font(theme::icon(11.0))).frame(false));
-            if close_button.on_hover_text("Back to the game (Esc)").clicked() {
+            if close_button.on_hover_text(t!("Back to the game (Esc)")).clicked() {
                 close(app, true);
             }
-            let hint = format!("{} or Esc to go back", app.settings.overlay_key.label());
+            let hint = t!("{key} or Esc to go back", key = app.settings.overlay_key.label());
             ui.label(egui::RichText::new(hint).size(11.0).color(theme::FAINT));
         });
     });
@@ -488,7 +488,7 @@ fn chat(app: &mut App, ui: &mut Ui, rect: Rect) {
     ui.add_space(6.0);
     let Some(channel) = app.overlay.channel else {
         ui.add_space(24.0);
-        ui.label(egui::RichText::new("Open a channel in Chigocord, or wait for a message, to chat here.").color(theme::MUTED));
+        ui.label(egui::RichText::new(t!("Open a channel in Chigocord, or wait for a message, to chat here.")).color(theme::MUTED));
         return;
     };
     load(app, channel);
@@ -498,14 +498,14 @@ fn chat(app: &mut App, ui: &mut Ui, rect: Rect) {
     egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         let messages: Vec<&Message> = app.store.logs.get(&channel).map(|log| log.messages.values().rev().take(CHAT_MESSAGES).collect()).unwrap_or_default();
         if messages.is_empty() {
-            ui.label(egui::RichText::new("No messages yet.").color(theme::MUTED));
+            ui.label(egui::RichText::new(t!("No messages yet.")).color(theme::MUTED));
         }
         for message in messages.into_iter().rev() {
             chat_line(app, ui, message);
         }
     });
     ui.add_space(8.0);
-    let hint = format!("Message {}", place_name(app, channel));
+    let hint = t!("Message {place}", place = place_name(app, channel));
     let edit = egui::TextEdit::multiline(&mut app.overlay.draft).hint_text(hint).desired_rows(1).desired_width(f32::INFINITY).return_key(None);
     let response = egui::Frame::new().fill(theme::INPUT).corner_radius(CornerRadius::same(8)).inner_margin(8.0).show(ui, |ui| ui.add(edit)).inner;
     if std::mem::take(&mut app.overlay.focus_composer) {

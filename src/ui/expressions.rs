@@ -58,7 +58,7 @@ impl Picker {
 pub fn buttons(ui: &mut Ui) -> Option<Tab> {
     ui.add_space(8.0);
     let mut clicked = None;
-    for (tab, tip) in [(Tab::Gifs, "Open GIF picker"), (Tab::Stickers, "Open sticker picker"), (Tab::Emoji, "Select emoji")] {
+    for (tab, tip) in [(Tab::Gifs, t!("Open GIF picker")), (Tab::Stickers, t!("Open sticker picker")), (Tab::Emoji, t!("Select emoji"))] {
         let (rect, response) = ui.allocate_exact_size(vec2(32.0, 24.0), Sense::click());
         let response = response.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
         let color = if response.hovered() { theme::BRIGHT } else { theme::MUTED };
@@ -167,10 +167,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let provider = providers.iter().find(|p| p.name == app.settings.gif_provider).unwrap_or(&providers[0]).clone();
     let has_key = app.gif_keys.get(&provider.name).is_some_and(|k| !k.is_empty());
     let blocked = if provider.adult && !adult_ok {
-        Some((format!("{} is only searched in age-restricted channels and direct messages.", provider.name), false))
+        Some((t!("{name} is only searched in age-restricted channels and direct messages.", name = provider.name), false))
     } else if provider.needs_key && !has_key {
-        let what = if provider.engine.key_has_user() { "your API key and user id" } else { "your API key" };
-        Some((format!("{} needs {what}, from your account on the site.", provider.name), true))
+        let note = if provider.engine.key_has_user() {
+            t!("{name} needs your API key and user id, from your account on the site.", name = provider.name)
+        } else {
+            t!("{name} needs your API key, from your account on the site.", name = provider.name)
+        };
+        Some((note, true))
     } else {
         None
     };
@@ -210,10 +214,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 tabs(ui, &mut picker);
                 ui.add_space(8.0);
                 let hint = match picker.tab {
-                    Tab::Gifs if provider.engine.by_tags() => format!("Search {} by tags", provider.name),
-                    Tab::Gifs => format!("Search {}", provider.name),
-                    Tab::Stickers => "Find stickers".to_owned(),
-                    Tab::Emoji => "Find the perfect emoji".to_owned(),
+                    Tab::Gifs if provider.engine.by_tags() => t!("Search {name} by tags", name = provider.name),
+                    Tab::Gifs => t!("Search {name}", name = provider.name),
+                    Tab::Stickers => t!("Find stickers").to_owned(),
+                    Tab::Emoji => t!("Find the perfect emoji").to_owned(),
                 };
                 let edit = ui
                     .horizontal(|ui| {
@@ -308,7 +312,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 fn tabs(ui: &mut Ui, picker: &mut Picker) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (tab, name) in [(Tab::Gifs, "GIFs"), (Tab::Stickers, "Stickers"), (Tab::Emoji, "Emoji")] {
+        for (tab, name) in [(Tab::Gifs, t!("GIFs")), (Tab::Stickers, t!("Stickers")), (Tab::Emoji, t!("Emoji"))] {
             let selected = picker.tab == tab;
             let galley = ui.painter().layout_no_wrap(name.to_owned(), theme::bold(14.0), Color32::WHITE);
             let (rect, response) = ui.allocate_exact_size(galley.size() + vec2(20.0, 10.0), Sense::click());
@@ -342,9 +346,9 @@ fn provider_choice(ui: &mut Ui, providers: &[crate::gifs::Provider], current: &s
             crate::ui::menus::look(ui);
             for provider in providers {
                 let allowed = !provider.adult || adult_ok;
-                let label = if allowed { provider.name.clone() } else { format!("{} (18+ channels)", provider.name) };
+                let label = if allowed { provider.name.clone() } else { t!("{name} (18+ channels)", name = provider.name) };
                 let response = ui.add_enabled(allowed, egui::Button::selectable(provider.name == current, label));
-                let response = if provider.adult { response.on_hover_text("Adult site: age-restricted channels and direct messages only.") } else { response };
+                let response = if provider.adult { response.on_hover_text(t!("Adult site: age-restricted channels and direct messages only.")) } else { response };
                 if response.clicked() && provider.name != current {
                     picked = Some(provider.name.clone());
                 }
@@ -367,7 +371,7 @@ fn gifs_tab(ui: &mut Ui, app: &App, picker: &Picker, provider: &crate::gifs::Pro
             ui.add_space(10.0);
             let mut open = false;
             ui.vertical_centered(|ui| {
-                open = ui.add(egui::Button::new(RichText::new("Add it in Settings").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(150.0, 32.0))).clicked();
+                open = ui.add(egui::Button::new(RichText::new(t!("Add it in Settings")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(150.0, 32.0))).clicked();
             });
             if open {
                 return Some(Chosen::OpenSettings);
@@ -379,7 +383,7 @@ fn gifs_tab(ui: &mut Ui, app: &App, picker: &Picker, provider: &crate::gifs::Pro
     let mut chosen = None;
     let showing_trending = picker.trending && picker.search.trim().is_empty();
     if showing_trending {
-        let back = ui.add(egui::Label::new(RichText::new("‹  Trending GIFs").font(theme::bold(14.0)).color(theme::BRIGHT)).sense(Sense::click()));
+        let back = ui.add(egui::Label::new(RichText::new(t!("‹  Trending GIFs")).font(theme::bold(14.0)).color(theme::BRIGHT)).sense(Sense::click()));
         if back.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             chosen = Some(Chosen::Trending(false));
         }
@@ -403,7 +407,7 @@ fn gifs_tab(ui: &mut Ui, app: &App, picker: &Picker, provider: &crate::gifs::Pro
             return;
         }
         if state.page.gifs.is_empty() {
-            centered_note(ui, "No GIFs found. Try other words.");
+            centered_note(ui, t!("No GIFs found. Try other words."));
             return;
         }
         let (clicked, reached_end) = masonry(ui, &state.page.gifs);
@@ -461,7 +465,7 @@ fn masonry(ui: &mut Ui, gifs: &[Gif]) -> (Option<usize>, bool) {
         ui.painter().rect_filled(rect, 6.0, theme::EMBED);
         egui::Image::from_uri(preview_uri(gif)).corner_radius(6.0).show_loading_spinner(false).paint_at(ui, rect);
         if !gif.animated {
-            badge(ui, rect, if gif.video { "VIDEO" } else { "GIF" });
+            badge(ui, rect, if gif.video { t!("VIDEO") } else { "GIF" });
         }
         if response.hovered() {
             ui.painter().rect_stroke(rect, 6.0, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
@@ -486,7 +490,7 @@ fn category_grid(ui: &mut Ui, state: &crate::app::GifSearch) -> Option<Chosen> {
     let width = ui.available_width();
     let column = (width - GAP) / 2.0;
     let height = 100.0;
-    let tiles: Vec<(String, Option<String>, bool)> = std::iter::once(("Trending GIFs".to_owned(), state.page.gifs.first().map(preview_uri), true))
+    let tiles: Vec<(String, Option<String>, bool)> = std::iter::once((t!("Trending GIFs").to_owned(), state.page.gifs.first().map(preview_uri), true))
         .chain(state.page.categories.iter().map(|c| (c.name.clone(), Some(c.preview.clone()), false)))
         .collect();
     let rows = tiles.len().div_ceil(2);
@@ -533,7 +537,7 @@ fn stickers_tab(ui: &mut Ui, app: &App, here: Option<Id>, search: &str) -> Optio
             ui.add_space(60.0);
             ui.vertical_centered(|ui| ui.spinner());
         } else {
-            centered_note(ui, if search.is_empty() { "No stickers to show." } else { "No stickers match." });
+            centered_note(ui, if search.is_empty() { t!("No stickers to show.") } else { t!("No stickers match.") });
         }
         return None;
     }
@@ -567,9 +571,9 @@ fn stickers_tab(ui: &mut Ui, app: &App, here: Option<Id>, search: &str) -> Optio
                         }
                     }
                     let tip = if !sticker.available {
-                        format!("{}: unavailable, the server lost the boost level for it.", sticker.name)
+                        t!("{name}: unavailable, the server lost the boost level for it.", name = sticker.name)
                     } else if !usable {
-                        format!("{}: Nitro lets you send stickers from other servers.", sticker.name)
+                        t!("{name}: Nitro lets you send stickers from other servers.", name = sticker.name)
                     } else {
                         sticker.name.clone()
                     };

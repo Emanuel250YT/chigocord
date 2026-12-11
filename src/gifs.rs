@@ -42,10 +42,10 @@ impl Engine {
         match self {
             Engine::Discord => "KLIPY",
             Engine::Giphy => "Giphy",
-            Engine::Gelbooru => "Gelbooru-style (rule34.xxx, Safebooru)",
+            Engine::Gelbooru => t!("Gelbooru-style (rule34.xxx, Safebooru)"),
             Engine::Danbooru => "Danbooru",
             Engine::E621 => "e621",
-            Engine::Moebooru => "Moebooru (Konachan, yande.re)",
+            Engine::Moebooru => t!("Moebooru (Konachan, yande.re)"),
         }
     }
 
@@ -290,7 +290,7 @@ fn request(http: &reqwest::Client, query: &Query, key: Option<&ProviderKey>) -> 
             }
         }
     };
-    let url = reqwest::Url::parse_with_params(&format!("{base}{path}"), &params).map_err(|_| format!("{}'s address is not valid.", provider.name))?;
+    let url = reqwest::Url::parse_with_params(&format!("{base}{path}"), &params).map_err(|_| t!("{name}'s address is not valid.", name = provider.name))?;
     if url.scheme() != "https" {
         return Err(format!("{}'s address has to start with https://.", provider.name));
     }
@@ -308,9 +308,9 @@ pub async fn search(http: &reqwest::Client, query: &Query, key: Option<&Provider
     // Errors never carry the address: it may hold the API key.
     let mut attempt = 0;
     let (status, body) = loop {
-        let response = request(http, query, key)?.send().await.map_err(|e| format!("Could not reach {name}: {}", e.without_url()))?;
+        let response = request(http, query, key)?.send().await.map_err(|e| t!("Could not reach {name}: {error}", name = name, error = e.without_url()))?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| format!("Could not read {name}'s answer: {}", e.without_url()))?;
+        let body = response.text().await.map_err(|e| t!("Could not read {name}'s answer: {error}", name = name, error = e.without_url()))?;
         // Too many searches in a row: wait as long as the site asks (when that is short) and retry.
         match retry_after(status, &body) {
             Some(wait) if attempt < 2 => {
@@ -321,12 +321,12 @@ pub async fn search(http: &reqwest::Client, query: &Query, key: Option<&Provider
         }
     };
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(if provider.needs_key || key.is_some() { format!("{name} did not accept the API key. Check it in Settings, under GIF search.") } else { needs_key(provider) });
+        return Err(if provider.needs_key || key.is_some() { t!("{name} did not accept the API key. Check it in Settings, under GIF search.", name = name) } else { needs_key(provider) });
     }
     if !status.is_success() {
         return Err(match message(&body) {
             Some(message) => format!("{name}: {message}"),
-            None => format!("{name} answered {status}."),
+            None => t!("{name} answered {status}.", name = name, status = status),
         });
     }
     let page = parse(provider, &body, query.safe)?;
@@ -347,8 +347,11 @@ fn retry_after(status: reqwest::StatusCode, body: &str) -> Option<std::time::Dur
 }
 
 fn needs_key(provider: &Provider) -> String {
-    let what = if provider.engine.key_has_user() { "your API key and user id" } else { "your API key" };
-    format!("{} needs {what}. Add them in Settings, under GIF search.", provider.name)
+    if provider.engine.key_has_user() {
+        t!("{name} needs your API key and user id. Add them in Settings, under GIF search.", name = provider.name)
+    } else {
+        t!("{name} needs your API key. Add it in Settings, under GIF search.", name = provider.name)
+    }
 }
 
 /// The reason in an error answer, as boards and Giphy word them.
@@ -368,7 +371,7 @@ fn parse(provider: &Provider, body: &str, safe: bool) -> Result<Page, String> {
     if body.is_empty() {
         return Ok(Page::default());
     }
-    let value: Value = serde_json::from_str(body).map_err(|_| format!("{} answered something that is not a list of posts.", provider.name))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| t!("{name} answered something that is not a list of posts.", name = provider.name))?;
     if let Value::String(text) = &value {
         return Err(if text.to_ascii_lowercase().contains("authentication") { needs_key(provider) } else { format!("{}: {text}", provider.name) });
     }
@@ -568,11 +571,11 @@ pub async fn sticker_packs(http: &reqwest::Client) -> Result<Vec<StickerPack>, S
         sticker_packs: Vec<StickerPack>,
     }
     let url = format!("{}/sticker-packs", crate::discord::rest::API);
-    let response = http.get(url).send().await.map_err(|e| format!("Could not load Discord's stickers: {}", e.without_url()))?;
+    let response = http.get(url).send().await.map_err(|e| t!("Could not load Discord's stickers: {error}", error = e.without_url()))?;
     if !response.status().is_success() {
-        return Err(format!("Discord answered {} for its stickers.", response.status()));
+        return Err(t!("Discord answered {status} for its stickers.", status = response.status()));
     }
-    let packs: Packs = response.json().await.map_err(|e| format!("Could not read Discord's stickers: {}", e.without_url()))?;
+    let packs: Packs = response.json().await.map_err(|e| t!("Could not read Discord's stickers: {error}", error = e.without_url()))?;
     Ok(packs
         .sticker_packs
         .into_iter()

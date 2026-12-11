@@ -48,7 +48,7 @@ pub fn look(ui: &mut Ui) {
 }
 
 fn ctrl(key: &str) -> String {
-    format!("Ctrl+{key}")
+    t!("Ctrl+{key}", key = key)
 }
 
 /// The text box menu. Returns `true` when Paste found a picture instead of text on the clipboard
@@ -64,15 +64,15 @@ pub fn text_box(response: &Response, text: &mut String) -> bool {
         let selection = state.cursor.char_range().map(|r| r.as_sorted_char_range()).map(|r| r.start.0..r.end.0).unwrap_or(length..length);
         let selected: String = text.chars().skip(selection.start).take(selection.len()).collect();
         let mut cursor = None;
-        if ui.add_enabled(!selected.is_empty(), Button::new("Cut").shortcut_text(ctrl("X"))).clicked() {
+        if ui.add_enabled(!selected.is_empty(), Button::new(t!("Cut")).shortcut_text(ctrl("X"))).clicked() {
             ctx.copy_text(selected.clone());
             replace_chars(text, selection.clone(), "");
             cursor = Some(CCursorRange::one(CCursor::new(selection.start)));
         }
-        if ui.add_enabled(!selected.is_empty(), Button::new("Copy").shortcut_text(ctrl("C"))).clicked() {
+        if ui.add_enabled(!selected.is_empty(), Button::new(t!("Copy")).shortcut_text(ctrl("C"))).clicked() {
             ctx.copy_text(selected);
         }
-        if ui.add(Button::new("Paste").shortcut_text(ctrl("V"))).clicked() {
+        if ui.add(Button::new(t!("Paste")).shortcut_text(ctrl("V"))).clicked() {
             match clipboard_text() {
                 Some(pasted) => {
                     replace_chars(text, selection.clone(), &pasted);
@@ -82,7 +82,7 @@ pub fn text_box(response: &Response, text: &mut String) -> bool {
             }
         }
         ui.separator();
-        if ui.add_enabled(!text.is_empty(), Button::new("Select All").shortcut_text(ctrl("A"))).clicked() {
+        if ui.add_enabled(!text.is_empty(), Button::new(t!("Select All")).shortcut_text(ctrl("A"))).clicked() {
             cursor = Some(CCursorRange::select_all_str(text));
         }
         if let Some(cursor) = cursor {
@@ -133,17 +133,17 @@ pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Op
         }
         match &target {
             Some(Target::Picture(picture)) => {
-                if ui.button("Open Image").clicked() {
+                if ui.button(t!("Open Image")).clicked() {
                     *viewer = Some(picture.clone());
                 }
                 picture_items(ui, picture);
                 ui.separator();
             }
             Some(Target::Link(url)) => {
-                if ui.button("Copy Link").clicked() {
+                if ui.button(t!("Copy Link")).clicked() {
                     ui.ctx().copy_text(url.clone());
                 }
-                if ui.button("Open Link").clicked() {
+                if ui.button(t!("Open Link")).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
                 ui.separator();
@@ -162,26 +162,26 @@ pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Op
                 }
             }
         });
-        if ui.button("Add Reaction").clicked() {
+        if ui.button(t!("Add Reaction")).clicked() {
             let at = ui.ctx().pointer_latest_pos().unwrap_or(response.rect.center());
             reactions::request(ui.ctx(), Request::Pick { channel: message.channel_id, message: message.id, at });
             ui.close();
         }
         ui.separator();
-        if ui.add_enabled(!message.content.is_empty(), Button::new("Copy Text")).clicked() {
+        if ui.add_enabled(!message.content.is_empty(), Button::new(t!("Copy Text"))).clicked() {
             ui.ctx().copy_text(message.content.clone());
         }
-        if ui.button("Copy Message Link").clicked() {
+        if ui.button(t!("Copy Message Link")).clicked() {
             ui.ctx().copy_text(message_link(guild, message.channel_id, message.id));
         }
         ui.separator();
-        if ui.button("Copy Username").clicked() {
+        if ui.button(t!("Copy Username")).clicked() {
             ui.ctx().copy_text(message.author.username.clone());
         }
-        if ui.button("Copy User ID").clicked() {
+        if ui.button(t!("Copy User ID")).clicked() {
             ui.ctx().copy_text(message.author.id.to_string());
         }
-        if ui.button("Copy Message ID").clicked() {
+        if ui.button(t!("Copy Message ID")).clicked() {
             ui.ctx().copy_text(message.id.to_string());
         }
     });
@@ -189,16 +189,16 @@ pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Op
 
 /// Copy Image, Save Image, Copy Link and Open Link for a picture.
 pub fn picture_items(ui: &mut Ui, picture: &Viewer) {
-    if ui.button("Copy Image").clicked() {
+    if ui.button(t!("Copy Image")).clicked() {
         copy_picture(ui.ctx(), picture);
     }
-    if ui.button("Save Image").clicked() {
+    if ui.button(t!("Save Image")).clicked() {
         save_picture(ui.ctx(), picture);
     }
-    if ui.button("Copy Link").clicked() {
+    if ui.button(t!("Copy Link")).clicked() {
         ui.ctx().copy_text(picture.link.clone());
     }
-    if ui.button("Open in Browser").clicked() {
+    if ui.button(t!("Open in Browser")).clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(&picture.link));
     }
 }

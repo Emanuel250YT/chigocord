@@ -33,6 +33,17 @@ window a few seconds after startup and exits, which is handy for before-and-afte
 - Keep memory in mind: load what is on screen, drop what is not used, and measure before and
   after when a change touches pictures, the chat or the stream.
 
+## Translations
+
+- Interface text is written in English inside `t!(...)`: `t!("Mute")`, or with named blanks,
+  `t!("{name}'s stream", name = name)`, since other languages put words in another order. Write
+  whole sentences, never pieces glued together, so each language can word them its own way.
+- Each language is a file in `locales/` that maps the English text to its translation. A fix to
+  a translation only touches that file.
+- `cargo test` fails when a language lacks a text, keeps one the code no longer uses, or changes
+  a blank. After adding or changing text in `t!`, add it to every file in `locales/`.
+- To see a language without changing Windows: `cargo run -- --demo --language es`.
+
 ## Pull requests
 
 1. Branch from `main` and keep the pull request to one topic.

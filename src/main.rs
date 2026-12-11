@@ -5,6 +5,9 @@
 //! disk in parallel, so the first frame already has content.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// First, so `t!` is there for every module after it.
+#[macro_use]
+mod i18n;
 mod app;
 mod attention;
 mod audio;
@@ -208,6 +211,10 @@ fn main() -> eframe::Result {
         .find(|flag| args.iter().any(|a| a == flag));
     let settings_existed = settings::exists();
     let settings = settings::load();
+    // `--language es` shows the interface in that language; the demo is in English by default, so
+    // its pictures stay the same on every PC.
+    let language = args.iter().position(|a| a == "--language").and_then(|i| args.get(i + 1)).and_then(|code| i18n::Language::of_code(code));
+    i18n::set(language.unwrap_or_else(|| if demo { i18n::Language::English } else { settings.language.unwrap_or_else(i18n::Language::of_windows) }));
     // Started by Windows at sign-in: stay in the notification area if the person wants that.
     let start_hidden = !demo && settings.start_minimized && args.iter().any(|a| a == settings::AUTOSTART_FLAG);
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);

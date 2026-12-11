@@ -170,12 +170,12 @@ impl Rest {
                     // top one ("Invalid Form Body").
                     let message = form_error(&body)
                         .or_else(|| body.get("message").and_then(|m| m.as_str()).map(str::to_owned))
-                        .unwrap_or_else(|| format!("Discord answered {status}"));
+                        .unwrap_or_else(|| t!("Discord answered {status}", status = status));
                     return Err(RestError::Api(message));
                 }
             }
         }
-        Err(RestError::Api("Discord is rate limiting this client. Wait a moment.".into()))
+        Err(RestError::Api(t!("Discord is rate limiting this client. Wait a moment.").into()))
     }
 
     pub async fn messages(&self, channel: Id, before: Option<Id>, limit: u8) -> Result<Vec<Message>, RestError> {
@@ -226,7 +226,7 @@ impl Rest {
         let response = self.send(|| self.request(Method::POST, &path).json(&body)).await?;
         let slots: Slots = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
         if slots.attachments.len() != files.len() {
-            return Err(RestError::Api("Discord did not accept every file.".into()));
+            return Err(RestError::Api(t!("Discord did not accept every file.").into()));
         }
 
         for (file, slot) in files.iter().zip(&slots.attachments) {
@@ -259,7 +259,7 @@ impl Rest {
     async fn upload(&self, file: &OutgoingFile, url: &str, progress: &Arc<Progress>) -> Result<(), RestError> {
         let body = match &file.source {
             Source::Path(path) => {
-                let handle = tokio::fs::File::open(path).await.map_err(|e| RestError::Api(format!("Could not read {}: {e}", file.name)))?;
+                let handle = tokio::fs::File::open(path).await.map_err(|e| RestError::Api(t!("Could not read {file}: {error}", file = file.name, error = e)))?;
                 let progress = progress.clone();
                 let stream = tokio_util::io::ReaderStream::with_capacity(handle, 256 * 1024).inspect(move |chunk| {
                     if let Ok(chunk) = chunk {
@@ -284,7 +284,7 @@ impl Rest {
             .await
             .map_err(|e| RestError::Network(e.without_url().to_string()))?;
         if !response.status().is_success() {
-            return Err(RestError::Api(format!("Uploading {} failed ({})", file.name, response.status())));
+            return Err(RestError::Api(t!("Uploading {file} failed ({status})", file = file.name, status = response.status())));
         }
         Ok(())
     }

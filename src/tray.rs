@@ -15,14 +15,16 @@ pub enum TrayAction {
 pub struct Tray {
     _icon: TrayIcon,
     actions: Receiver<TrayAction>,
+    open: MenuItem,
+    quit: MenuItem,
 }
 
 impl Tray {
     /// Must run on the thread with the window's event loop (Windows delivers the icon's messages
     /// there). The handlers wake egui, which keeps running its logic while the window is hidden.
     pub fn new(ctx: &egui::Context) -> Option<Self> {
-        let open = MenuItem::new("Open Chigocord", true, None);
-        let quit = MenuItem::new("Quit Chigocord", true, None);
+        let open = MenuItem::new(t!("Open Chigocord"), true, None);
+        let quit = MenuItem::new(t!("Quit Chigocord"), true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit]).ok()?;
         let icon = icon()?;
@@ -61,7 +63,13 @@ impl Tray {
                 icon_ctx.request_repaint();
             }
         }));
-        Some(Self { _icon: tray, actions })
+        Some(Self { _icon: tray, actions, open, quit })
+    }
+
+    /// Writes the menu again in the interface's language.
+    pub fn relabel(&self) {
+        self.open.set_text(t!("Open Chigocord"));
+        self.quit.set_text(t!("Quit Chigocord"));
     }
 
     pub fn poll(&self) -> Option<TrayAction> {

@@ -537,7 +537,7 @@ impl App {
                 if crate::accounts::forget(&mut self.accounts, id) {
                     crate::accounts::save(&self.accounts);
                 }
-                self.notify(format!("{name}'s login is no longer on this PC. Log in to it again."));
+                self.notify(t!("{name}'s login is no longer on this PC. Log in to it again.", name = name));
             }
             Event::LoggedIn(false) => {
                 self.auth = Auth::LoggedOut;
@@ -967,7 +967,7 @@ impl App {
                 if let Some(me) = self.store.me.as_ref().map(|me| me.id) {
                     self.forget_account(me);
                 }
-                self.notify("Discord ended this session. Log in again.");
+                self.notify(t!("Discord ended this session. Log in again."));
             }
             GatewayEvent::Fatal(reason) => self.connection = Connection::Failed(reason),
             GatewayEvent::MessageCreate(message) => {
@@ -1157,6 +1157,12 @@ impl App {
             }
             if let Some(updater) = &self.updater {
                 updater.set_enabled(settings.check_updates);
+            }
+            if settings.language != self.settings.language {
+                crate::i18n::set(settings.language.unwrap_or_else(crate::i18n::Language::of_windows));
+                if let Some(tray) = &self.tray {
+                    tray.relabel();
+                }
             }
             self.settings = settings;
             if !self.demo {
@@ -1393,7 +1399,7 @@ impl App {
     /// Sends a sticker as a message of its own.
     pub fn send_sticker(&mut self, channel: Id, sticker: &crate::discord::model::Sticker) {
         let nonce = Id::now().to_string();
-        let shown = format!("Sticker: {}", sticker.name);
+        let shown = t!("Sticker: {name}", name = sticker.name);
         self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: shown, error: None, files: Vec::new(), progress: None });
         self.last_typing = None;
         let progress = Progress::new(0);
@@ -1437,7 +1443,7 @@ impl App {
         let list = self.attachments.entry(channel).or_default();
         let room = 10usize.saturating_sub(list.len());
         if files.len() > room {
-            self.notice = Some(("Up to 10 files per message.".into(), Instant::now() + Duration::from_secs(6)));
+            self.notice = Some((t!("Up to 10 files per message.").into(), Instant::now() + Duration::from_secs(6)));
         }
         self.attachments.entry(channel).or_default().extend(files.into_iter().take(room));
         self.focus_composer = true;

@@ -140,9 +140,9 @@ pub fn note(app: &App, ctx: &egui::Context) {
             egui::Frame::new().fill(theme::PANEL).corner_radius(16.0).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let percent = (app.settings.zoom * 100.0).round();
-                    ui.label(RichText::new(format!("Zoom {percent}%")).font(theme::bold(13.5)).color(theme::BRIGHT));
+                    ui.label(RichText::new(t!("Zoom {percent}%", percent = percent)).font(theme::bold(13.5)).color(theme::BRIGHT));
                     if percent != 100.0 {
-                        ui.label(RichText::new("Ctrl+0 resets").size(12.5).color(theme::MUTED));
+                        ui.label(RichText::new(t!("Ctrl+0 resets")).size(12.5).color(theme::MUTED));
                     }
                 });
             });

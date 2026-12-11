@@ -235,7 +235,7 @@ impl Store {
             return name.to_owned();
         }
         let names: Vec<&str> = channel.recipients.iter().map(User::display_name).collect();
-        if names.is_empty() { "Unknown".to_owned() } else { names.join(", ") }
+        if names.is_empty() { t!("Unknown").to_owned() } else { names.join(", ") }
     }
 
     pub fn dm_icon(&self, channel: &Channel) -> Option<String> {
@@ -576,7 +576,7 @@ impl Store {
         }
         match self.person(state.user_id) {
             Some(user) => user.display_name().to_owned(),
-            None => "Unknown user".to_owned(),
+            None => t!("Unknown user").to_owned(),
         }
     }
 
@@ -935,7 +935,7 @@ impl Store {
                     .and_then(|c| c.recipients.iter().find(|u| u.id == event.user_id))
                     .map(|u| u.display_name().to_owned())
             })
-            .unwrap_or_else(|| "Someone".to_owned());
+            .unwrap_or_else(|| t!("Someone").to_owned());
         let list = self.typing.entry(event.channel_id).or_default();
         list.retain(|(user, _, _)| *user != event.user_id);
         list.push((event.user_id, name, Instant::now() + std::time::Duration::from_secs(10)));

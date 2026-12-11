@@ -70,7 +70,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                         }
                         if !others.is_empty() && !app.adding_account && app.login.step == Step::Password {
                             ui.add_space(theme::space::XL);
-                            ui.label(RichText::new("OR CONTINUE AS").font(theme::bold(12.0)).color(theme::MUTED));
+                            ui.label(RichText::new(t!("OR CONTINUE AS")).font(theme::bold(12.0)).color(theme::MUTED));
                             ui.add_space(theme::space::XS);
                             for account in &others {
                                 if account_row(ui, account).clicked() {
@@ -92,7 +92,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
 
 fn back_link(app: &mut App, ui: &mut Ui) {
     let name = app.store.me.as_ref().map(|me| me.display_name().to_owned()).unwrap_or_default();
-    let response = ui.add(egui::Label::new(RichText::new(format!("← Back to {name}")).size(14.0).color(theme::LINK)).sense(Sense::click()));
+    let response = ui.add(egui::Label::new(RichText::new(t!("← Back to {name}", name = name)).size(14.0).color(theme::LINK)).sense(Sense::click()));
     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         app.cancel_adding_account();
     }
@@ -150,20 +150,20 @@ fn link(ui: &mut Ui, text: &str) -> bool {
 
 fn password_form(app: &mut App, ui: &mut Ui) {
     let (title, line) = if app.adding_account {
-        ("Add an account", "Log in to another Discord account to switch between them.")
+        (t!("Add an account"), t!("Log in to another Discord account to switch between them."))
     } else {
-        ("Welcome back!", "We're so excited to see you again!")
+        (t!("Welcome back!"), t!("We're so excited to see you again!"))
     };
     heading(ui, title, line);
-    field_label(ui, "EMAIL OR PHONE NUMBER");
+    field_label(ui, t!("EMAIL OR PHONE NUMBER"));
     let login = text_field(ui, &mut app.login.login, false, "");
     ui.add_space(theme::space::L);
-    field_label(ui, "PASSWORD");
+    field_label(ui, t!("PASSWORD"));
     let password = text_field(ui, &mut app.login.password, true, "");
     let entered = (login.lost_focus() || password.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
     error_line(ui, &app.login.error);
     ui.add_space(theme::space::XL);
-    let clicked = primary_button(ui, "Log In", app.login.working);
+    let clicked = primary_button(ui, t!("Log In"), app.login.working);
     if clicked || entered {
         let mut form = std::mem::take(&mut app.login);
         form.submit(app);
@@ -172,37 +172,37 @@ fn password_form(app: &mut App, ui: &mut Ui) {
     ui.add_space(theme::space::M);
     if app.show_token_input {
         ui.add_space(theme::space::S);
-        field_label(ui, "TOKEN");
-        let response = text_field(ui, &mut app.token_input, true, "Paste a token");
+        field_label(ui, t!("TOKEN"));
+        let response = text_field(ui, &mut app.token_input, true, t!("Paste a token"));
         let submit = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if submit && !app.token_input.trim().is_empty() {
             app.login_with_token();
         }
-    } else if link(ui, "Log in with a token instead") {
+    } else if link(ui, t!("Log in with a token instead")) {
         app.show_token_input = true;
     }
     ui.add_space(theme::space::S);
-    ui.label(RichText::new("The login goes only to Discord; the token is kept in the Windows Credential Manager.").size(12.0).color(theme::FAINT));
+    ui.label(RichText::new(t!("The login goes only to Discord; the token is kept in the Windows Credential Manager.")).size(12.0).color(theme::FAINT));
 }
 
 fn captcha(ui: &mut Ui) {
-    heading(ui, "Verify you're human", "Discord wants a captcha before this login. Solve it in the window that opened.");
+    heading(ui, t!("Verify you're human"), t!("Discord wants a captcha before this login. Solve it in the window that opened."));
     ui.add(egui::Spinner::new().size(28.0).color(theme::FAINT));
 }
 
 #[allow(clippy::too_many_arguments)]
 fn mfa_form(app: &mut App, ui: &mut Ui, has_app: bool, sms: bool, backup: bool, method: MfaMethod, phone: Option<&str>) {
     let line = match method {
-        MfaMethod::App => "Enter the 6-digit code from your authenticator app.".to_owned(),
+        MfaMethod::App => t!("Enter the 6-digit code from your authenticator app.").to_owned(),
         MfaMethod::Sms => match phone {
-            Some(phone) => format!("Enter the code we texted to {phone}."),
-            None => "Sending a code to your phone…".to_owned(),
+            Some(phone) => t!("Enter the code we texted to {phone}.", phone = phone),
+            None => t!("Sending a code to your phone…").to_owned(),
         },
-        MfaMethod::Backup => "Enter one of your 8-digit backup codes.".to_owned(),
+        MfaMethod::Backup => t!("Enter one of your 8-digit backup codes.").to_owned(),
     };
-    heading(ui, "Multi-Factor Authentication", &line);
-    field_label(ui, if method == MfaMethod::Backup { "BACKUP CODE" } else { "CODE" });
-    let response = text_field(ui, &mut app.login.code, false, if method == MfaMethod::Backup { "8-digit code" } else { "6-digit code" });
+    heading(ui, t!("Multi-Factor Authentication"), &line);
+    field_label(ui, if method == MfaMethod::Backup { t!("BACKUP CODE") } else { "CODE" });
+    let response = text_field(ui, &mut app.login.code, false, if method == MfaMethod::Backup { t!("8-digit code") } else { t!("6-digit code") });
     if !response.has_focus() && app.login.code.is_empty() && !app.login.working {
         response.request_focus();
     }
@@ -210,7 +210,7 @@ fn mfa_form(app: &mut App, ui: &mut Ui, has_app: bool, sms: bool, backup: bool, 
     error_line(ui, &app.login.error);
     ui.add_space(theme::space::XL);
     let code: String = app.login.code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
-    if (primary_button(ui, "Confirm", app.login.working) || entered) && !code.is_empty() && !app.login.working {
+    if (primary_button(ui, t!("Confirm"), app.login.working) || entered) && !code.is_empty() && !app.login.working {
         app.login.working = true;
         app.login.error = None;
         app.send(Command::MfaCode { method, code });
@@ -218,17 +218,17 @@ fn mfa_form(app: &mut App, ui: &mut Ui, has_app: bool, sms: bool, backup: bool, 
     ui.add_space(theme::space::M);
     ui.spacing_mut().item_spacing.y = theme::space::S;
     let mut next = None;
-    if has_app && method != MfaMethod::App && link(ui, "Use your authenticator app") {
+    if has_app && method != MfaMethod::App && link(ui, t!("Use your authenticator app")) {
         next = Some(MfaMethod::App);
     }
-    if sms && method != MfaMethod::Sms && link(ui, "Send the code by text message instead") {
+    if sms && method != MfaMethod::Sms && link(ui, t!("Send the code by text message instead")) {
         next = Some(MfaMethod::Sms);
         app.send(Command::MfaSendSms);
     }
-    if backup && method != MfaMethod::Backup && link(ui, "Use a backup code") {
+    if backup && method != MfaMethod::Backup && link(ui, t!("Use a backup code")) {
         next = Some(MfaMethod::Backup);
     }
-    if link(ui, "Go back to login") {
+    if link(ui, t!("Go back to login")) {
         app.send(Command::CancelLogin);
         app.login.step = Step::Password;
         app.login.code.clear();
@@ -301,9 +301,9 @@ fn qr_panel(app: &mut App, ui: &mut Ui) {
                 logo(ui, mark, 8.0, true);
             }
             ui.add_space(theme::space::XL);
-            ui.label(RichText::new("Log in with QR Code").font(theme::bold(20.0)).color(theme::BRIGHT));
+            ui.label(RichText::new(t!("Log in with QR Code")).font(theme::bold(20.0)).color(theme::BRIGHT));
             ui.add_space(theme::space::S);
-            ui.label(RichText::new("Scan this with the Discord mobile app to log in instantly.").size(14.5).color(theme::MUTED));
+            ui.label(RichText::new(t!("Scan this with the Discord mobile app to log in instantly.")).size(14.5).color(theme::MUTED));
         }
         QrState::Scanned { username, avatar_url } => {
             ui.painter().rect_filled(rect, theme::radius::MEDIUM, theme::SIDEBAR);
@@ -313,22 +313,22 @@ fn qr_panel(app: &mut App, ui: &mut Ui) {
             }
             ui.painter().text(center + vec2(0.0, 50.0), Align2::CENTER_CENTER, &username, theme::bold(16.0), theme::BRIGHT);
             ui.add_space(theme::space::XL);
-            ui.label(RichText::new("Check your phone").font(theme::bold(20.0)).color(theme::BRIGHT));
+            ui.label(RichText::new(t!("Check your phone")).font(theme::bold(20.0)).color(theme::BRIGHT));
             ui.add_space(theme::space::S);
-            ui.label(RichText::new("Approve the login in the Discord app.").size(14.5).color(theme::MUTED));
+            ui.label(RichText::new(t!("Approve the login in the Discord app.")).size(14.5).color(theme::MUTED));
         }
         QrState::Captcha => {
             ui.painter().rect_filled(rect, theme::radius::MEDIUM, theme::SIDEBAR);
             ui.put(Rect::from_center_size(inner.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0).color(theme::FAINT));
             ui.add_space(theme::space::XL);
-            ui.label(RichText::new("Verify you're human").font(theme::bold(20.0)).color(theme::BRIGHT));
+            ui.label(RichText::new(t!("Verify you're human")).font(theme::bold(20.0)).color(theme::BRIGHT));
             ui.add_space(theme::space::S);
-            ui.label(RichText::new("Discord wants a captcha. Solve it in the window that opened.").size(14.5).color(theme::MUTED));
+            ui.label(RichText::new(t!("Discord wants a captcha. Solve it in the window that opened.")).size(14.5).color(theme::MUTED));
         }
         QrState::Starting => {
             ui.put(Rect::from_center_size(inner.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0).color(theme::FAINT));
             ui.add_space(theme::space::XL);
-            ui.label(RichText::new("Getting a code…").size(14.5).color(theme::MUTED));
+            ui.label(RichText::new(t!("Getting a code…")).size(14.5).color(theme::MUTED));
         }
         QrState::Failed(error) => {
             ui.painter().rect_filled(rect, theme::radius::MEDIUM, theme::SIDEBAR);
@@ -336,7 +336,7 @@ fn qr_panel(app: &mut App, ui: &mut Ui) {
             ui.add_space(theme::space::M);
             ui.label(RichText::new(error).size(13.0).color(theme::MUTED));
             ui.add_space(theme::space::S);
-            if ui.button("Try again").clicked() {
+            if ui.button(t!("Try again")).clicked() {
                 app.qr = QrState::Starting;
                 app.send(Command::StartQr);
             }

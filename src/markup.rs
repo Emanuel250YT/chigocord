@@ -348,24 +348,38 @@ fn format_timestamp(seconds: i64, style: &str) -> String {
         "t" => time.format("%H:%M").to_string(),
         "T" => time.format("%H:%M:%S").to_string(),
         "d" => time.format("%d/%m/%Y").to_string(),
-        "D" => time.format("%-d %B %Y").to_string(),
+        "D" => crate::i18n::date(&time),
         "R" => relative(seconds - Local::now().timestamp()),
-        "F" => time.format("%A, %-d %B %Y %H:%M").to_string(),
-        _ => time.format("%-d %B %Y %H:%M").to_string(),
+        "F" => format!("{}, {} {}", crate::i18n::weekday(&time), crate::i18n::date(&time), time.format("%H:%M")),
+        _ => format!("{} {}", crate::i18n::date(&time), time.format("%H:%M")),
     }
 }
 
 fn relative(delta: i64) -> String {
     let (n, unit) = match delta.abs() {
-        s if s < 60 => (s, "second"),
-        s if s < 3600 => (s / 60, "minute"),
-        s if s < 86_400 => (s / 3600, "hour"),
-        s if s < 2_592_000 => (s / 86_400, "day"),
-        s if s < 31_536_000 => (s / 2_592_000, "month"),
-        s => (s / 31_536_000, "year"),
+        s if s < 60 => (s, 0),
+        s if s < 3600 => (s / 60, 1),
+        s if s < 86_400 => (s / 3600, 2),
+        s if s < 2_592_000 => (s / 86_400, 3),
+        s if s < 31_536_000 => (s / 2_592_000, 4),
+        s => (s / 31_536_000, 5),
     };
-    let plural = if n == 1 { "" } else { "s" };
-    if delta >= 0 { format!("in {n} {unit}{plural}") } else { format!("{n} {unit}{plural} ago") }
+    // Whole phrases, since languages put the words and the number in their own order.
+    let [one_later, later, one_ago, ago] = match unit {
+        0 => [t!("in 1 second"), t!("in {n} seconds"), t!("1 second ago"), t!("{n} seconds ago")],
+        1 => [t!("in 1 minute"), t!("in {n} minutes"), t!("1 minute ago"), t!("{n} minutes ago")],
+        2 => [t!("in 1 hour"), t!("in {n} hours"), t!("1 hour ago"), t!("{n} hours ago")],
+        3 => [t!("in 1 day"), t!("in {n} days"), t!("1 day ago"), t!("{n} days ago")],
+        4 => [t!("in 1 month"), t!("in {n} months"), t!("1 month ago"), t!("{n} months ago")],
+        _ => [t!("in 1 year"), t!("in {n} years"), t!("1 year ago"), t!("{n} years ago")],
+    };
+    let template = match (delta >= 0, n == 1) {
+        (true, true) => one_later,
+        (true, false) => later,
+        (false, true) => one_ago,
+        (false, false) => ago,
+    };
+    crate::i18n::fill(template, &[("n", &n)])
 }
 
 /// A message made only of up to 27 emojis is drawn large, as Discord does.

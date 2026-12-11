@@ -16,7 +16,7 @@ use crate::update::Status;
 
 /// The gear in the user panel.
 pub fn button(app: &mut App, ui: &mut Ui, rect: Rect) {
-    let response = ui.interact(rect, egui::Id::unique("settings-button"), Sense::click()).on_hover_text("User Settings");
+    let response = ui.interact(rect, egui::Id::unique("settings-button"), Sense::click()).on_hover_text(t!("User Settings"));
     if response.hovered() {
         ui.painter().rect_filled(rect, 4.0, theme::SELECTED);
     }
@@ -69,8 +69,8 @@ fn row(ui: &mut Ui, title: &str, help: &str, on: &mut bool, enabled: bool) -> bo
 fn updates(app: &mut App, ui: &mut Ui) {
     let version = concat!("Chigocord ", env!("CARGO_PKG_VERSION"));
     let Some(updater) = app.updater.as_ref() else {
-        let note = if app.demo { "Updates are off in the demo." } else { "Updates are off in development builds." };
-        ui.label(RichText::new(format!("{version}. {note}")).size(13.0).color(theme::MUTED));
+        let note = if app.demo { t!("Updates are off in the demo.") } else { t!("Updates are off in development builds.") };
+        ui.label(RichText::new(t!("{version}. {note}", version = version, note = note)).size(13.0).color(theme::MUTED));
         return;
     };
     let status = updater.status();
@@ -78,26 +78,26 @@ fn updates(app: &mut App, ui: &mut Ui) {
     let mut check = false;
     let text = match &status {
         Status::Idle => format!("{version}."),
-        Status::Checking => format!("{version}. Checking for updates…"),
-        Status::UpToDate => format!("{version} is the latest version."),
+        Status::Checking => t!("{version}. Checking for updates…", version = version),
+        Status::UpToDate => t!("{version} is the latest version.", version = version),
         Status::Downloading { version: next, done, total: Some(total) } => {
-            format!("{version}. Downloading {next}… {:.0}%", *done as f32 * 100.0 / (*total).max(1) as f32)
+            t!("{version}. Downloading {next}… {percent}%", version = version, next = next, percent = (*done as f32 * 100.0 / (*total).max(1) as f32).round())
         }
-        Status::Downloading { version: next, .. } => format!("{version}. Downloading {next}…"),
-        Status::Installing(next) => format!("{version}. Installing {next}…"),
-        Status::Ready(next) => format!("Chigocord {next} is installed. Restart to use it."),
+        Status::Downloading { version: next, .. } => t!("{version}. Downloading {next}…", version = version, next = next),
+        Status::Installing(next) => t!("{version}. Installing {next}…", version = version, next = next),
+        Status::Ready(next) => t!("Chigocord {next} is installed. Restart to use it.", next = next),
         Status::Failed(_) => format!("{version}. The last check for updates failed; details are in debug.log."),
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(text).size(13.0).color(theme::MUTED));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match status {
             Status::Ready(_) => {
-                let button = egui::Button::new(RichText::new("Restart").color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(90.0, 28.0));
+                let button = egui::Button::new(RichText::new(t!("Restart")).color(Color32::WHITE)).fill(theme::GREEN).min_size(vec2(90.0, 28.0));
                 restart = ui.add(button).clicked();
             }
             Status::Checking | Status::Downloading { .. } | Status::Installing(_) => {}
             _ => {
-                check = ui.add(egui::Button::new("Check for updates").min_size(vec2(0.0, 28.0))).clicked();
+                check = ui.add(egui::Button::new(t!("Check for updates")).min_size(vec2(0.0, 28.0))).clicked();
             }
         });
     });
@@ -115,18 +115,18 @@ fn zoom_row(ui: &mut Ui, level: &mut f32) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 150.0);
-            ui.label(RichText::new("Zoom level").size(15.5).color(theme::BRIGHT));
-            let help = "Ctrl+Plus and Ctrl+Minus or Ctrl+mouse wheel change it anywhere; Ctrl+0 goes back to 100%.";
+            ui.label(RichText::new(t!("Zoom level")).size(15.5).color(theme::BRIGHT));
+            let help = t!("Ctrl+Plus and Ctrl+Minus or Ctrl+mouse wheel change it anywhere; Ctrl+0 goes back to 100%.");
             ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let last = zoom::LEVELS[zoom::LEVELS.len() - 1];
-            if ui.add_enabled(*level < last, egui::Button::new(RichText::new("+").size(16.0)).min_size(vec2(30.0, 28.0))).on_hover_text("Zoom in").clicked() {
+            if ui.add_enabled(*level < last, egui::Button::new(RichText::new("+").size(16.0)).min_size(vec2(30.0, 28.0))).on_hover_text(t!("Zoom in")).clicked() {
                 *level = zoom::step(*level, 1);
             }
             let (rect, _) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::hover());
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("{}%", (*level * 100.0).round()), theme::bold(14.0), theme::BRIGHT);
-            if ui.add_enabled(*level > zoom::LEVELS[0], egui::Button::new(RichText::new("−").size(16.0)).min_size(vec2(30.0, 28.0))).on_hover_text("Zoom out").clicked() {
+            if ui.add_enabled(*level > zoom::LEVELS[0], egui::Button::new(RichText::new("−").size(16.0)).min_size(vec2(30.0, 28.0))).on_hover_text(t!("Zoom out")).clicked() {
                 *level = zoom::step(*level, -1);
             }
         });
@@ -151,31 +151,31 @@ struct NewBoard {
 /// API keys for the GIF sites that ask for one, and image boards someone adds.
 fn gif_search(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
     use crate::gifs::{Engine, Provider};
-    let help = "KLIPY (what Discord's own GIF picker searches) and most boards need nothing. Adult sites are only searched in \
-                age-restricted channels and direct messages. Keys stay in the Windows Credential Manager.";
+    let help = t!("KLIPY (what Discord's own GIF picker searches) and most boards need nothing. Adult sites are only searched in \
+                age-restricted channels and direct messages. Keys stay in the Windows Credential Manager.");
     ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
     ui.add_space(10.0);
     let keyed = [
-        ("Giphy", "A free key from developers.giphy.com."),
-        ("Rule34.xxx", "The API key and user id on the Options page of your rule34.xxx account."),
-        ("Gelbooru", "The API key and user id on the Options page of your Gelbooru account."),
+        ("Giphy", t!("A free key from developers.giphy.com.")),
+        ("Rule34.xxx", t!("The API key and user id on the Options page of your rule34.xxx account.")),
+        ("Gelbooru", t!("The API key and user id on the Options page of your Gelbooru account.")),
     ];
     for (name, help) in keyed {
         key_fields(app, ui, name, help, name != "Giphy");
     }
 
-    ui.label(RichText::new("Other image boards").size(15.5).color(theme::BRIGHT));
-    let help = "Any site running Gelbooru, Danbooru, e621 or Moebooru software, searched by tags for animated posts.";
+    ui.label(RichText::new(t!("Other image boards")).size(15.5).color(theme::BRIGHT));
+    let help = t!("Any site running Gelbooru, Danbooru, e621 or Moebooru software, searched by tags for animated posts.");
     ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
     ui.add_space(6.0);
     let mut remove = None;
     for (index, board) in settings.gif_providers.iter().enumerate() {
         ui.horizontal(|ui| {
-            let adult = if board.adult { " · adult" } else { "" };
+            let adult = if board.adult { format!(" · {}", t!("adult")) } else { String::new() };
             ui.label(RichText::new(&board.name).size(14.0).color(theme::TEXT));
             ui.label(RichText::new(format!("{} · {}{adult}", board.base, board.engine.label())).size(12.5).color(theme::MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("Remove").size(13.0)).min_size(vec2(70.0, 24.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new(t!("Remove")).size(13.0)).min_size(vec2(70.0, 24.0))).clicked() {
                     remove = Some(index);
                 }
             });
@@ -193,9 +193,9 @@ fn gif_search(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settin
     let mut add = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Name").desired_width(110.0));
+        ui.add(egui::TextEdit::singleline(&mut form.name).hint_text(t!("Name")).desired_width(110.0));
         ui.add(egui::TextEdit::singleline(&mut form.base).hint_text("https://address").desired_width(170.0));
-        let chosen = form.engine.map_or("Software", |e| e.label());
+        let chosen = form.engine.map_or(t!("Software"), |e| e.label());
         egui::ComboBox::from_id_salt("new-gif-board-engine").width(ui.available_width() - 4.0).selected_text(chosen).truncate().show_ui(ui, |ui| {
             crate::ui::menus::look(ui);
             for engine in Engine::BOARDS {
@@ -206,11 +206,11 @@ fn gif_search(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settin
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add(egui::TextEdit::singleline(&mut form.key.key).hint_text("API key (if it asks)").password(true).desired_width(150.0));
-        ui.add(egui::TextEdit::singleline(&mut form.key.user).hint_text("User id or login").desired_width(130.0));
-        ui.checkbox(&mut form.adult, "Adult site");
+        ui.add(egui::TextEdit::singleline(&mut form.key.key).hint_text(t!("API key (if it asks)")).password(true).desired_width(150.0));
+        ui.add(egui::TextEdit::singleline(&mut form.key.user).hint_text(t!("User id or login")).desired_width(130.0));
+        ui.checkbox(&mut form.adult, t!("Adult site"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            add = ui.add(egui::Button::new(RichText::new("Add").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(60.0, 26.0))).clicked();
+            add = ui.add(egui::Button::new(RichText::new(t!("Add")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(60.0, 26.0))).clicked();
         });
     });
     if add {
@@ -219,13 +219,13 @@ fn gif_search(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settin
         let base = form.base.trim().trim_end_matches('/').to_owned();
         let valid_base = reqwest::Url::parse(&base).is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some());
         form.problem = if name.is_empty() {
-            Some("Give it a name.".into())
+            Some(t!("Give it a name.").into())
         } else if all.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
-            Some("There is a site with that name already.".into())
+            Some(t!("There is a site with that name already.").into())
         } else if !valid_base {
             Some("The address has to start with https://.".into())
         } else if form.engine.is_none() {
-            Some("Pick the software the site runs.".into())
+            Some(t!("Pick the software the site runs.").into())
         } else {
             None
         };
@@ -259,9 +259,9 @@ fn key_fields(app: &mut App, ui: &mut Ui, name: &str, help: &str, with_user: boo
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let width = if with_user { 280.0 } else { ui.available_width() };
-        changed |= ui.add(egui::TextEdit::singleline(&mut key.key).hint_text("API key").password(true).desired_width(width)).changed();
+        changed |= ui.add(egui::TextEdit::singleline(&mut key.key).hint_text(t!("API key")).password(true).desired_width(width)).changed();
         if with_user {
-            changed |= ui.add(egui::TextEdit::singleline(&mut key.user).hint_text("User id").desired_width(ui.available_width())).changed();
+            changed |= ui.add(egui::TextEdit::singleline(&mut key.user).hint_text(t!("User id")).desired_width(ui.available_width())).changed();
         }
     });
     if changed && !app.demo {
@@ -284,9 +284,9 @@ fn section(ui: &mut Ui, title: &str) {
 fn encoder_choice(ui: &mut Ui, choice: &mut Choice) {
     encoder::detect();
     let found = encoder::detected();
-    ui.label(RichText::new("Encoder").size(15.5).color(theme::BRIGHT));
+    ui.label(RichText::new(t!("Encoder")).size(15.5).color(theme::BRIGHT));
     ui.label(
-        RichText::new("Graphics card encoders (NVIDIA NVENC, AMD AMF, Intel Quick Sync) stream with almost no CPU. Automatic picks one when there is one.")
+        RichText::new(t!("Graphics card encoders (NVIDIA NVENC, AMD AMF, Intel Quick Sync) stream with almost no CPU. Automatic picks one when there is one."))
             .size(13.0)
             .color(theme::MUTED),
     );
@@ -304,7 +304,7 @@ fn encoder_choice(ui: &mut Ui, choice: &mut Choice) {
                 .fill(if on { theme::ACCENT } else { theme::SELECTED })
                 .min_size(vec2(0.0, 30.0));
             let response = ui.add_enabled(present || on, button);
-            let response = if present { response } else { response.on_disabled_hover_text("Not found on this computer") };
+            let response = if present { response } else { response.on_disabled_hover_text(t!("Not found on this computer")) };
             if response.clicked() {
                 *choice = option;
             }
@@ -352,13 +352,30 @@ fn demo_devices() -> DeviceList {
     }
 }
 
+/// The interface's language: Windows' first, then each language in its own name.
+fn language_choice(ui: &mut Ui, chosen: &mut Option<crate::i18n::Language>) {
+    let automatic = t!("Same as Windows ({language})", language = crate::i18n::Language::of_windows().name());
+    let selected = chosen.map_or_else(|| automatic.clone(), |language| language.name().to_owned());
+    egui::ComboBox::from_id_salt("interface-language")
+        .width(ui.available_width())
+        .height(360.0)
+        .selected_text(RichText::new(selected).size(14.0).color(theme::TEXT))
+        .show_ui(ui, |ui| {
+            crate::ui::menus::look(ui);
+            ui.selectable_value(chosen, None, automatic);
+            for language in crate::i18n::Language::ALL {
+                ui.selectable_value(chosen, Some(language), language.name());
+            }
+        });
+}
+
 /// A device menu: Windows' default first, then every device.
 fn device_choice(ui: &mut Ui, title: &str, salt: &str, devices: Option<&[Device]>, default: Option<&str>, chosen: &mut Option<String>) {
     ui.label(RichText::new(title).size(13.0).color(theme::MUTED));
     ui.add_space(4.0);
     let default_label = match default {
-        Some(name) => format!("Default ({name})"),
-        None => "Default".to_owned(),
+        Some(name) => t!("Default ({name})", name = name),
+        None => t!("Default").to_owned(),
     };
     let selected = match chosen {
         None => default_label.clone(),
@@ -368,7 +385,7 @@ fn device_choice(ui: &mut Ui, title: &str, salt: &str, devices: Option<&[Device]
                 .iter()
                 .find(|d| &d.id == id)
                 .map(|d| d.name.clone())
-                .unwrap_or_else(|| "Not connected (using default)".to_owned()),
+                .unwrap_or_else(|| t!("Not connected (using default)").to_owned()),
         },
     };
     egui::ComboBox::from_id_salt(salt)
@@ -389,13 +406,13 @@ fn device_choice(ui: &mut Ui, title: &str, salt: &str, devices: Option<&[Device]
 /// microphone sends while the level is past the marker.
 fn sensitivity(ui: &mut Ui, db: &mut f32, level: Option<f32>, problem: Option<String>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Input Sensitivity").size(15.5).color(theme::BRIGHT));
+        ui.label(RichText::new(t!("Input Sensitivity")).size(15.5).color(theme::BRIGHT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(format!("{:.0} dB", *db)).size(13.0).color(theme::MUTED));
         });
     });
     ui.label(
-        RichText::new("Your voice is sent while the bar is green, past the marker. Drag the marker so it stays yellow when you are quiet.")
+        RichText::new(t!("Your voice is sent while the bar is green, past the marker. Drag the marker so it stays yellow when you are quiet."))
             .size(13.0)
             .color(theme::MUTED),
     );
@@ -445,15 +462,15 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::Account => "My Account",
-            Page::Profiles => "Profiles",
-            Page::Appearance => "Appearance",
-            Page::Voice => "Voice & Video",
-            Page::Chat => "Chat & GIFs",
-            Page::Notifications => "Notifications",
-            Page::Overlay => "Overlay",
-            Page::Windows => "Windows Settings",
-            Page::Updates => "Updates",
+            Page::Account => t!("My Account"),
+            Page::Profiles => t!("Profiles"),
+            Page::Appearance => t!("Appearance"),
+            Page::Voice => t!("Voice & Video"),
+            Page::Chat => t!("Chat & GIFs"),
+            Page::Notifications => t!("Notifications"),
+            Page::Overlay => t!("Overlay"),
+            Page::Windows => t!("Windows Settings"),
+            Page::Updates => t!("Updates"),
         }
     }
 
@@ -501,17 +518,17 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                     ui.add_space((left - ui.max_rect().left()).max(theme::space::S));
                     ui.vertical(|ui| {
                         ui.set_width(NAV_WIDTH);
-                        nav_heading(ui, "USER SETTINGS");
+                        nav_heading(ui, t!("USER SETTINGS"));
                         for page in Page::USER {
                             nav_item(ui, page.title(), app.settings_page == page, theme::TEXT).then(|| app.settings_page = page);
                         }
                         nav_separator(ui);
-                        nav_heading(ui, "APP SETTINGS");
+                        nav_heading(ui, t!("APP SETTINGS"));
                         for page in Page::APP {
                             nav_item(ui, page.title(), app.settings_page == page, theme::TEXT).then(|| app.settings_page = page);
                         }
                         nav_separator(ui);
-                        if nav_item(ui, "Log Out", false, theme::RED) {
+                        if nav_item(ui, t!("Log Out"), false, theme::RED) {
                             log_out = true;
                         }
                         ui.add_space(theme::space::S);
@@ -542,14 +559,16 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                     Page::Account => account(app, ui, &mut log_out),
                     Page::Profiles => crate::ui::profile_edit::page(app, ui),
                     Page::Appearance => {
-                        section(ui, "LAYOUT");
-                        row(ui, "Show member list", "The people of a server channel or group, at the right of the chat.", &mut settings.show_members, true);
-                        section(ui, "ZOOM");
+                        section(ui, t!("LAYOUT"));
+                        row(ui, t!("Show member list"), t!("The people of a server channel or group, at the right of the chat."), &mut settings.show_members, true);
+                        section(ui, t!("ZOOM"));
                         zoom_row(ui, &mut settings.zoom);
+                        section(ui, t!("LANGUAGE"));
+                        language_choice(ui, &mut settings.language);
                     }
                     Page::Voice => voice(app, ui, &mut settings),
                     Page::Chat => {
-                        section(ui, "GIF SEARCH");
+                        section(ui, t!("GIF SEARCH"));
                         gif_search(app, ui, &mut settings);
                     }
                     Page::Notifications => notifications(app, ui, &mut settings),
@@ -558,8 +577,8 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                     Page::Updates => {
                         row(
                             ui,
-                            "Update automatically",
-                            "Downloads new versions of Chigocord from its GitHub releases, checks them and installs them for the next start.",
+                            t!("Update automatically"),
+                            t!("Downloads new versions of Chigocord from its GitHub releases, checks them and installs them for the next start."),
                             &mut settings.check_updates,
                             app.updater.is_some(),
                         );
@@ -653,9 +672,9 @@ fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
         });
     });
     ui.add_space(theme::space::XL);
-    section(ui, "ACCOUNTS");
+    section(ui, t!("ACCOUNTS"));
     ui.label(
-        RichText::new("Accounts logged in on this PC, to switch between them from your name at the bottom left. Only the one in use is connected.")
+        RichText::new(t!("Accounts logged in on this PC, to switch between them from your name at the bottom left. Only the one in use is connected."))
             .size(13.0)
             .color(theme::MUTED),
     );
@@ -676,10 +695,10 @@ fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
                     ui.label(RichText::new(&user.username).size(12.5).color(theme::MUTED));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Log Out").min_size(vec2(80.0, 30.0))).clicked() {
+                    if ui.add(egui::Button::new(t!("Log Out")).min_size(vec2(80.0, 30.0))).clicked() {
                         forget = Some(account.id);
                     }
-                    let button = egui::Button::new(RichText::new("Switch").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(80.0, 30.0));
+                    let button = egui::Button::new(RichText::new(t!("Switch")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(80.0, 30.0));
                     if ui.add(button).clicked() {
                         switch = Some(account.id);
                     }
@@ -689,9 +708,9 @@ fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
         ui.add_space(theme::space::S);
     }
     let full = others.len() + 1 >= crate::accounts::MOST;
-    let add = ui.add_enabled(!full, egui::Button::new("Add an Account").min_size(vec2(0.0, 34.0)));
+    let add = ui.add_enabled(!full, egui::Button::new(t!("Add an Account")).min_size(vec2(0.0, 34.0)));
     if full {
-        add.on_disabled_hover_text("Discord allows up to five accounts.");
+        add.on_disabled_hover_text(t!("Discord allows up to five accounts."));
     } else if add.clicked() {
         app.add_account();
     }
@@ -702,10 +721,10 @@ fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
         app.forget_account(id);
     }
     ui.add_space(theme::space::XL);
-    section(ui, "SESSION");
-    ui.label(RichText::new("Your token is kept in the Windows Credential Manager and only sent to Discord.").size(13.0).color(theme::MUTED));
+    section(ui, t!("SESSION"));
+    ui.label(RichText::new(t!("Your token is kept in the Windows Credential Manager and only sent to Discord.")).size(13.0).color(theme::MUTED));
     ui.add_space(theme::space::M);
-    let button = egui::Button::new(RichText::new(format!("Log Out of {}", me.display_name())).color(Color32::WHITE)).fill(theme::RED).min_size(vec2(96.0, 34.0));
+    let button = egui::Button::new(RichText::new(t!("Log Out of {name}", name = me.display_name())).color(Color32::WHITE)).fill(theme::RED).min_size(vec2(96.0, 34.0));
     if ui.add(button).clicked() {
         *log_out = true;
     }
@@ -721,11 +740,11 @@ fn voice(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
         None if app.demo => (Some(-28.0), None),
         None => (None, None),
     };
-    section(ui, "VOICE");
+    section(ui, t!("VOICE"));
     ui.columns(2, |columns| {
         device_choice(
             &mut columns[0],
-            "INPUT DEVICE",
+            t!("INPUT DEVICE"),
             "input-device",
             devices.as_ref().map(|d| d.inputs.as_slice()),
             devices.as_ref().and_then(|d| d.default_input.as_deref()),
@@ -733,7 +752,7 @@ fn voice(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
         );
         device_choice(
             &mut columns[1],
-            "OUTPUT DEVICE",
+            t!("OUTPUT DEVICE"),
             "output-device",
             devices.as_ref().map(|d| d.outputs.as_slice()),
             devices.as_ref().and_then(|d| d.default_output.as_deref()),
@@ -743,38 +762,38 @@ fn voice(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
     ui.add_space(theme::space::L);
     sensitivity(ui, &mut settings.input_sensitivity, level, problem);
     ui.add_space(theme::space::L);
-    section(ui, "VOICE PROCESSING");
+    section(ui, t!("VOICE PROCESSING"));
     row(
         ui,
-        "Noise suppression",
-        "Takes steady background noise (fans, air conditioning, hum) out of your microphone before it is sent.",
+        t!("Noise suppression"),
+        t!("Takes steady background noise (fans, air conditioning, hum) out of your microphone before it is sent."),
         &mut settings.noise_suppression,
         true,
     );
     row(
         ui,
-        "Automatic gain control",
-        "Evens out your microphone's level, so a quiet or loud microphone reaches others at a steady volume.",
+        t!("Automatic gain control"),
+        t!("Evens out your microphone's level, so a quiet or loud microphone reaches others at a steady volume."),
         &mut settings.auto_gain,
         true,
     );
-    section(ui, "SOUNDBOARD AND REACTIONS");
+    section(ui, t!("SOUNDBOARD AND REACTIONS"));
     row(
         ui,
-        "Play soundboard sounds",
-        "Hear the sounds others play from the soundboard in calls. Muting someone silences theirs too.",
+        t!("Play soundboard sounds"),
+        t!("Hear the sounds others play from the soundboard in calls. Muting someone silences theirs too."),
         &mut settings.soundboard_sounds,
         true,
     );
-    volume_slider(ui, "Soundboard Volume", &mut settings.soundboard_volume, true);
+    volume_slider(ui, t!("Soundboard Volume"), &mut settings.soundboard_volume, true);
     row(
         ui,
-        "Show voice reactions",
-        "Emoji reactions others send in calls float over their tiles. Yours always show.",
+        t!("Show voice reactions"),
+        t!("Emoji reactions others send in calls float over their tiles. Yours always show."),
         &mut settings.voice_reactions,
         true,
     );
-    section(ui, "SCREEN SHARING");
+    section(ui, t!("SCREEN SHARING"));
     encoder_choice(ui, &mut settings.stream_encoder);
 }
 
@@ -808,24 +827,24 @@ fn volume_slider(ui: &mut Ui, title: &str, value: &mut f32, enabled: bool) -> eg
 }
 
 fn notifications(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
-    section(ui, "CALLS");
+    section(ui, t!("CALLS"));
     row(
         ui,
-        "Ringtone",
-        "Plays a ringtone while someone calls you, and a soft ring back while you call someone, on the speakers chosen in Voice & Video.",
+        t!("Ringtone"),
+        t!("Plays a ringtone while someone calls you, and a soft ring back while you call someone, on the speakers chosen in Voice & Video."),
         &mut settings.call_sound,
         true,
     );
     row(
         ui,
-        "Show incoming calls over other windows",
-        "While Chigocord is not in front, an incoming call shows in the bottom-right corner of the screen without taking the focus, and its taskbar button flashes. Full-screen games and presentations are left alone.",
+        t!("Show incoming calls over other windows"),
+        t!("While Chigocord is not in front, an incoming call shows in the bottom-right corner of the screen without taking the focus, and its taskbar button flashes. Full-screen games and presentations are left alone."),
         &mut settings.call_window,
         true,
     );
-    let response = volume_slider(ui, "Ringtone Volume", &mut settings.call_volume, settings.call_sound);
+    let response = volume_slider(ui, t!("Ringtone Volume"), &mut settings.call_volume, settings.call_sound);
     let playing = app.ring_test.is_some();
-    let label = if playing { "Stop" } else { "Hear It" };
+    let label = if playing { t!("Stop") } else { t!("Hear It") };
     if ui.add_enabled(settings.call_sound && !app.demo, egui::Button::new(label).min_size(vec2(96.0, 32.0))).clicked() {
         app.ring_test = if playing { None } else { Some(ring_test(settings)) };
     }
@@ -837,24 +856,24 @@ fn notifications(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Set
 
 /// Settings > Overlay: turning it on, its key and corner, and what it shows.
 fn overlay(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
-    section(ui, "OVERLAY");
+    section(ui, t!("OVERLAY"));
     row(
         ui,
-        "Show the overlay",
-        "Shows your call and new messages over games, in a small see-through window that never takes the focus and lets clicks through. It shows over games in borderless or windowed mode; a game in exclusive full screen covers it.",
+        t!("Show the overlay"),
+        t!("Shows your call and new messages over games, in a small see-through window that never takes the focus and lets clicks through. It shows over games in borderless or windowed mode; a game in exclusive full screen covers it."),
         &mut settings.overlay,
         true,
     );
     let on = settings.overlay;
     row(
         ui,
-        "Only over full-screen programs",
-        "Leaves ordinary windows alone: the overlay shows over games and videos that fill the screen.",
+        t!("Only over full-screen programs"),
+        t!("Leaves ordinary windows alone: the overlay shows over games and videos that fill the screen."),
         &mut settings.overlay_full_screen_only,
         on,
     );
     overlay_key(app, ui, settings, on);
-    ui.label(RichText::new("Corner").size(15.5).color(if on { theme::BRIGHT } else { theme::FAINT }));
+    ui.label(RichText::new(t!("Corner")).size(15.5).color(if on { theme::BRIGHT } else { theme::FAINT }));
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -870,18 +889,18 @@ fn overlay(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings)
         }
     });
     ui.add_space(20.0);
-    section(ui, "WHAT IT SHOWS");
-    row(ui, "Your call", "Who is in your call, lit while they talk, with their mute and deafen state.", &mut settings.overlay_voice, on);
+    section(ui, t!("WHAT IT SHOWS"));
+    row(ui, t!("Your call"), t!("Who is in your call, lit while they talk, with their mute and deafen state."), &mut settings.overlay_voice, on);
     let voice = on && settings.overlay_voice;
-    row(ui, "Only people talking", "Lists people only while they talk.", &mut settings.overlay_voice_talking_only, voice);
+    row(ui, t!("Only people talking"), t!("Lists people only while they talk."), &mut settings.overlay_voice_talking_only, voice);
     row(
         ui,
-        "New messages",
-        "For a few seconds: messages in the channel open in Chigocord, your direct messages and messages that mention you. Muted channels and servers stay quiet.",
+        t!("New messages"),
+        t!("For a few seconds: messages in the channel open in Chigocord, your direct messages and messages that mention you. Muted channels and servers stay quiet."),
         &mut settings.overlay_messages,
         on,
     );
-    volume_slider(ui, "Background Opacity", &mut settings.overlay_opacity, on);
+    volume_slider(ui, t!("Background Opacity"), &mut settings.overlay_opacity, on);
 }
 
 /// The overlay's key: a click, then the keys to use. Escape leaves it as it was.
@@ -912,12 +931,12 @@ fn overlay_key(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Setti
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 200.0);
-            ui.label(RichText::new("Chat Key").size(15.5).color(color));
-            let help = "Press it in a game to read and answer the chat in the overlay; press it again or Escape to go back to the game.";
+            ui.label(RichText::new(t!("Chat Key")).size(15.5).color(color));
+            let help = t!("Press it in a game to read and answer the chat in the overlay; press it again or Escape to go back to the game.");
             ui.label(RichText::new(help).size(13.0).color(theme::MUTED));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if recording { "Press the keys…".to_owned() } else { settings.overlay_key.label() };
+            let label = if recording { t!("Press the keys…").to_owned() } else { settings.overlay_key.label() };
             let color = if recording { Color32::WHITE } else { theme::BRIGHT };
             let button = egui::Button::new(RichText::new(label).size(14.0).color(color))
                 .fill(if recording { theme::ACCENT } else { theme::SELECTED })
@@ -930,13 +949,13 @@ fn overlay_key(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Setti
     });
     refused &= recording;
     if refused {
-        ui.label(RichText::new("Use Ctrl or Alt with it, or a function key alone.").size(13.0).color(theme::YELLOW));
+        ui.label(RichText::new(t!("Use Ctrl or Alt with it, or a function key alone.")).size(13.0).color(theme::YELLOW));
     } else if app.overlay.key_taken && on && !recording {
-        ui.label(RichText::new("Another program already uses this key: choose another.").size(13.0).color(theme::YELLOW));
+        ui.label(RichText::new(t!("Another program already uses this key: choose another.")).size(13.0).color(theme::YELLOW));
     }
     ui.ctx().data_mut(|data| data.insert_temp(state_id, (recording, refused)));
     ui.add_space(8.0);
-    if ui.add_enabled(on, egui::Button::new("Open the Chat").min_size(vec2(120.0, 32.0))).clicked() {
+    if ui.add_enabled(on, egui::Button::new(t!("Open the Chat")).min_size(vec2(120.0, 32.0))).clicked() {
         crate::ui::overlay::open(app);
     }
     ui.add_space(20.0);
@@ -952,8 +971,8 @@ fn windows(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings)
     // Read from the registry when the page opens; it is the truth, not settings.json.
     let mut autostart_on = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(autostart_id(), autostart::enabled));
     let has_tray = app.tray.is_some() || app.demo;
-    section(ui, "SYSTEM STARTUP");
-    if row(ui, "Open Chigocord when Windows starts", "Signs in and connects as soon as you log in to Windows.", &mut autostart_on, !app.demo) {
+    section(ui, t!("SYSTEM STARTUP"));
+    if row(ui, t!("Open Chigocord when Windows starts"), t!("Signs in and connects as soon as you log in to Windows."), &mut autostart_on, !app.demo) {
         match autostart::set(autostart_on) {
             Ok(()) => {
                 ctx.data_mut(|data| data.insert_temp(autostart_id(), autostart_on));
@@ -965,16 +984,16 @@ fn windows(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings)
     }
     row(
         ui,
-        "Start minimized",
-        "When Windows opens Chigocord, it waits in the notification area instead of showing its window.",
+        t!("Start minimized"),
+        t!("When Windows opens Chigocord, it waits in the notification area instead of showing its window."),
         &mut settings.start_minimized,
         autostart_on && has_tray,
     );
-    section(ui, "SYSTEM TRAY");
+    section(ui, t!("SYSTEM TRAY"));
     let tray_help = if has_tray {
-        "Closing the window keeps Chigocord running in the notification area. Quit from its icon there."
+        t!("Closing the window keeps Chigocord running in the notification area. Quit from its icon there.")
     } else {
-        "The notification-area icon could not be created, so closing the window quits."
+        t!("The notification-area icon could not be created, so closing the window quits.")
     };
-    row(ui, "Minimize to tray", tray_help, &mut settings.close_to_tray, has_tray);
+    row(ui, t!("Minimize to tray"), tray_help, &mut settings.close_to_tray, has_tray);
 }

@@ -208,8 +208,12 @@ fn pick(input: bool, id: Option<&str>) -> (Option<cpal::Device>, Option<String>)
     match found {
         Some(device) => (Some(device), None),
         None => {
-            let what = if input { "microphone" } else { "speakers" };
-            (fallback(), Some(format!("The {what} chosen in Settings is not connected; using Windows' default.")))
+            let note = if input {
+                t!("The microphone chosen in Settings is not connected; using Windows' default.")
+            } else {
+                t!("The speakers chosen in Settings are not connected; using Windows' default.")
+            };
+            (fallback(), Some(note.to_owned()))
         }
     }
 }
@@ -602,7 +606,7 @@ impl Downmix {
 /// Opens a microphone and hands each block it captures to `on_mono` as one channel (`Downmix`),
 /// with the device's sample rate.
 fn input_stream(device: &cpal::Device, mut on_mono: impl FnMut(&[f32], u32) + Send + 'static) -> Result<cpal::Stream, String> {
-    let supported = device.default_input_config().map_err(|e| format!("Microphone: {e}"))?;
+    let supported = device.default_input_config().map_err(|e| t!("Microphone: {error}", error = e))?;
     let format = supported.sample_format();
     let config = supported.config();
     let channels = config.channels as usize;
@@ -643,10 +647,10 @@ fn input_stream(device: &cpal::Device, mut on_mono: impl FnMut(&[f32], u32) + Se
             error,
             None,
         ),
-        other => return Err(format!("Microphone format {other:?} is not supported.")),
+        other => return Err(t!("Microphone format {format} is not supported.", format = format!("{other:?}"))),
     }
-    .map_err(|e| format!("Microphone: {e}"))?;
-    stream.play().map_err(|e| format!("Microphone: {e}"))?;
+    .map_err(|e| t!("Microphone: {error}", error = e))?;
+    stream.play().map_err(|e| t!("Microphone: {error}", error = e))?;
     Ok(stream)
 }
 
@@ -804,10 +808,10 @@ pub fn open(mic: Arc<MicQueue>, speaker: Arc<Buffer>, controls: Arc<Controls>, s
             let (input_id, output_id) = controls.devices();
             let (input_device, input_note) = pick(true, input_id.as_deref());
             let (output_device, output_note) = pick(false, output_id.as_deref());
-            let input = input_device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
+            let input = input_device.ok_or_else(|| t!("No microphone found.").to_owned()).and_then(|device| {
                 capture(&device, mic, controls.clone(), signals.clone())
             });
-            let output = output_device.ok_or_else(|| "No speakers found.".to_owned()).and_then(|device| {
+            let output = output_device.ok_or_else(|| t!("No speakers found.").to_owned()).and_then(|device| {
                 playback(&device, speaker, controls)
             });
             for note in [input_note, output_note].into_iter().flatten() {
@@ -915,7 +919,7 @@ impl Meter {
                 .name("mic-meter".into())
                 .spawn(move || {
                     let (device, note) = pick(true, input.as_deref());
-                    let stream = device.ok_or_else(|| "No microphone found.".to_owned()).and_then(|device| {
+                    let stream = device.ok_or_else(|| t!("No microphone found.").to_owned()).and_then(|device| {
                         let mut voice = Voice::default();
                         input_stream(&device, move |mono, rate| {
                             let (samples, _) = voice.process(mono, rate, suppressing.load(Ordering::Relaxed), 0.0);
@@ -955,7 +959,7 @@ impl Meter {
 }
 
 fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>) -> Result<cpal::Stream, String> {
-    let supported = device.default_output_config().map_err(|e| format!("Speakers: {e}"))?;
+    let supported = device.default_output_config().map_err(|e| t!("Speakers: {error}", error = e))?;
     let format = supported.sample_format();
     let config = supported.config();
     let channels = config.channels as usize;
@@ -1041,10 +1045,10 @@ fn playback(device: &cpal::Device, speaker: Arc<Buffer>, controls: Arc<Controls>
             error,
             None,
         ),
-        other => return Err(format!("Speaker format {other:?} is not supported.")),
+        other => return Err(t!("Speaker format {format} is not supported.", format = format!("{other:?}"))),
     }
-    .map_err(|e| format!("Speakers: {e}"))?;
-    stream.play().map_err(|e| format!("Speakers: {e}"))?;
+    .map_err(|e| t!("Speakers: {error}", error = e))?;
+    stream.play().map_err(|e| t!("Speakers: {error}", error = e))?;
     Ok(stream)
 }
 

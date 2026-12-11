@@ -14,6 +14,9 @@ All notable changes to Chigocord are listed here. The format follows
   the chat in it to read and answer without leaving the game. It shows over games in
   borderless or windowed mode. Screen sharing and recordings leave it out, so the messages in
   it stay private.
+- Chigocord in Spanish, Brazilian Portuguese, French, German, Italian, Polish, Russian and
+  Turkish. It follows the language Windows is in, or the one chosen in Settings > Appearance,
+  and switches without restarting. Dates and "5 minutes ago" times follow the language too.
 
 ### Fixed
 

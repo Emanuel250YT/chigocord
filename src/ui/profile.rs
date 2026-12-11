@@ -136,29 +136,29 @@ pub fn interact(response: &Response, user: &User, guild: Option<Id>, me: Option<
 /// The menu of a person.
 pub fn items(ui: &mut Ui, user: &User, guild: Option<Id>, me: Option<Id>, anchor: Rect) {
     crate::ui::menus::look(ui);
-    if ui.button("Profile").clicked() {
+    if ui.button(t!("Profile")).clicked() {
         request(ui.ctx(), Action::Profile { user: user.clone(), guild, anchor });
     }
-    if ui.button("Mention").clicked() {
+    if ui.button(t!("Mention")).clicked() {
         request(ui.ctx(), Action::Mention(user.id));
     }
-    if Some(user.id) != me && ui.button("Message").clicked() {
+    if Some(user.id) != me && ui.button(t!("Message")).clicked() {
         request(ui.ctx(), Action::Message(user.id));
     }
-    if Some(user.id) != me && !user.bot && ui.button("Call").clicked() {
+    if Some(user.id) != me && !user.bot && ui.button(t!("Call")).clicked() {
         request(ui.ctx(), Action::Call(user.id));
     }
-    if ui.button("View Full Profile").clicked() {
+    if ui.button(t!("View Full Profile")).clicked() {
         request(ui.ctx(), Action::FullProfile { user: user.clone(), guild });
     }
     let facts = facts(ui.ctx());
     if facts.in_call.contains(&user.id) {
         ui.separator();
         let mut muted = facts.muted.contains(&user.id.0);
-        if ui.checkbox(&mut muted, "Mute").changed() {
+        if ui.checkbox(&mut muted, t!("Mute User")).changed() {
             request(ui.ctx(), Action::Mute { user: user.id, muted });
         }
-        ui.label(RichText::new("User Volume").size(13.0).color(theme::MUTED));
+        ui.label(RichText::new(t!("User Volume")).size(13.0).color(theme::MUTED));
         let mut percent = facts.volumes.get(&user.id.0).copied().unwrap_or(1.0) * 100.0;
         let slider = egui::Slider::new(&mut percent, 0.0..=crate::audio::MOST_VOLUME * 100.0).suffix("%").fixed_decimals(0);
         if ui.add(slider).changed() {
@@ -170,30 +170,30 @@ pub fn items(ui: &mut Ui, user: &User, guild: Option<Id>, me: Option<Id>, anchor
         let name = user.display_name().to_owned();
         match facts.relationships.get(&user.id).copied() {
             Some(relationship_kind::FRIEND) => {
-                if ui.button(RichText::new("Remove Friend").color(theme::RED)).clicked() {
+                if ui.button(RichText::new(t!("Remove Friend")).color(theme::RED)).clicked() {
                     request(ui.ctx(), Action::AskRemoveFriend { user: user.id, name });
                 }
             }
             Some(relationship_kind::INCOMING) => {
-                if ui.button("Accept Friend Request").clicked() {
+                if ui.button(t!("Accept Friend Request")).clicked() {
                     request(ui.ctx(), Action::Befriend(user.id));
                 }
-                if ui.button("Ignore Friend Request").clicked() {
+                if ui.button(t!("Ignore Friend Request")).clicked() {
                     request(ui.ctx(), Action::Unfriend(user.id));
                 }
             }
             Some(relationship_kind::OUTGOING) => {
-                if ui.button("Cancel Friend Request").clicked() {
+                if ui.button(t!("Cancel Friend Request")).clicked() {
                     request(ui.ctx(), Action::Unfriend(user.id));
                 }
             }
             Some(relationship_kind::BLOCKED) => {
-                if ui.button("Unblock").clicked() {
+                if ui.button(t!("Unblock")).clicked() {
                     request(ui.ctx(), Action::Unfriend(user.id));
                 }
             }
             _ => {
-                if ui.button("Add Friend").clicked() {
+                if ui.button(t!("Add Friend")).clicked() {
                     request(ui.ctx(), Action::Befriend(user.id));
                 }
             }
@@ -202,21 +202,21 @@ pub fn items(ui: &mut Ui, user: &User, guild: Option<Id>, me: Option<Id>, anchor
     if let Some((channel, members)) = &facts.own_group
         && members.contains(&user.id)
         && Some(user.id) != me
-        && ui.button("Remove From Group").clicked()
+        && ui.button(t!("Remove From Group")).clicked()
     {
         request(ui.ctx(), Action::AskRemoveFromGroup { channel: *channel, user: user.id, name: user.display_name().to_owned() });
     }
     if Some(user.id) != me
         && facts.relationships.get(&user.id) != Some(&relationship_kind::BLOCKED)
-        && ui.button(RichText::new("Block").color(theme::RED)).clicked()
+        && ui.button(RichText::new(t!("Block")).color(theme::RED)).clicked()
     {
         request(ui.ctx(), Action::AskBlock { user: user.id, name: user.display_name().to_owned() });
     }
     ui.separator();
-    if ui.button("Copy Username").clicked() {
+    if ui.button(t!("Copy Username")).clicked() {
         ui.ctx().copy_text(user.username.clone());
     }
-    if ui.button("Copy User ID").clicked() {
+    if ui.button(t!("Copy User ID")).clicked() {
         ui.ctx().copy_text(user.id.to_string());
     }
 }
@@ -341,12 +341,12 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.add(egui::Label::new(RichText::new(&name).font(theme::bold(20.0)).color(theme::BRIGHT)).truncate());
                         if user.bot {
-                            ui.label(RichText::new(" APP ").font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
+                            ui.label(RichText::new(t!(" APP ")).font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
                         }
                     });
                     let pronouns = details.as_deref().and_then(UserProfile::pronouns);
                     let handle = match pronouns {
-                        Some(pronouns) => format!("{} · {pronouns}", user.username),
+                        Some(pronouns) => t!("{username} · {pronouns}", username = user.username, pronouns = pronouns),
                         None => user.username.clone(),
                     };
                     ui.label(RichText::new(handle).size(14.0).color(theme::TEXT));
@@ -356,16 +356,16 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                     }
                     if let Some(bio) = details.as_deref().and_then(UserProfile::bio) {
                         ui.add_space(10.0);
-                        section(ui, "ABOUT ME");
+                        section(ui, t!("ABOUT ME"));
                         let bio: String = bio.lines().take(8).collect::<Vec<_>>().join("\n");
                         ui.label(RichText::new(bio).size(13.5).color(theme::TEXT));
                     }
                     ui.add_space(10.0);
-                    section(ui, "MEMBER SINCE");
+                    section(ui, t!("MEMBER SINCE"));
                     ui.label(RichText::new(member_since(user.id, in_guild.then_some(details.as_deref()).flatten())).size(13.5).color(theme::TEXT));
                     if !roles.is_empty() {
                         ui.add_space(10.0);
-                        section(ui, "ROLES");
+                        section(ui, t!("ROLES"));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                             for (role, color) in &roles {
@@ -378,22 +378,22 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let room = ui.available_width() - if user.bot { 0.0 } else { 42.0 } - 42.0;
-                            let button = egui::Button::new(RichText::new("Message").size(14.0).color(Color32::WHITE))
+                            let button = egui::Button::new(RichText::new(t!("Message")).size(14.0).color(Color32::WHITE))
                                 .fill(theme::ACCENT)
                                 .min_size(vec2(room, 34.0));
                             if ui.add(button).clicked() {
                                 action = Some(Action::Message(user.id));
                             }
-                            if !user.bot && icon_button(ui, theme::glyph::PHONE, "Call").clicked() {
+                            if !user.bot && icon_button(ui, theme::glyph::PHONE, t!("Call")).clicked() {
                                 action = Some(Action::Call(user.id));
                             }
-                            let more = icon_button(ui, theme::glyph::MORE, "More");
+                            let more = icon_button(ui, theme::glyph::MORE, t!("More"));
                             let anchor = more.rect;
                             egui::Popup::menu(&more).show(|ui| items(ui, user, card.guild, me, anchor));
                         });
                         ui.add_space(6.0);
                     }
-                    let link = ui.add(egui::Label::new(RichText::new("View Full Profile").size(13.0).color(theme::MUTED)).sense(Sense::click()));
+                    let link = ui.add(egui::Label::new(RichText::new(t!("View Full Profile")).size(13.0).color(theme::MUTED)).sense(Sense::click()));
                     if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         action = Some(Action::FullProfile { user: user.clone(), guild: card.guild });
                     }
@@ -433,7 +433,7 @@ fn header(ui: &mut Ui, user: &User, details: Option<&UserProfile>, role_color: O
     egui::Image::from_uri(user.avatar_url(256)).corner_radius(face.width() / 2.0).show_loading_spinner(false).paint_at(ui, face);
     let response = ui
         .interact(face, egui::Id::unique(("profile-face", user.id, width as u32)), Sense::click())
-        .on_hover_text("View picture")
+        .on_hover_text(t!("View picture"))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if status != crate::discord::model::Status::Offline {
         let radius = face.width() * 0.11;
@@ -458,14 +458,14 @@ fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
 
 /// When the person joined Discord, and the server when the profile says so.
 fn member_since(user: Id, server: Option<&UserProfile>) -> String {
-    let discord = chrono::DateTime::from_timestamp_millis(user.timestamp_ms() as i64).map(|d| d.format("%b %-d, %Y").to_string()).unwrap_or_default();
+    let discord = chrono::DateTime::from_timestamp_millis(user.timestamp_ms() as i64).map(|d| crate::i18n::date(&d)).unwrap_or_default();
     let joined = server
         .and_then(|p| p.guild_member.as_ref())
         .and_then(|m| m.joined_at.as_deref())
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|d| d.format("%b %-d, %Y").to_string());
+        .map(|d| crate::i18n::date(&d));
     match joined {
-        Some(joined) => format!("Discord: {discord}   ·   This server: {joined}"),
+        Some(joined) => t!("Discord: {discord}   ·   This server: {joined}", discord = discord, joined = joined),
         None => discord,
     }
 }
@@ -521,7 +521,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                     ui.label(RichText::new(user.display_name()).font(theme::bold(22.0)).color(theme::BRIGHT));
                     let pronouns = details.as_deref().and_then(UserProfile::pronouns);
                     let handle = match pronouns {
-                        Some(pronouns) => format!("{} · {pronouns}", user.username),
+                        Some(pronouns) => t!("{username} · {pronouns}", username = user.username, pronouns = pronouns),
                         None => user.username.clone(),
                     };
                     ui.label(RichText::new(handle).size(14.0).color(theme::TEXT));
@@ -532,17 +532,17 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                 if Some(user.id) != me {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let more = icon_button(ui, theme::glyph::MORE, "More");
+                        let more = icon_button(ui, theme::glyph::MORE, t!("More"));
                         let anchor = more.rect;
                         egui::Popup::menu(&more).show(|ui| items(ui, &user, open.guild, me, anchor));
-                        if !user.bot && icon_button(ui, theme::glyph::PHONE, "Call").clicked() {
+                        if !user.bot && icon_button(ui, theme::glyph::PHONE, t!("Call")).clicked() {
                             action = Some(Action::Call(user.id));
                         }
                         let friend_button = match relationship {
                             Some(relationship_kind::FRIEND) | Some(relationship_kind::BLOCKED) => None,
-                            Some(relationship_kind::OUTGOING) => Some(("Friend Request Sent", false)),
-                            Some(relationship_kind::INCOMING) => Some(("Accept Friend Request", true)),
-                            _ if !user.bot => Some(("Add Friend", true)),
+                            Some(relationship_kind::OUTGOING) => Some((t!("Friend Request Sent"), false)),
+                            Some(relationship_kind::INCOMING) => Some((t!("Accept Friend Request"), true)),
+                            _ if !user.bot => Some((t!("Add Friend"), true)),
                             _ => None,
                         };
                         if let Some((label, enabled)) = friend_button {
@@ -551,7 +551,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                                 action = Some(Action::Befriend(user.id));
                             }
                         }
-                        let message = egui::Button::new(RichText::new("Message").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(0.0, 34.0));
+                        let message = egui::Button::new(RichText::new(t!("Message")).color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(0.0, 34.0));
                         if ui.add(message).clicked() {
                             action = Some(Action::Message(user.id));
                         }
@@ -562,9 +562,9 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 20.0;
                 let tabs = [
-                    (Tab::About, "About Me".to_owned()),
-                    (Tab::Servers, format!("Mutual Servers ({})", mutual_guilds.len())),
-                    (Tab::Friends, format!("Mutual Friends ({})", mutual_friends.len())),
+                    (Tab::About, t!("About Me").to_owned()),
+                    (Tab::Servers, t!("Mutual Servers ({count})", count = mutual_guilds.len())),
+                    (Tab::Friends, t!("Mutual Friends ({count})", count = mutual_friends.len())),
                 ];
                 for (tab, label) in tabs {
                     if Some(user.id) == me && tab != Tab::About {
@@ -589,20 +589,20 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
             egui::ScrollArea::vertical().min_scrolled_height(220.0).max_height(260.0).auto_shrink([false, false]).show(ui, |ui| match open.tab {
                 Tab::About => {
                     if loading {
-                        ui.label(RichText::new("Loading the profile…").color(theme::MUTED));
+                        ui.label(RichText::new(t!("Loading the profile…")).color(theme::MUTED));
                     }
                     if let Some(bio) = details.as_deref().and_then(UserProfile::bio) {
-                        section(ui, "ABOUT ME");
+                        section(ui, t!("ABOUT ME"));
                         ui.label(RichText::new(bio).size(14.0).color(theme::TEXT));
                         ui.add_space(12.0);
                     }
-                    section(ui, "MEMBER SINCE");
+                    section(ui, t!("MEMBER SINCE"));
                     let server = open.guild.is_some().then_some(details.as_deref()).flatten();
                     ui.label(RichText::new(member_since(user.id, server)).size(14.0).color(theme::TEXT));
                     let accounts = details.as_deref().map(|d| d.connected_accounts.as_slice()).unwrap_or_default();
                     if !accounts.is_empty() {
                         ui.add_space(12.0);
-                        section(ui, "CONNECTIONS");
+                        section(ui, t!("CONNECTIONS"));
                         for account in accounts {
                             let mark = if account.verified { "  ✔" } else { "" };
                             ui.label(RichText::new(format!("{}: {}{mark}", connection_name(&account.kind), account.name)).size(14.0).color(theme::TEXT));
@@ -611,7 +611,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                 }
                 Tab::Servers => {
                     if mutual_guilds.is_empty() {
-                        ui.label(RichText::new(if loading { "Loading…" } else { "No servers in common." }).color(theme::MUTED));
+                        ui.label(RichText::new(if loading { t!("Loading…") } else { t!("No servers in common.") }).color(theme::MUTED));
                     }
                     for (id, name, icon, nick) in &mutual_guilds {
                         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
@@ -626,7 +626,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                             }
                         }
                         let label = match nick {
-                            Some(nick) => format!("{name}  ·  {nick}"),
+                            Some(nick) => t!("{name}  ·  {nick}", name = name, nick = nick),
                             None => name.clone(),
                         };
                         paint_text(ui, pos2(face.right() + 12.0, rect.center().y), &label, FontId::proportional(15.0), theme::BRIGHT, rect.width() - 70.0);
@@ -637,7 +637,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                 }
                 Tab::Friends => {
                     if mutual_friends.is_empty() {
-                        ui.label(RichText::new(if loading { "Loading…" } else { "No friends in common." }).color(theme::MUTED));
+                        ui.label(RichText::new(if loading { t!("Loading…") } else { t!("No friends in common.") }).color(theme::MUTED));
                     }
                     for friend in &mutual_friends {
                         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
@@ -690,7 +690,7 @@ fn connection_name(kind: &str) -> String {
         "instagram" => "Instagram".into(),
         "epicgames" => "Epic Games".into(),
         "roblox" => "Roblox".into(),
-        "domain" => "Domain".into(),
+        "domain" => t!("Domain").into(),
         other => {
             let mut chars = other.chars();
             chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()

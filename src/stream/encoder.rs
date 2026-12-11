@@ -28,11 +28,11 @@ impl Choice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Choice::Automatic => "Automatic",
+            Choice::Automatic => t!("Automatic"),
             Choice::Nvidia => "NVIDIA NVENC",
             Choice::Amd => "AMD AMF",
             Choice::Intel => "Intel Quick Sync",
-            Choice::Software => "Software (CPU)",
+            Choice::Software => t!("Software (CPU)"),
         }
     }
 

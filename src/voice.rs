@@ -198,7 +198,7 @@ impl Link {
                 self.gateway_session = Some(session_id);
                 if new_session && self.want.is_some() {
                     // Voice belongs to the old gateway session, which Discord has dropped.
-                    self.end(Some("The connection to Discord was reset.".into()));
+                    self.end(Some(t!("The connection to Discord was reset.").into()));
                 }
             }
             Update::State(state) => self.own_state(*state),
@@ -235,7 +235,7 @@ impl Link {
         if Some(&state.session_id) != self.gateway_session.as_ref() {
             if state.channel_id.is_some() {
                 // Discord allows one voice connection per account; another device took it.
-                self.end(Some("You joined voice on another device.".into()));
+                self.end(Some(t!("You joined voice on another device.").into()));
             }
             return;
         }
@@ -244,7 +244,7 @@ impl Link {
             return;
         }
         match state.channel_id {
-            None => self.end(Some("Disconnected from voice.".into())),
+            None => self.end(Some(t!("Disconnected from voice.").into())),
             Some(now) => {
                 self.confirmed = true;
                 if now != channel {
@@ -416,7 +416,7 @@ async fn run(
 fn connect(driver: &mut Driver, target: &Target, events: &UnboundedSender<VoiceEvent>) {
     let id = |id: Id| NonZeroU64::new(id.0);
     let (Some(channel), Some(server), Some(me)) = (id(target.channel), id(target.guild.unwrap_or(target.channel)), id(target.me)) else {
-        let _ = events.send(VoiceEvent::State(CallState::Failed("Invalid call ids.".into())));
+        let _ = events.send(VoiceEvent::State(CallState::Failed(t!("Invalid call ids.").into())));
         return;
     };
     let info = ConnectionInfo {
@@ -436,7 +436,7 @@ fn connect(driver: &mut Driver, target: &Target, events: &UnboundedSender<VoiceE
             Ok(()) => CallState::Connected,
             Err(error) => {
                 crate::cache::debug_log(&format!("voice connect failed: {error:?}"));
-                CallState::Failed(format!("Could not connect to voice: {error}"))
+                CallState::Failed(t!("Could not connect to voice: {error}", error = error))
             }
         };
         let _ = events.send(VoiceEvent::State(state));
@@ -551,7 +551,7 @@ impl EventHandler for InputFailed {
             for (state, _) in tracks.iter() {
                 crate::cache::debug_log(&format!("microphone track failed: {:?}", state.playing));
             }
-            let _ = self.0.send(VoiceEvent::Notice("Your microphone stopped sending in this call. Leave and join again.".into()));
+            let _ = self.0.send(VoiceEvent::Notice(t!("Your microphone stopped sending in this call. Leave and join again.").into()));
         }
         None
     }
@@ -579,7 +579,7 @@ impl EventHandler for Handler {
             EventContext::DriverDisconnect(data) => {
                 if let Some(reason) = data.reason {
                     crate::cache::debug_log(&format!("voice disconnected: {:?} {reason:?}", data.kind));
-                    let _ = receiver.events.send(VoiceEvent::State(CallState::Failed(format!("Voice connection lost ({reason:?}).").replace('_', " "))));
+                    let _ = receiver.events.send(VoiceEvent::State(CallState::Failed(t!("Voice connection lost ({reason}).", reason = format!("{reason:?}").replace('_', " ")))));
                 }
             }
             _ => {}

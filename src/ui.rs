@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Local, TimeZone};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Key, KeyboardShortcut, Margin, Modifiers, Pos2, Rect, RichText,
@@ -231,9 +231,9 @@ fn time_label(id: Id) -> String {
     let today = Local::now().date_naive();
     let day = time.date_naive();
     if day == today {
-        format!("Today at {}", time.format("%H:%M"))
+        t!("Today at {time}", time = time.format("%H:%M"))
     } else if today.pred_opt() == Some(day) {
-        format!("Yesterday at {}", time.format("%H:%M"))
+        t!("Yesterday at {time}", time = time.format("%H:%M"))
     } else {
         time.format("%d/%m/%Y %H:%M").to_string()
     }
@@ -365,7 +365,7 @@ fn rail_button(ui: &mut Ui, icon: RailIcon, selected: bool, unread: bool, mentio
 /// A green download mark under the logo once an update is installed, as Discord shows one.
 fn update_button(ui: &mut Ui, version: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(72.0, 48.0), Sense::click());
-    let response = response.on_hover_text(format!("Chigocord {version} is installed. Restart to use it.")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = response.on_hover_text(t!("Chigocord {version} is installed. Restart to use it.", version = version)).on_hover_cursor(egui::CursorIcon::PointingHand);
     let circle = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
     let fill = if response.hovered() { theme::GREEN } else { theme::SIDEBAR };
     ui.painter().rect_filled(circle, if response.hovered() { 16.0 } else { 24.0 }, fill);
@@ -382,7 +382,7 @@ fn rail(app: &mut App, ui: &mut Ui) {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(8.0);
             let home = matches!(app.view, View::Home { .. });
-            if rail_button(ui, RailIcon::Logo, home, false, app.store.dm_mentions(), "Direct Messages").clicked() {
+            if rail_button(ui, RailIcon::Logo, home, false, app.store.dm_mentions(), t!("Direct Messages")).clicked() {
                 actions.push(RailAction::Open(None));
             }
             if let Some(version) = app.update_ready() {
@@ -482,7 +482,7 @@ fn folder_title(folder: &Folder, store: &Store) -> String {
         return folder.name.clone();
     }
     let names: Vec<&str> = folder.guilds.iter().filter_map(|g| store.guild(*g)).map(|g| g.name.as_str()).take(3).collect();
-    if names.is_empty() { "Folder".to_owned() } else { names.join(", ") }
+    if names.is_empty() { t!("Folder").to_owned() } else { names.join(", ") }
 }
 
 fn guild_icon(guild: &Guild) -> RailIcon<'_> {
@@ -512,13 +512,13 @@ fn guild_item(
     drop_target(ui, &response, Spot::Guild(guild.id), actions);
     response.context_menu(|ui| {
         menus::look(ui);
-        if in_folder.is_none() && ui.button("New folder").clicked() {
+        if in_folder.is_none() && ui.button(t!("New folder")).clicked() {
             actions.push(RailAction::NewFolder(guild.id));
             ui.close();
         }
         let others: Vec<&(u64, String)> = folders.iter().filter(|(id, _)| Some(*id) != in_folder).collect();
         if !others.is_empty() {
-            ui.menu_button("Move to folder", |ui| {
+            ui.menu_button(t!("Move to folder"), |ui| {
                 menus::look(ui);
                 for (id, name) in others {
                     if ui.button(name).clicked() {
@@ -528,24 +528,24 @@ fn guild_item(
                 }
             });
         }
-        if in_folder.is_some() && ui.button("Remove from folder").clicked() {
+        if in_folder.is_some() && ui.button(t!("Remove from folder")).clicked() {
             actions.push(RailAction::RemoveFromFolder(guild.id));
             ui.close();
         }
         ui.separator();
-        let label = if guild.muted { "Unmute Server" } else { "Mute Server" };
+        let label = if guild.muted { t!("Unmute Server") } else { t!("Mute Server") };
         if ui.button(label).clicked() {
             actions.push(RailAction::Mute(guild.id, !guild.muted));
             ui.close();
         }
         ui.separator();
-        if ui.button("Copy Server ID").clicked() {
+        if ui.button(t!("Copy Server ID")).clicked() {
             ui.ctx().copy_text(guild.id.to_string());
         }
         // The owner can't leave without handing the server over, as in Discord.
         let owner = guild.owner_id.is_some() && guild.owner_id == store.me_id();
-        let leave = ui.add_enabled(!owner, egui::Button::new(RichText::new("Leave Server").color(theme::RED)));
-        if leave.on_disabled_hover_text("You own this server.").clicked() {
+        let leave = ui.add_enabled(!owner, egui::Button::new(RichText::new(t!("Leave Server")).color(theme::RED)));
+        if leave.on_disabled_hover_text(t!("You own this server.")).clicked() {
             actions.push(RailAction::Leave(guild.id, guild.name.clone()));
             ui.close();
         }
@@ -577,13 +577,13 @@ fn folder_item(ui: &mut Ui, store: &Store, view: &View, folder: &Folder, folders
     drop_target(ui, &response, Spot::Folder(folder.id), actions);
     response.context_menu(|ui| {
         menus::look(ui);
-        if ui.button("Rename folder").clicked() {
+        if ui.button(t!("Rename folder")).clicked() {
             actions.push(RailAction::Rename(folder.id));
             ui.close();
         }
-        ui.menu_button("Color", |ui| {
+        ui.menu_button(t!("Color"), |ui| {
             menus::look(ui);
-            for (value, name) in crate::folders::COLORS {
+            for (value, name) in crate::folders::COLORS.into_iter().zip(crate::folders::color_names()) {
                 let swatch = RichText::new("⬤ ").color(theme::role_color(value).unwrap_or(theme::ACCENT));
                 let mut job = LayoutJob::default();
                 swatch.append_to(&mut job, ui.style(), egui::FontSelection::Default, Align::Center);
@@ -594,7 +594,7 @@ fn folder_item(ui: &mut Ui, store: &Store, view: &View, folder: &Folder, folders
                 }
             }
         });
-        if ui.button("Remove folder (keep servers)").clicked() {
+        if ui.button(t!("Remove folder (keep servers)")).clicked() {
             actions.push(RailAction::Ungroup(folder.id));
             ui.close();
         }
@@ -688,17 +688,17 @@ fn rename_folder_dialog(app: &mut App, ui: &Ui) {
     let mut done = None;
     let modal = egui::Modal::new(egui::Id::unique("rename-folder")).frame(theme::dialog()).show(ui.ctx(), |ui| {
         ui.set_width(300.0);
-        ui.label(RichText::new("Folder name").font(theme::bold(16.0)).color(theme::BRIGHT));
+        ui.label(RichText::new(t!("Folder name")).font(theme::bold(16.0)).color(theme::BRIGHT));
         ui.add_space(8.0);
-        let edit = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Name this folder").desired_width(f32::INFINITY));
+        let edit = ui.add(egui::TextEdit::singleline(&mut name).hint_text(t!("Name this folder")).desired_width(f32::INFINITY));
         edit.request_focus();
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() || enter {
+            if ui.button(t!("Save")).clicked() || enter {
                 done = Some(true);
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(t!("Cancel")).clicked() {
                 done = Some(false);
             }
         });
@@ -739,7 +739,7 @@ fn sidebar(app: &mut App, ui: &mut Ui) {
 
     let title = match app.view.guild().and_then(|g| app.store.guild(g)) {
         Some(guild) => guild.name.clone(),
-        None => "Direct Messages".to_owned(),
+        None => t!("Direct Messages").to_owned(),
     };
     egui::Panel::top("sidebar-header")
         .exact_size(48.0)
@@ -848,10 +848,10 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
                 let response = if readable {
                     response
                 } else if voice {
-                    let tip = if in_call == Some(*id) { "Connected" } else { "Join voice" };
+                    let tip = if in_call == Some(*id) { t!("Connected") } else { t!("Join voice") };
                     response.on_hover_text(tip)
                 } else {
-                    response.on_hover_text("Forums are not supported yet")
+                    response.on_hover_text(t!("Forums are not supported yet"))
                 };
                 let muted = app.store.muted_channels.contains(id);
                 channel_menu(&response, Some(guild_id), channel, unread, muted, &mut mark_read, &mut mute);
@@ -871,7 +871,7 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
     }
     if guild.tree.is_empty() {
         ui.add_space(16.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new("No channels you can see").color(theme::MUTED)));
+        ui.vertical_centered(|ui| ui.label(RichText::new(t!("No channels you can see")).color(theme::MUTED)));
     }
     if let Some(id) = toggle
         && !app.collapsed.remove(&id) {
@@ -895,15 +895,15 @@ fn guild_channels(app: &mut App, ui: &mut Ui, guild_id: Id) {
 fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel, unread: bool, muted: bool, mark_read: &mut Option<Id>, mute: &mut Option<(Id, bool)>) {
     response.context_menu(|ui| {
         menus::look(ui);
-        if ui.add_enabled(unread, egui::Button::new("Mark As Read")).clicked() {
+        if ui.add_enabled(unread, egui::Button::new(t!("Mark As Read"))).clicked() {
             *mark_read = Some(channel.id);
         }
         if channel.is_text() || guild.is_none() {
             let label = match (muted, guild) {
-                (true, Some(_)) => "Unmute Channel",
-                (false, Some(_)) => "Mute Channel",
-                (true, None) => "Unmute Conversation",
-                (false, None) => "Mute Conversation",
+                (true, Some(_)) => t!("Unmute Channel"),
+                (false, Some(_)) => t!("Mute Channel"),
+                (true, None) => t!("Unmute Conversation"),
+                (false, None) => t!("Mute Conversation"),
             };
             if ui.button(label).clicked() {
                 *mute = Some((channel.id, !muted));
@@ -911,10 +911,10 @@ fn channel_menu(response: &egui::Response, guild: Option<Id>, channel: &Channel,
         }
         ui.separator();
         let place = guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into());
-        if ui.button("Copy Channel Link").clicked() {
+        if ui.button(t!("Copy Channel Link")).clicked() {
             ui.ctx().copy_text(format!("https://discord.com/channels/{place}/{}", channel.id));
         }
-        if ui.button("Copy Channel ID").clicked() {
+        if ui.button(t!("Copy Channel ID")).clicked() {
             ui.ctx().copy_text(channel.id.to_string());
         }
     });
@@ -925,7 +925,7 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        ui.label(RichText::new("DIRECT MESSAGES").font(theme::bold(12.0)).color(theme::MUTED));
+        ui.label(RichText::new(t!("DIRECT MESSAGES")).font(theme::bold(12.0)).color(theme::MUTED));
     });
     ui.add_space(4.0);
     let selected = app.view.channel();
@@ -993,7 +993,7 @@ fn friends_row(app: &mut App, ui: &mut Ui) {
     }
     let color = if selected || response.hovered() { theme::BRIGHT } else { theme::MUTED };
     ui.painter().text(pos2(row.left() + 24.0, row.center().y), Align2::CENTER_CENTER, theme::glyph::PEOPLE, theme::icon(20.0), color);
-    paint_text(ui, pos2(row.left() + 50.0, row.center().y), "Friends", theme::bold(15.0), color, row.width() - 90.0);
+    paint_text(ui, pos2(row.left() + 50.0, row.center().y), t!("Friends"), theme::bold(15.0), color, row.width() - 90.0);
     let requests = app.store.relations(&[crate::discord::model::relationship_kind::INCOMING]).len();
     if requests > 0 {
         badge(ui, pos2(row.right() - 16.0, row.center().y), requests as u32);
@@ -1017,11 +1017,11 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
     let face = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(32.0, 32.0));
     egui::Image::from_uri(me.avatar_url(64)).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face);
     let (dot_color, status) = match &app.connection {
-        Connection::Online => (theme::GREEN, "Online".to_owned()),
-        Connection::Connecting => (theme::YELLOW, "Connecting…".to_owned()),
-        Connection::Reconnecting(_) => (theme::YELLOW, "Reconnecting…".to_owned()),
-        Connection::Failed(_) => (theme::RED, "Disconnected".to_owned()),
-        Connection::Offline => (theme::FAINT, "Offline".to_owned()),
+        Connection::Online => (theme::GREEN, t!("Online").to_owned()),
+        Connection::Connecting => (theme::YELLOW, t!("Connecting…").to_owned()),
+        Connection::Reconnecting(_) => (theme::YELLOW, t!("Reconnecting…").to_owned()),
+        Connection::Failed(_) => (theme::RED, t!("Disconnected").to_owned()),
+        Connection::Offline => (theme::FAINT, t!("Offline").to_owned()),
     };
     let ring = if response.hovered() { theme::HOVER } else { theme::PANEL };
     ui.painter().circle(face.right_bottom() - vec2(3.0, 3.0), 5.0, dot_color, Stroke::new(3.0, ring));
@@ -1043,7 +1043,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
     }
     let Some(channel_id) = app.view.channel() else {
         ui.centered_and_justified(|ui| {
-            ui.label(RichText::new("Pick a conversation").size(16.0).color(theme::MUTED));
+            ui.label(RichText::new(t!("Pick a conversation")).size(16.0).color(theme::MUTED));
         });
         return;
     };
@@ -1126,8 +1126,8 @@ fn chat(app: &mut App, ui: &mut Ui) {
         let card = Rect::from_center_size(area.center(), vec2(320.0, 150.0));
         painter.rect_filled(card, 12.0, theme::ACCENT);
         let prefix = if icon == "@" { "@" } else { "#" };
-        painter.text(card.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, format!("Upload to {prefix}{title}"), theme::bold(20.0), Color32::WHITE);
-        painter.text(card.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Drop the files to attach them", FontId::proportional(14.0), Color32::WHITE);
+        painter.text(card.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, t!("Upload to {prefix}{title}", prefix = prefix, title = title), theme::bold(20.0), Color32::WHITE);
+        painter.text(card.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, t!("Drop the files to attach them"), FontId::proportional(14.0), Color32::WHITE);
     }
 }
 
@@ -1262,7 +1262,7 @@ fn attachment_cards(ui: &mut Ui, files: &[crate::uploads::OutgoingFile]) -> Opti
                 let response = ui.interact(close, ui.scope_id().with(("remove-file", i)), Sense::click());
                 let color = if response.hovered() { theme::RED } else { theme::MUTED };
                 ui.painter().text(close.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(14.0), color);
-                if response.on_hover_text("Remove").clicked() {
+                if response.on_hover_text(t!("Remove")).clicked() {
                     remove = Some(i);
                 }
             }
@@ -1272,7 +1272,7 @@ fn attachment_cards(ui: &mut Ui, files: &[crate::uploads::OutgoingFile]) -> Opti
 }
 
 fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
-    let hint = if icon == "@" { format!("Message @{title}") } else { format!("Message #{title}") };
+    let hint = if icon == "@" { t!("Message @{title}", title = title) } else { t!("Message #{title}", title = title) };
     let mut send = None;
     let mut typed = false;
     let focus = std::mem::take(&mut app.focus_composer);
@@ -1300,7 +1300,7 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() - 4.0, Stroke::new(1.0, theme::SELECTED));
         }
         ui.horizontal(|ui| {
-            if plus_button(ui).on_hover_text("Upload a file").clicked() {
+            if plus_button(ui).on_hover_text(t!("Upload a file")).clicked() {
                 pick = true;
             }
             ui.add_space(12.0);
@@ -1372,9 +1372,9 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     let typing = app.store.typing_in(channel);
     let line = match typing.as_slice() {
         [] => String::new(),
-        [one] => format!("{one} is typing…"),
-        [a, b] => format!("{a} and {b} are typing…"),
-        _ => "Several people are typing…".to_owned(),
+        [one] => t!("{one} is typing…", one = one),
+        [a, b] => t!("{a} and {b} are typing…", a = a, b = b),
+        _ => t!("Several people are typing…").to_owned(),
     };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     if !line.is_empty() {
@@ -1413,7 +1413,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
             } else if !log.messages.is_empty() {
                 ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
-                    if ui.link(RichText::new("Load older messages").size(13.0).color(theme::LINK)).clicked() {
+                    if ui.link(RichText::new(t!("Load older messages")).size(13.0).color(theme::LINK)).clicked() {
                         action = Some(Action::LoadOlder);
                     }
                 });
@@ -1422,7 +1422,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(error).color(theme::RED));
-                    if ui.link("Retry").clicked() {
+                    if ui.link(t!("Retry")).clicked() {
                         action = Some(Action::Retry);
                     }
                 });
@@ -1483,7 +1483,7 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                 if let Some(error) = &pending.error {
                     ui.horizontal(|ui| {
                         ui.add_space(TEXT_LEFT);
-                        ui.label(RichText::new(format!("Not sent: {error}")).size(12.0).color(theme::RED));
+                        ui.label(RichText::new(t!("Not sent: {error}", error = error)).size(12.0).color(theme::RED));
                     });
                 }
             }
@@ -1523,12 +1523,12 @@ fn channel_intro(ui: &mut Ui, in_guild: bool, title: &str) {
             let mark = if in_guild { "#" } else { "@" };
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, mark, theme::bold(40.0), theme::BRIGHT);
             ui.add_space(8.0);
-            let heading = if in_guild { format!("Welcome to #{title}!") } else { title.to_owned() };
+            let heading = if in_guild { t!("Welcome to #{title}!", title = title) } else { title.to_owned() };
             ui.label(RichText::new(heading).font(theme::bold(28.0)).color(theme::BRIGHT));
             let sub = if in_guild {
-                format!("This is the start of the #{title} channel.")
+                t!("This is the start of the #{title} channel.", title = title)
             } else {
-                format!("This is the beginning of your direct message history with {title}.")
+                t!("This is the beginning of your direct message history with {title}.", title = title)
             };
             ui.label(RichText::new(sub).size(15.0).color(theme::MUTED));
         });
@@ -1539,7 +1539,7 @@ fn channel_intro(ui: &mut Ui, in_guild: bool, title: &str) {
 fn date_divider(ui: &mut Ui, day: chrono::NaiveDate) {
     ui.add_space(14.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
-    let text = format!("{} {}, {}", month(day.month()), day.day(), day.year());
+    let text = crate::i18n::date(&day);
     let galley = ui.painter().layout_no_wrap(text, theme::bold(12.0), theme::MUTED);
     let center = rect.center();
     let half = galley.size().x / 2.0 + 8.0;
@@ -1547,15 +1547,6 @@ fn date_divider(ui: &mut Ui, day: chrono::NaiveDate) {
     ui.painter().hline((rect.left() + theme::GUTTER)..=(center.x - half), center.y, line);
     ui.painter().hline((center.x + half)..=(rect.right() - theme::GUTTER), center.y, line);
     ui.painter().galley(center - galley.size() / 2.0, galley, theme::MUTED);
-}
-
-fn month(n: u32) -> &'static str {
-    [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
-    ]
-    .get(n.saturating_sub(1) as usize)
-    .copied()
-    .unwrap_or("")
 }
 
 fn resolver<'a>(store: &'a Store, guild: Option<&'a Guild>, message: &'a Message) -> impl Fn(Ref) -> String + 'a {
@@ -1661,7 +1652,7 @@ fn message_body(
                 let response = ui.add(egui::Label::new(name).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                 author_click(ui, &response, message, guild);
                 if message.author.bot {
-                    ui.label(RichText::new(" APP ").font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
+                    ui.label(RichText::new(format!(" {} ", t!("APP"))).font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
                 }
                 ui.label(RichText::new(time_label(message.id)).size(12.0).color(theme::FAINT));
             });
@@ -1675,7 +1666,7 @@ fn message_body(
                 menus::set_target(ui, message.id, menus::Target::Link(link));
             }
             if message.edited_timestamp.is_some() {
-                ui.label(RichText::new("(edited)").size(11.0).color(theme::FAINT));
+                ui.label(RichText::new(t!("(edited)")).size(11.0).color(theme::FAINT));
             }
         }
         for attachment in &message.attachments {
@@ -1721,17 +1712,17 @@ fn system_text(message: &Message) -> Option<String> {
     let who = message.author_name();
     Some(match message.kind {
         0 | 19 | 20 => return None,
-        1 => format!("{who} added someone to the group."),
-        2 => format!("{who} removed someone from the group."),
-        3 => format!("{who} started a call."),
-        4 => format!("{who} changed the channel name."),
-        5 => format!("{who} changed the channel icon."),
-        6 => format!("{who} pinned a message to this channel."),
-        7 => format!("{who} joined the server. Say hi!"),
-        8 => format!("{who} boosted the server!"),
-        9..=11 => format!("{who} boosted the server! The server reached a new level."),
-        18 => format!("{who} started a thread: {}", message.content),
-        _ => return if message.content.is_empty() { Some("System message".into()) } else { None },
+        1 => t!("{who} added someone to the group.", who = who),
+        2 => t!("{who} removed someone from the group.", who = who),
+        3 => t!("{who} started a call.", who = who),
+        4 => t!("{who} changed the channel name.", who = who),
+        5 => t!("{who} changed the channel icon.", who = who),
+        6 => t!("{who} pinned a message to this channel.", who = who),
+        7 => t!("{who} joined the server. Say hi!", who = who),
+        8 => t!("{who} boosted the server!", who = who),
+        9..=11 => t!("{who} boosted the server! The server reached a new level.", who = who),
+        18 => t!("{who} started a thread: {content}", who = who, content = message.content),
+        _ => return if message.content.is_empty() { Some(t!("System message").into()) } else { None },
     })
 }
 
@@ -1743,7 +1734,7 @@ fn reply_line(ui: &mut Ui, store: &Store, guild: Option<&Guild>, reply: &Message
         sized_picture(ui, face, vec2(16.0, 16.0), Sense::hover());
         let color = if guild.is_some() { author_color(store, guild, reply) } else { theme::MUTED };
         ui.label(RichText::new(format!("@{}", author_name(store, guild, reply))).font(theme::bold(13.0)).color(color));
-        let snippet: String = reply.content.lines().next().unwrap_or("Click to see attachment").chars().take(120).collect();
+        let snippet: String = reply.content.lines().next().unwrap_or(t!("Click to see attachment")).chars().take(120).collect();
         ui.add(egui::Label::new(RichText::new(snippet).size(13.0).color(theme::MUTED)).truncate());
     });
 }
@@ -1794,10 +1785,10 @@ fn download_button(ui: &mut Ui, rect: Rect, url: &str, name: &str, floating: boo
     use crate::downloads::State;
     let state = crate::downloads::state(url);
     let tip = match &state {
-        None => "Download".to_owned(),
-        Some(State::Running { .. }) => "Downloading…".to_owned(),
-        Some(State::Done(path)) => format!("Saved as {}. Click to show it in File Explorer.", path.display()),
-        Some(State::Failed(error)) => format!("The download failed: {error}. Click to try again."),
+        None => t!("Download").to_owned(),
+        Some(State::Running { .. }) => t!("Downloading…").to_owned(),
+        Some(State::Done(path)) => t!("Saved as {path}. Click to show it in File Explorer.", path = path.display()),
+        Some(State::Failed(error)) => t!("The download failed: {error}. Click to try again.", error = error),
     };
     let response = ui
         .interact(rect, egui::Id::unique(("download", url)), Sense::click())
@@ -1874,14 +1865,17 @@ fn file_card(ui: &mut Ui, attachment: &Attachment) {
                     Some(state @ State::Running { done, total }) => {
                         let fraction = state.fraction().unwrap_or(0.0);
                         ui.add(egui::ProgressBar::new(fraction).desired_height(4.0).fill(theme::ACCENT).corner_radius(2.0));
-                        let of = total.map(|t| format!(" of {}", human_size(t))).unwrap_or_default();
-                        ui.label(RichText::new(format!("{}{of}", human_size(*done))).size(12.0).color(theme::FAINT));
+                        let got = match total {
+                            Some(total) => t!("{done} of {total}", done = human_size(*done), total = human_size(*total)),
+                            None => human_size(*done),
+                        };
+                        ui.label(RichText::new(got).size(12.0).color(theme::FAINT));
                     }
                     Some(State::Done(_)) => {
-                        ui.label(RichText::new(format!("{} · Saved to Downloads", human_size(attachment.size))).size(12.0).color(theme::GREEN));
+                        ui.label(RichText::new(t!("{size} · Saved to Downloads", size = human_size(attachment.size))).size(12.0).color(theme::GREEN));
                     }
                     Some(State::Failed(_)) => {
-                        ui.label(RichText::new("The download failed").size(12.0).color(theme::RED));
+                        ui.label(RichText::new(t!("The download failed")).size(12.0).color(theme::RED));
                     }
                     None => {
                         ui.label(RichText::new(human_size(attachment.size)).size(12.0).color(theme::FAINT));
@@ -1982,7 +1976,7 @@ fn embed_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Messa
 fn sticker_view(ui: &mut Ui, sticker: &StickerItem) {
     // Lottie stickers (format 3) need a vector renderer; their name stands in.
     let Some(url) = crate::media::sticker(sticker) else {
-        ui.label(RichText::new(format!("[sticker: {}]", sticker.name)).color(theme::MUTED));
+        ui.label(RichText::new(t!("[sticker: {name}]", name = sticker.name)).color(theme::MUTED));
         return;
     };
     sized_picture(ui, egui::Image::from_uri(url), vec2(160.0, 160.0), Sense::hover()).on_hover_text(&sticker.name);
