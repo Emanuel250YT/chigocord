@@ -64,6 +64,17 @@ pub struct Call {
     pub speaking: HashSet<Id>,
 }
 
+/// An emoji reaction floating over someone in the call.
+#[derive(Clone, Debug)]
+pub struct VoiceFx {
+    pub user: Id,
+    pub emoji: crate::discord::model::Emoji,
+    pub at: Instant,
+}
+
+/// How long a reaction floats.
+pub const VOICE_FX_LIFE: Duration = Duration::from_millis(3_000);
+
 /// A picture opened large over the chat.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Viewer {
@@ -176,6 +187,31 @@ pub struct App {
     pub call: Option<Call>,
     /// Incoming calls the person declined, hidden until they end.
     pub declined: HashSet<Id>,
+    /// Soundboard sounds by server (`None`: Discord's own), as loaded.
+    pub sounds: std::collections::BTreeMap<Option<Id>, Vec<crate::soundboard::Sound>>,
+    /// Sound lists asked for, so each is asked once.
+    pub sounds_asked: HashSet<Option<Id>>,
+    /// Emoji reactions floating over people in the call.
+    pub voice_effects: Vec<VoiceFx>,
+    /// The main window, to flash its taskbar button for a call.
+    pub hwnd: Option<isize>,
+    /// The ringtone or ring back playing.
+    pub ringer: Option<crate::ringer::Ringer>,
+    /// A ringtone played from the settings, and when it stops.
+    pub ring_test: Option<(crate::ringer::Ringer, Instant)>,
+    /// The taskbar button is flashing for a call.
+    pub flashing: bool,
+    /// The incoming call shown in its own window this frame.
+    pub call_window: Option<Id>,
+    /// The stream shown in a window of its own (`Some(true)`: asked to open full screen).
+    pub stream_window: Option<bool>,
+    /// The incoming-call window was moved to its corner.
+    pub call_window_placed: bool,
+    /// `--demo-call-window`: the demo shows the incoming-call window too (still silent).
+    pub demo_call_window: bool,
+    /// With `--screenshot`, that window's card is drawn in the main window, which is what a
+    /// screenshot captures.
+    pub call_window_inline: bool,
     pub muted: bool,
     pub deafened: bool,
     pub settings: Settings,
@@ -318,6 +354,18 @@ impl App {
             folder_rename: None,
             call: None,
             declined: HashSet::new(),
+            sounds: Default::default(),
+            sounds_asked: HashSet::new(),
+            voice_effects: Vec::new(),
+            hwnd: None,
+            ringer: None,
+            ring_test: None,
+            flashing: false,
+            call_window: None,
+            call_window_placed: false,
+            stream_window: None,
+            demo_call_window: false,
+            call_window_inline: false,
             muted: false,
             deafened: false,
             started,
@@ -440,6 +488,9 @@ impl App {
                 self.show_token_input = false;
             }
             Event::Login(event) => self.login_event(event),
+            Event::Sounds { guild, sounds } => {
+                self.sounds.insert(guild, sounds);
+            }
             Event::ProfileSaved(result) => {
                 if let Ok(Some(user)) = &result
                     && let Some(me) = self.store.me.as_mut()
@@ -619,6 +670,11 @@ impl App {
         };
         let seen = self.preview_texture.as_ref().map_or(0, |(serial, _)| *serial);
         if let Some(frame) = streaming.preview.newer_than(seen) {
+            if frame.width == 0 {
+                // Nothing showed it for a while: the capture let go of it.
+                self.preview_texture = None;
+                return None;
+            }
             let image = egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
             match &mut self.preview_texture {
                 Some((serial, texture)) => {
@@ -632,9 +688,16 @@ impl App {
             }
         }
         if !self.demo {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(streaming.preview.interval());
         }
         self.preview_texture.as_ref().map(|(_, texture)| texture.clone())
+    }
+
+    /// The stream preview is drawn `width` points wide on screen now: previews follow that size.
+    pub fn want_preview(&self, ctx: &egui::Context, width: f32) {
+        if let Some(streaming) = &self.streaming {
+            streaming.preview.want((width * ctx.pixels_per_point()).round() as u32);
+        }
     }
 
     pub fn stop_stream(&mut self) {
@@ -712,6 +775,41 @@ impl App {
                 self.send(Command::OpenDm(user));
             }
             None => {}
+        }
+    }
+
+    /// Someone's soundboard sound or emoji reaction in the call: the sound plays and the emoji
+    /// floats over them, unless the settings or muting that person say otherwise (this
+    /// account's own always show).
+    fn voice_effect(&mut self, effect: crate::discord::model::VoiceEffect) {
+        if self.call.as_ref().is_none_or(|c| c.channel != effect.channel_id) {
+            return;
+        }
+        let mine = self.store.me_id() == Some(effect.user_id);
+        let muted = self.settings.muted_users.contains(&effect.user_id.0);
+        if let Some(sound) = effect.sound_id
+            && (mine || (self.settings.soundboard_sounds && !muted))
+            && !self.deafened
+        {
+            let volume = effect.sound_volume.unwrap_or(1.0).clamp(0.0, 1.0) * self.settings.soundboard_volume;
+            self.send(Command::PlaySound { sound, volume });
+        }
+        if let Some(emoji) = effect.emoji
+            && (mine || (self.settings.voice_reactions && !muted))
+        {
+            self.voice_effects.retain(|fx| fx.at.elapsed() < VOICE_FX_LIFE);
+            if self.voice_effects.len() < 32 {
+                self.voice_effects.push(VoiceFx { user: effect.user_id, emoji, at: Instant::now() });
+            }
+        }
+    }
+
+    /// Asks once for the soundboard sounds a call can use: Discord's and its server's.
+    pub fn load_sounds(&mut self, guild: Option<Id>) {
+        for list in [None, guild] {
+            if (list.is_none() || guild.is_some()) && self.sounds_asked.insert(list) && !self.demo {
+                self.send(Command::LoadSounds(list));
+            }
         }
     }
 
@@ -834,6 +932,7 @@ impl App {
             // Taken by the session for the voice connection.
             GatewayEvent::VoiceServerUpdate(_) => {}
             GatewayEvent::CallUpsert(call) => self.store.call_upsert(*call),
+            GatewayEvent::VoiceEffect(effect) => self.voice_effect(*effect),
             GatewayEvent::CallDelete(event) => {
                 self.declined.remove(&event.channel_id);
                 self.store.call_delete(event);
@@ -1480,6 +1579,7 @@ impl App {
         self.view = crate::demo::fill(&mut self.store);
         self.accounts = crate::demo::accounts(&self.store);
         self.call = Some(crate::demo::call());
+        self.sounds = crate::demo::sounds();
         self.sync_folders(false);
         if let Some(folder) = self.folders.new_folder(Id(20)) {
             self.folders.move_to_folder(Id(30), folder);

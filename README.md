@@ -173,6 +173,16 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   priority. `debug.log` notes the microphone's format and any gaps.
 - Clicking a voice channel joins it and shows its view: a tile for everyone in it (talking, muted,
   deafened, live) and the call's buttons.
+- Incoming calls ring (a synthesized ringtone on the chosen speakers, and a soft ring back while
+  you call someone), flash the taskbar button, and while Chigocord is not in front show a small
+  card in the bottom-right corner of the screen, over other windows but without taking the focus,
+  to accept or decline. Full-screen games and presentations are left alone. Each part can be
+  turned off in Settings > Notifications.
+- In a group call, the members who are not in it show faded with a ring button that calls them.
+- Soundboard: the server's sounds and Discord's defaults from the call's buttons, with a preview
+  you hear alone. Sounds played by others are mixed into the call on your speakers, and voice
+  reactions (an emoji floating up over the person who sent it) show on everyone's tile. Both can
+  be turned off, have their own volume, and follow the people you muted.
 - Screen sharing (Go Live) in voice channels and calls, of one screen or several at once: the
   chosen monitors are captured with DXGI Desktop Duplication, laid out in a grid (two side by
   side, three or four in two rows) with the mouse pointer drawn in, and encoded to H.264 by the
@@ -180,7 +190,9 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   when there is none. 720p30 to 1440p60. The stream has its own voice-gateway connection with
   DAVE end-to-end encryption of every frame, and never sends a frame in the clear when the call
   uses DAVE. A preview of what goes out shows in the voice channel's view, the call and the
-  stream panel. Full-screen games are captured too.
+  stream panel, made at the size it is drawn (on its own thread, 30 frames a second when big),
+  and none is made while nothing shows it. It pops out into a window of its own or full screen.
+  Full-screen games are captured too.
 - Streams follow the network: lost packets in the server's reports, or frames backing up, lower
   the bitrate (never under 30%) so frames keep arriving whole at the same size and frame rate;
   it climbs back when the network is clean.
@@ -205,7 +217,7 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 ## Status
 
 Not yet: watching other people's streams, camera video, threads and forums, editing or deleting
-your own messages, favorite GIFs, Lottie stickers, notifications.
+your own messages, favorite GIFs, Lottie stickers, message notifications.
 
 Screen sharing was tested locally (capture, layout and encoding with `--probe-stream`, NVENC and
 the CPU encoder) but the Go Live protocol is written from the desktop client's behavior and other
@@ -236,9 +248,10 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-quiet
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-quiet
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
+cargo run --release -- --probe-screen shot.png   # what screen capture sees on the main monitor
 cargo test
 ```
 
@@ -259,7 +272,9 @@ Every push and pull request runs Clippy, the tests and a build on Windows
 - `src/session.rs`: the network side; the UI sends commands and receives events.
 - `src/voice.rs`, `src/audio.rs`: calls. songbird runs the voice connection (voice gateway, UDP,
   DAVE, Opus); cpal opens the microphone and speakers and converts to and from 48 kHz; RNNoise
-  cleans the microphone.
+  cleans the microphone. `src/soundboard.rs` decodes soundboard sounds (symphonia) for the
+  speakers' mix, `src/ringer.rs` synthesizes the ringtones, and `src/attention.rs` flashes the
+  taskbar button and places the incoming-call window.
 - `src/stream/`: screen sharing. `capture.rs` (DXGI duplication, grid, scaling to NV12, pointer),
   `encoder.rs` (Media Foundation H.264 on NVENC, AMF, Quick Sync or the CPU), `rate.rs` (the
   bitrate against packet loss), `rtp.rs` (H.264

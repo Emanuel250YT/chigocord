@@ -188,6 +188,8 @@ pub fn stream_panel(app: &mut App, ui: &mut Ui) {
         // What goes out, small; bigger on hover, and a click opens the call with it.
         Some(texture) => {
             let thumb = Rect::from_min_size(pos2(rect.left() + 2.0, y - 18.0), vec2(64.0, 36.0));
+            // Small, and bigger while the pointer is on it (the hover shows it at 360).
+            app.want_preview(ui.ctx(), if ui.rect_contains_pointer(thumb) { 360.0 } else { 64.0 });
             ui.painter().rect_filled(thumb, 4.0, Color32::BLACK);
             let size = texture.resolution_vec2();
             let scale = (thumb.width() / size.x).min(thumb.height() / size.y);

@@ -58,6 +58,8 @@ pub enum Control {
     Refresh,
     /// The microphone or speakers changed in `Controls`: reopen them.
     Devices,
+    /// A soundboard sound to play over the call: stereo at `audio::RATE`.
+    Sound(Vec<f32>),
     Leave,
 }
 
@@ -156,6 +158,13 @@ impl Link {
             && let Some(call) = &self.call
         {
             let _ = call.send(Control::Devices);
+        }
+    }
+
+    /// Plays a soundboard sound (stereo at `audio::RATE`) over the call, if there is one.
+    pub fn play_sound(&self, stereo: Vec<f32>) {
+        if let Some(call) = &self.call {
+            let _ = call.send(Control::Sound(stereo));
         }
     }
 
@@ -345,6 +354,11 @@ async fn run(
                     }
                     if controls.deafened.load(Ordering::Relaxed) {
                         audio::flush(&speaker);
+                    }
+                }
+                Some(Control::Sound(stereo)) => {
+                    if !controls.deafened.load(Ordering::Relaxed) {
+                        speaker.mix(&crate::soundboard::to_rate(&stereo, audio::RATE, speaker.rate()));
                     }
                 }
                 Some(Control::Devices) => {

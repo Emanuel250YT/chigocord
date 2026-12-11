@@ -391,6 +391,19 @@ pub struct VoiceServer {
     pub endpoint: Option<String>,
 }
 
+/// Someone's emoji reaction or soundboard sound in a voice channel or call.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct VoiceEffect {
+    pub channel_id: Id,
+    pub user_id: Id,
+    #[serde(default)]
+    pub emoji: Option<Emoji>,
+    #[serde(default)]
+    pub sound_id: Option<Id>,
+    #[serde(default)]
+    pub sound_volume: Option<f32>,
+}
+
 /// A call in a direct message or group.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Call {

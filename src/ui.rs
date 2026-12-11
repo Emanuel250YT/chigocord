@@ -29,6 +29,7 @@ mod members;
 mod menus;
 pub mod profile;
 pub mod profile_edit;
+pub mod soundboard;
 pub mod settings;
 pub mod share;
 mod switcher;
@@ -48,9 +49,19 @@ pub mod whats_new;
 pub const MAX_TEXTURE_SIDE: usize = 2048;
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.hwnd.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle()
+                && let RawWindowHandle::Win32(window) = handle.as_raw()
+            {
+                self.hwnd = Some(window.hwnd.get());
+            }
+        }
         self.pump(ctx);
         self.window(ctx);
+        // Also while the window is hidden: calls ring there too.
+        call::ring(self, ctx);
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -59,6 +70,12 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        call::call_window(self, &ui.ctx().clone());
+        call::stream_window(self, &ui.ctx().clone());
+        // Drawn while hidden only for the incoming-call window: nothing else would show.
+        if ui.ctx().input(|i| i.viewport().visible()) == Some(false) {
+            return;
+        }
         self.record_first_frame();
         zoom::handle(self, &ui.ctx().clone());
         self.screenshot_tick(&ui.ctx().clone());

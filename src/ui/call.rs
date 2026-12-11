@@ -1,6 +1,7 @@
 //! Voice and calls: who is in each voice channel, the connected-call panel, mute and deafen,
 //! a voice channel's own view (everyone as a tile, and the stream going out), the call area of
-//! direct messages, and the incoming-call card.
+//! direct messages, the incoming-call card, and ringing (the ringtone, the taskbar flash and the
+//! incoming call in a corner of the screen while Chigocord is not in front).
 
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -8,7 +9,7 @@ use crate::app::App;
 use crate::discord::model::{Id, User};
 use crate::session::Command;
 use crate::theme::{self, glyph};
-use crate::ui::{paint_text, profile};
+use crate::ui::{paint_text, profile, soundboard};
 use crate::voice::CallState;
 
 fn paint_glyph(ui: &Ui, center: Pos2, icon: &str, size: f32, color: Color32) {
@@ -50,7 +51,7 @@ fn icon_button(ui: &mut Ui, rect: Rect, id: &str, tip: &str, icon: &str, color: 
 
 /// A round button for the call area and the incoming-call card.
 #[allow(clippy::too_many_arguments)]
-fn round_button(ui: &mut Ui, center: Pos2, radius: f32, id: &str, tip: &str, icon: &str, fill: Color32, color: Color32) -> egui::Response {
+pub fn round_button(ui: &mut Ui, center: Pos2, radius: f32, id: &str, tip: &str, icon: &str, fill: Color32, color: Color32) -> egui::Response {
     let rect = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
     let response = ui.interact(rect, egui::Id::unique(("round-button", id)), Sense::click()).on_hover_text(tip);
     let fill = if response.hovered() { fill.gamma_multiply(0.85) } else { fill };
@@ -203,57 +204,102 @@ pub fn call_button(app: &mut App, ui: &mut Ui, center: Pos2, channel: Id) {
     }
 }
 
+/// Someone shown in a direct-message call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    In,
+    Ringing,
+    /// A group member not in the call and not being rung.
+    Away,
+}
+
 /// The people in a direct message's call (and those being rung), with its controls.
 pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     let rect = ui.max_rect();
     let in_call = app.call.as_ref().is_some_and(|c| c.channel == channel);
     let speaking = app.call.as_ref().filter(|c| c.channel == channel).map(|c| c.speaking.clone()).unwrap_or_default();
 
-    let mut people: Vec<(Id, String, bool)> =
-        app.store.voice_in(channel).iter().map(|s| (s.user_id, app.store.person_name(s), true)).collect();
+    let mut people: Vec<(Id, String, Presence)> =
+        app.store.voice_in(channel).iter().map(|s| (s.user_id, app.store.person_name(s), Presence::In)).collect();
     if in_call
         && let Some(me) = app.store.me.as_ref()
         && !people.iter().any(|p| p.0 == me.id)
     {
-        people.insert(0, (me.id, me.display_name().to_owned(), true));
+        people.insert(0, (me.id, me.display_name().to_owned(), Presence::In));
     }
     if let Some(call) = app.store.calls.get(&channel) {
         for id in &call.ringing {
             if !people.iter().any(|p| p.0 == *id) {
                 let name = app.store.person(*id).map(|u| u.display_name().to_owned()).unwrap_or_default();
-                people.push((*id, name, false));
+                people.push((*id, name, Presence::Ringing));
+            }
+        }
+    }
+    // In a group call, the others can be rung (again) from here.
+    if in_call
+        && let Some(dm) = app.store.dm(channel).filter(|c| c.kind == crate::discord::model::channel_kind::GROUP_DM)
+    {
+        for user in &dm.recipients {
+            if !people.iter().any(|p| p.0 == user.id) {
+                people.push((user.id, user.display_name().to_owned(), Presence::Away));
             }
         }
     }
 
-    let size = 72.0;
     let gap = 20.0;
-    // The stream going out shows next to the people, as Discord shows it.
+    // The stream going out shows next to the people, as Discord shows it; faces shrink to fit
+    // a big group.
     let preview = if in_call { app.stream_preview(ui.ctx()) } else { None };
+    let slots = people.len() as f32 + preview.as_ref().map_or(0.0, |_| 16.0 / 9.0);
+    let size = ((rect.width() - 48.0 - (slots - 1.0).max(0.0) * gap) / slots.max(1.0)).clamp(40.0, 72.0);
     let preview_width = size * 16.0 / 9.0;
     let total = people.len() as f32 * size
         + preview.as_ref().map_or(0.0, |_| preview_width + gap)
         + people.len().saturating_sub(1) as f32 * gap;
     let mut x = rect.center().x - total / 2.0;
-    let y = rect.top() + 24.0 + size / 2.0;
+    let y = rect.top() + 24.0 + 36.0;
     let me = app.store.me_id();
-    for (id, name, present) in &people {
+    let mut ring = None;
+    for (id, name, presence) in &people {
         let face = Rect::from_center_size(pos2(x + size / 2.0, y), vec2(size, size));
         avatar(ui, face, app.store.person(*id), name);
-        if !present {
+        if *presence != Presence::In {
             ui.painter().circle_filled(face.center(), size / 2.0, Color32::from_black_alpha(150));
         }
         if speaking.contains(id) {
             ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
         }
-        let tip = if *present { name.clone() } else { format!("{name} · Ringing…") };
-        let response = ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::click()).on_hover_text(tip);
-        profile::interact(&response, &voice_user(app, *id, name), None, me);
+        soundboard::paint_reactions(app, ui, *id, face);
+        let response = ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::click());
+        match presence {
+            Presence::In => {
+                let response = response.on_hover_text(name.as_str());
+                profile::interact(&response, &voice_user(app, *id, name), None, me);
+            }
+            Presence::Ringing => {
+                let response = response.on_hover_text(format!("{name} · Ringing…"));
+                profile::interact(&response, &voice_user(app, *id, name), None, me);
+            }
+            Presence::Away => {
+                // A phone badge: clicking rings them.
+                let badge = face.right_bottom() - vec2(size * 0.16, size * 0.16);
+                ui.painter().circle_filled(badge, size * 0.17, theme::RAIL);
+                ui.painter().circle_filled(badge, size * 0.14, theme::GREEN);
+                paint_glyph(ui, badge, glyph::PHONE, size * 0.16, Color32::WHITE);
+                let response = response.on_hover_text(format!("Ring {name}")).on_hover_cursor(CursorIcon::PointingHand);
+                if response.clicked() {
+                    ring = Some(*id);
+                }
+            }
+        }
         x += size + gap;
+    }
+    if let Some(user) = ring {
+        app.send(Command::Ring { channel, users: vec![user] });
     }
     if let Some(texture) = &preview {
         let tile = Rect::from_min_size(pos2(x, y - size / 2.0), vec2(preview_width, size));
-        stream_tile(ui, tile, texture);
+        stream_tile(app, ui, tile, texture);
     }
 
     let y = rect.bottom() - 34.0;
@@ -265,32 +311,35 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     }
 }
 
-/// Mute, deafen, share the screen and hang up, as round buttons centered on `center`.
+/// Mute, deafen, share the screen, react, the soundboard and hang up, as round buttons
+/// centered on `center`.
 fn call_controls(app: &mut App, ui: &mut Ui, center: Pos2) {
     let (cx, y) = (center.x, center.y);
     let mic_off = app.muted || app.deafened;
     let (icon, color, tip) = if mic_off { (glyph::MIC_OFF, theme::RED, "Unmute") } else { (glyph::MIC, theme::BRIGHT, "Mute") };
-    if round_button(ui, pos2(cx - 90.0, y), 22.0, "call-mic", tip, icon, theme::SELECTED, color).clicked() {
+    if round_button(ui, pos2(cx - 150.0, y), 22.0, "call-mic", tip, icon, theme::SELECTED, color).clicked() {
         app.toggle_mute();
     }
     let (color, tip) = if app.deafened { (theme::RED, "Undeafen") } else { (theme::BRIGHT, "Deafen") };
-    let response = round_button(ui, pos2(cx - 30.0, y), 22.0, "call-deafen", tip, glyph::HEADPHONES, theme::SELECTED, color);
+    let response = round_button(ui, pos2(cx - 90.0, y), 22.0, "call-deafen", tip, glyph::HEADPHONES, theme::SELECTED, color);
     if app.deafened {
-        strike(ui, pos2(cx - 30.0, y), 17.6, theme::SELECTED);
+        strike(ui, pos2(cx - 90.0, y), 17.6, theme::SELECTED);
     }
     if response.clicked() {
         app.toggle_deaf();
     }
     let live = app.streaming.is_some();
     let (fill, color, tip) = if live { (theme::GREEN, Color32::WHITE, "Stop Streaming") } else { (theme::SELECTED, theme::BRIGHT, "Share Your Screen") };
-    if round_button(ui, pos2(cx + 30.0, y), 22.0, "call-share", tip, glyph::SCREEN, fill, color).clicked() {
+    if round_button(ui, pos2(cx - 30.0, y), 22.0, "call-share", tip, glyph::SCREEN, fill, color).clicked() {
         if live {
             app.stop_stream();
         } else {
             app.open_share_picker();
         }
     }
-    if round_button(ui, pos2(cx + 90.0, y), 22.0, "call-hang-up", "Disconnect", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
+    soundboard::reaction_button(app, ui, pos2(cx + 30.0, y));
+    soundboard::button(app, ui, pos2(cx + 90.0, y));
+    if round_button(ui, pos2(cx + 150.0, y), 22.0, "call-hang-up", "Disconnect", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
         app.send(Command::LeaveVoice);
     }
 }
@@ -316,13 +365,27 @@ fn pill(ui: &Ui, left_top: Pos2, text: &str, fill: Color32) -> Rect {
 }
 
 /// The stream going out, as the person sees it: the picture fitted in `tile`.
-fn stream_tile(ui: &mut Ui, tile: Rect, texture: &egui::TextureHandle) {
+fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, texture: &egui::TextureHandle) {
     ui.painter().rect_filled(tile, 8.0, Color32::from_gray(12));
     let size = texture.resolution_vec2();
     let scale = (tile.width() / size.x).min(tile.height() / size.y);
     let picture = Rect::from_center_size(tile.center(), size * scale);
+    app.want_preview(ui.ctx(), picture.width());
     egui::Image::new(egui::load::SizedTexture::from_handle(texture)).corner_radius(8.0).paint_at(ui, picture);
     let small = tile.height() < 120.0;
+    // Bigger: in a window of its own, or over the whole screen.
+    let hovered = ui.rect_contains_pointer(tile);
+    if hovered && !small && app.stream_window.is_none() {
+        let mut x = tile.right() - 8.0 - 16.0;
+        for (id, tip, icon, full) in [("stream-full", "Full Screen", glyph::FULL_SCREEN, true), ("stream-pop", "Pop Out", glyph::POP_OUT, false)] {
+            let rect = Rect::from_center_size(pos2(x, tile.top() + 8.0 + 16.0), vec2(32.0, 32.0));
+            ui.painter().rect_filled(rect, theme::radius::MEDIUM, Color32::from_black_alpha(170));
+            if icon_button(ui, rect, id, tip, icon, Color32::WHITE).clicked() {
+                app.stream_window = Some(full);
+            }
+            x -= 40.0;
+        }
+    }
     pill(ui, tile.min + vec2(6.0, 6.0), "LIVE", theme::RED);
     if !small {
         let label = ui.painter().layout_no_wrap("Your stream".to_owned(), FontId::proportional(13.0), Color32::WHITE);
@@ -332,6 +395,56 @@ fn stream_tile(ui: &mut Ui, tile: Rect, texture: &egui::TextureHandle) {
     }
     if small {
         ui.interact(tile, egui::Id::unique("stream-tile"), Sense::hover()).on_hover_text("Your stream, as it goes out");
+    }
+}
+
+/// The stream going out in a window of its own (or full screen): as big as the window, at 30
+/// frames a second. A double click or F11 switches full screen; Escape leaves it, then closes.
+pub fn stream_window(app: &mut App, ctx: &egui::Context) {
+    let Some(full) = app.stream_window else { return };
+    let Some(texture) = app.stream_preview(ctx) else {
+        app.stream_window = None;
+        return;
+    };
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Chigocord - Your stream")
+        .with_inner_size([1280.0, 720.0])
+        .with_min_inner_size([320.0, 180.0])
+        .with_fullscreen(full)
+        // The demo's window never takes the focus (screenshots run in the background).
+        .with_active(!app.demo);
+    let mut close = false;
+    let mut want = 0.0;
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("stream-window"), builder, |ui, _| {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+        let size = texture.resolution_vec2();
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        let picture = Rect::from_center_size(rect.center(), size * scale);
+        want = picture.width();
+        egui::Image::new(egui::load::SizedTexture::from_handle(&texture)).paint_at(ui, picture);
+        let response = ui.interact(rect, egui::Id::unique("stream-window-area"), Sense::click());
+        let fullscreen = ui.input(|i| i.viewport().fullscreen).unwrap_or(false);
+        if response.double_clicked() || ui.input(|i| i.key_pressed(egui::Key::F11)) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if fullscreen && !full {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else {
+                close = true;
+            }
+        }
+        if ui.input(|i| i.viewport().close_requested()) {
+            close = true;
+        }
+        if response.hovered() && !fullscreen {
+            response.on_hover_text("Double-click for full screen");
+        }
+    });
+    app.want_preview(ctx, want);
+    if close {
+        app.stream_window = None;
     }
 }
 
@@ -375,7 +488,7 @@ struct Person {
     live: bool,
 }
 
-fn person_tile(ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) {
+fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) {
     let response = ui.interact(tile, egui::Id::unique(("stage-tile", person.user.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     ui.painter().rect_filled(tile, 8.0, if response.hovered() { theme::SELECTED } else { theme::SIDEBAR });
     let size = (tile.height() * 0.4).clamp(32.0, 112.0);
@@ -407,6 +520,7 @@ fn person_tile(ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: 
     if person.deafened {
         paint_glyph(ui, pos2(x, back.center().y), glyph::HEADPHONES, 13.0, theme::RED);
     }
+    soundboard::paint_reactions(app, ui, person.user.id, tile);
     profile::interact(&response, &person.user, guild, me);
 }
 
@@ -453,10 +567,10 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
         if let Some(texture) = &preview
             && let Some(tile) = places.next()
         {
-            stream_tile(ui, tile, texture);
+            stream_tile(app, ui, tile, texture);
         }
         for (person, tile) in people.iter().zip(places) {
-            person_tile(ui, tile, person, guild, me);
+            person_tile(app, ui, tile, person, guild, me);
         }
     }
 
@@ -466,6 +580,151 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
     } else if join_button(ui, center, "Join Voice") {
         app.join_voice(guild, channel);
     }
+}
+
+// ---- Ringing ---------------------------------------------------------------------------------------
+
+/// The title of the incoming-call window, which is how it is found to be moved to its corner.
+const CALL_WINDOW_TITLE: &str = "Chigocord - Incoming call";
+const CALL_WINDOW_SIZE: egui::Vec2 = vec2(336.0, 92.0);
+
+/// This account is in a direct-message call alone while the others are still being rung.
+fn calling_out(app: &App) -> bool {
+    let Some(call) = app.call.as_ref().filter(|c| c.guild.is_none()) else { return false };
+    let Some(ringing) = app.store.calls.get(&call.channel) else { return false };
+    let me = app.store.me_id();
+    !ringing.ringing.is_empty() && app.store.voice_in(call.channel).iter().all(|s| Some(s.user_id) == me)
+}
+
+/// Runs every tick, also while the window is hidden: the ringtone or ring back, the taskbar
+/// button flashing, and the incoming call in a corner of the screen while the window is not in
+/// front.
+pub fn ring(app: &mut App, ctx: &egui::Context) {
+    use crate::ringer::{Ringer, Tone};
+    let incoming = app.store.incoming_call().filter(|c| !app.declined.contains(c));
+    let tone = if incoming.is_some() {
+        Some(Tone::Incoming)
+    } else if calling_out(app) {
+        Some(Tone::Outgoing)
+    } else {
+        None
+    };
+    // The demo never makes a sound.
+    let tone = tone.filter(|_| app.settings.call_sound && !app.demo);
+    if app.ringer.as_ref().map(|r| r.tone) != tone {
+        app.ringer = tone.map(|tone| Ringer::start(tone, app.settings.output_device.clone(), app.settings.call_volume));
+    }
+    if app.ring_test.as_ref().is_some_and(|(_, until)| std::time::Instant::now() >= *until) {
+        app.ring_test = None;
+    }
+
+    let focused = ctx.input(|i| i.focused);
+    let flash = incoming.is_some() && !focused;
+    if flash != app.flashing
+        && let Some(hwnd) = app.hwnd
+    {
+        app.flashing = flash;
+        crate::attention::flash(hwnd, flash);
+    }
+
+    app.call_window = incoming.filter(|_| app.settings.call_window && !focused && (!app.demo || app.demo_call_window));
+    if app.call_window.is_some() && crate::attention::screen_busy() {
+        // Checked again in a moment; the ringtone and the flash go on meanwhile.
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        app.call_window = None;
+    }
+    if app.call_window.is_none() {
+        app.call_window_placed = false;
+    } else if ctx.input(|i| i.viewport().visible()) == Some(false) {
+        // A hidden or minimized window runs no ui; the call window is drawn from it.
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+    }
+}
+
+/// The incoming call in its own small window over everything, in the bottom-right corner of
+/// the main screen, without taking the focus (`ring` decides when).
+pub fn call_window(app: &mut App, ctx: &egui::Context) {
+    let Some(channel) = app.call_window else { return };
+    let Some(dm) = app.store.dm(channel) else { return };
+    let name = app.store.dm_name(dm);
+    let icon = app.store.dm_icon(dm);
+    let group = dm.recipients.len() > 1;
+    let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
+    let builder = egui::ViewportBuilder::default()
+        .with_title(CALL_WINDOW_TITLE)
+        .with_inner_size(CALL_WINDOW_SIZE)
+        .with_position((monitor - CALL_WINDOW_SIZE - vec2(16.0, 64.0)).to_pos2())
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_active(false)
+        .with_always_on_top();
+    let mut answer = None;
+    if app.call_window_inline {
+        // A demo screenshot captures the main window only: the card is drawn there instead.
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("call-window-screenshot"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.max - CALL_WINDOW_SIZE - vec2(16.0, 16.0))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(CALL_WINDOW_SIZE, Sense::hover());
+                answer = call_card(ui, rect, &name, icon.as_deref(), group);
+            });
+        return;
+    }
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("incoming-call-window"), builder, |ui, _| {
+        answer = call_card(ui, ui.max_rect(), &name, icon.as_deref(), group);
+    });
+    if !app.call_window_placed {
+        app.call_window_placed = crate::attention::place_in_corner(CALL_WINDOW_TITLE, 16);
+    }
+    match answer {
+        Some(true) => {
+            app.join_voice(None, channel);
+            app.open_dm(channel);
+            // The call is answered in the window, which comes to the front.
+            use egui::ViewportCommand;
+            for command in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+            }
+        }
+        Some(false) => {
+            app.declined.insert(channel);
+            app.send(Command::DeclineCall(channel));
+        }
+        None => {}
+    }
+}
+
+/// The incoming-call window's content in `rect`: who calls, Decline and Accept (`Some(true)`
+/// when accepted).
+fn call_card(ui: &mut Ui, rect: Rect, name: &str, icon: Option<&str>, group: bool) -> Option<bool> {
+    let mut answer = None;
+    ui.painter().rect_filled(rect, 0.0, theme::RAIL);
+    ui.painter().rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, theme::MENU_BORDER), StrokeKind::Inside);
+    let face = Rect::from_center_size(pos2(rect.left() + 16.0 + 26.0, rect.center().y), vec2(52.0, 52.0));
+    match icon {
+        Some(url) => egui::Image::from_uri(url).corner_radius(26.0).show_loading_spinner(false).paint_at(ui, face),
+        None => avatar(ui, face, None, name),
+    }
+    // A soft ring pulsing while it rings, at 20 frames a second.
+    let t = ui.input(|i| i.time) as f32;
+    let pulse = (t * 2.5).sin() * 0.5 + 0.5;
+    ui.painter().circle_stroke(face.center(), 29.0 + pulse * 3.0, Stroke::new(2.0, theme::GREEN.gamma_multiply(1.0 - pulse * 0.6)));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    let x = face.right() + 14.0;
+    let text_width = rect.right() - 112.0 - x;
+    paint_text(ui, pos2(x, rect.center().y - 10.0), name, theme::bold(15.5), theme::BRIGHT, text_width);
+    let what = if group { "Incoming group call…" } else { "Incoming call…" };
+    ui.painter().text(pos2(x, rect.center().y + 11.0), Align2::LEFT_CENTER, what, FontId::proportional(13.0), theme::MUTED);
+    let y = rect.center().y;
+    if round_button(ui, pos2(rect.right() - 82.0, y), 20.0, "window-decline", "Decline", glyph::HANG_UP, theme::RED, Color32::WHITE).clicked() {
+        answer = Some(false);
+    }
+    if round_button(ui, pos2(rect.right() - 34.0, y), 20.0, "window-accept", "Accept", glyph::PHONE, theme::GREEN, Color32::WHITE).clicked() {
+        answer = Some(true);
+    }
+    answer
 }
 
 /// A card over everything while a direct-message call rings this account.
