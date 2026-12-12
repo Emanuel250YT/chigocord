@@ -9,6 +9,7 @@
 #[macro_use]
 mod i18n;
 mod app;
+mod instance;
 mod attention;
 mod audio;
 mod accounts;
@@ -219,6 +220,29 @@ fn main() -> eframe::Result {
     let start_hidden = !demo && settings.start_minimized && args.iter().any(|a| a == settings::AUTOSTART_FLAG);
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
     let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    // `--probe-instance [secs]`: whether this start would run or hand over, without a window and
+    // without bringing anything forward; when it runs it holds the place for `secs`.
+    if let Some(i) = args.iter().position(|a| a == "--probe-instance") {
+        match instance::claim(ctx_slot.clone(), true) {
+            instance::Claim::Run(lock) => {
+                println!("instance: runs (no other Chigocord)");
+                std::thread::sleep(std::time::Duration::from_secs(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0)));
+                drop(lock);
+            }
+            instance::Claim::Quit => println!("instance: another Chigocord runs; this start would hand over to it"),
+        }
+        return Ok(());
+    }
+    // One Chigocord at a time; demos and tools run beside it. Started again by the person, the
+    // running one comes to the front; started by Windows at sign-in, it stays where it is.
+    let lock = if demo || bench || screenshot.is_some() {
+        None
+    } else {
+        match instance::claim(ctx_slot.clone(), args.iter().any(|a| a == settings::AUTOSTART_FLAG)) {
+            instance::Claim::Run(lock) => Some(lock),
+            instance::Claim::Quit => return Ok(()),
+        }
+    };
     // Development builds never replace themselves.
     let updater = (!demo && !bench && !cfg!(debug_assertions)).then(|| update::Updater::start(runtime.handle(), settings.check_updates, ctx_slot.clone()));
     let (snapshot, commands, events) = if demo {
@@ -234,7 +258,8 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Chigocord")
+            // Demo windows are never taken for an older Chigocord (see `instance`).
+            .with_title(if demo { "Chigocord Demo" } else { instance::TITLE })
             .with_app_id("chigocord")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([960.0, 560.0])
@@ -439,6 +464,8 @@ fn main() -> eframe::Result {
         }),
     );
     runtime.shutdown_background();
+    // The new version, started next, must find the place free.
+    drop(lock);
     update::restart_if_requested();
     result
 }
