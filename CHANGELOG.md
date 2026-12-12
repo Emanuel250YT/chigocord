@@ -6,6 +6,13 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting Chigocord while it was already running, from the tray or another folder or version,
+  opened a second copy. Now only one runs: starting it again brings the running one to the
+  front, and Windows' start at sign-in leaves it where it is. Versions up to 0.4.0 are found
+  by their window, so they are brought up too.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

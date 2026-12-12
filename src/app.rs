@@ -1090,6 +1090,12 @@ impl App {
             }
             Some(_) => {}
         }
+        // Started again while running: come to the front, as the tray's Open does.
+        if crate::instance::take_show() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         while let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
             match action {
                 TrayAction::Show => {
