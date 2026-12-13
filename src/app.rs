@@ -10,7 +10,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cache::{self, Snapshot};
 use crate::discord::gateway::GatewayEvent;
-use crate::discord::model::{Id, Message};
+use crate::discord::model::{Id, Message, MessageDelete, MessageUpdate};
+use crate::discord::rest::ReplyTo;
 use crate::discord::remote_auth::QrEvent;
 use crate::folders::Layout;
 use crate::session::{Command, Event, PAGE};
@@ -192,6 +193,18 @@ pub struct App {
     pub last_channels: HashMap<Id, Id>,
     pub collapsed: HashSet<Id>,
     pub drafts: HashMap<Id, String>,
+    /// The message each channel's message box answers ("Replying to …").
+    pub replies: HashMap<Id, crate::ui::compose::Reply>,
+    /// The message being edited in place.
+    pub editing: Option<crate::ui::compose::Editing>,
+    /// A deletion waiting for a yes.
+    pub delete_ask: Option<crate::ui::compose::DeleteAsk>,
+    /// Edits on their way, with the text and edit time before them, to put back if Discord
+    /// refuses.
+    edits_sent: HashMap<Id, (String, Option<String>)>,
+    /// Messages taken out of their chat while their deletion is on its way, to put back if
+    /// Discord refuses.
+    deleting: HashMap<Id, Message>,
     /// Files waiting to go with the next message, per channel.
     pub attachments: HashMap<Id, Vec<OutgoingFile>>,
     pub notice: Option<(String, Instant)>,
@@ -230,6 +243,8 @@ pub struct App {
     pub call_window_placed: bool,
     /// `--demo-call-window`: the demo shows the incoming-call window too (still silent).
     pub demo_call_window: bool,
+    /// `--demo-message-menu` and `--demo-message-actions`: the pointer the demo pretends.
+    pub demo_pointer: Option<crate::demo::Pointer>,
     /// With `--screenshot`, that window's card is drawn in the main window, which is what a
     /// screenshot captures.
     pub call_window_inline: bool,
@@ -389,6 +404,7 @@ impl App {
             stream_window: None,
             watching: None,
             demo_call_window: false,
+            demo_pointer: None,
             call_window_inline: false,
             overlay: Default::default(),
             muted: false,
@@ -416,6 +432,11 @@ impl App {
             last_channels: HashMap::new(),
             collapsed: HashSet::new(),
             drafts: HashMap::new(),
+            replies: HashMap::new(),
+            editing: None,
+            delete_ask: None,
+            edits_sent: HashMap::new(),
+            deleting: HashMap::new(),
             attachments: HashMap::new(),
             notice: None,
             focus_composer: false,
@@ -595,6 +616,20 @@ impl App {
                     if let Some(p) = self.store.log(channel).pending.iter_mut().find(|p| p.nonce == nonce) {
                         p.error = Some(error);
                     }
+                }
+            },
+            Event::Edited { channel, message, result } => self.edited(channel, message, result),
+            Event::Deleted { channel, message, result } => match result {
+                Ok(()) => {
+                    self.deleting.remove(&message);
+                    // Replies to it say so, even before the gateway's MESSAGE_DELETE.
+                    self.store.message_delete(MessageDelete { id: Some(message), ids: Vec::new(), channel_id: channel });
+                }
+                Err(error) => {
+                    if let Some(taken) = self.deleting.remove(&message) {
+                        self.store.put_back_message(taken);
+                    }
+                    self.notify(t!("Could not delete the message: {error}", error = error));
                 }
             },
             Event::Notice(text) => self.notify(text),
@@ -980,7 +1015,10 @@ impl App {
                 }
             }
             GatewayEvent::MessageUpdate(update) => self.store.message_update(*update),
-            GatewayEvent::MessageDelete(event) => self.store.message_delete(event),
+            GatewayEvent::MessageDelete(event) => {
+                self.forget_deleted(event.id.iter().chain(&event.ids).copied().collect());
+                self.store.message_delete(event);
+            }
             GatewayEvent::ReactionAdd(event) => self.store.reaction(event, true),
             GatewayEvent::ReactionRemove(event) => self.store.reaction(event, false),
             GatewayEvent::Typing(event) => self.store.typing_start(event),
@@ -1382,34 +1420,138 @@ impl App {
         }
         let nonce = Id::now().to_string();
         let progress = Progress::new(files.iter().map(|f| f.size).sum());
+        let (reply, answered) = self.take_reply(channel);
         self.store.log(channel).pending.push(Pending {
             nonce: nonce.clone(),
             content: content.clone(),
             error: None,
             files: files.iter().map(|f| f.name.clone()).collect(),
             progress: (!files.is_empty()).then(|| progress.clone()),
+            reply: answered,
         });
         self.last_typing = None;
-        self.send(Command::Send { channel, content, nonce, files, stickers: Vec::new(), progress });
+        self.send(Command::Send { channel, content, nonce, files, stickers: Vec::new(), progress, reply });
     }
 
     /// Posts a GIF's link on its own, leaving the draft and its files for the next message, as
-    /// Discord's picker does.
+    /// Discord's picker does; it answers the message being replied to.
     pub fn send_link(&mut self, channel: Id, link: String) {
         let nonce = Id::now().to_string();
-        self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: link.clone(), error: None, files: Vec::new(), progress: None });
+        let (reply, answered) = self.take_reply(channel);
+        self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: link.clone(), reply: answered, ..Default::default() });
         self.last_typing = None;
-        self.send(Command::Send { channel, content: link, nonce, files: Vec::new(), stickers: Vec::new(), progress: Progress::new(0) });
+        self.send(Command::Send { channel, content: link, nonce, files: Vec::new(), stickers: Vec::new(), progress: Progress::new(0), reply });
     }
 
-    /// Sends a sticker as a message of its own.
+    /// Sends a sticker as a message of its own, as a reply when one is being written.
     pub fn send_sticker(&mut self, channel: Id, sticker: &crate::discord::model::Sticker) {
         let nonce = Id::now().to_string();
         let shown = t!("Sticker: {name}", name = sticker.name);
-        self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: shown, error: None, files: Vec::new(), progress: None });
+        let (reply, answered) = self.take_reply(channel);
+        self.store.log(channel).pending.push(Pending { nonce: nonce.clone(), content: shown, reply: answered, ..Default::default() });
         self.last_typing = None;
         let progress = Progress::new(0);
-        self.send(Command::Send { channel, content: String::new(), nonce, files: Vec::new(), stickers: vec![sticker.id], progress });
+        self.send(Command::Send { channel, content: String::new(), nonce, files: Vec::new(), stickers: vec![sticker.id], progress, reply });
+    }
+
+    /// The reply the next message of a channel carries, and the message it answers (shown above
+    /// it while it is sent); the message box is no longer replying after it.
+    fn take_reply(&mut self, channel: Id) -> (Option<ReplyTo>, Option<Box<Message>>) {
+        let Some(reply) = self.replies.remove(&channel) else { return (None, None) };
+        let guild = self.store.channel(channel).and_then(|c| c.guild_id);
+        (Some(reply.target(guild)), Some(reply.message))
+    }
+
+    /// Up in an empty message box: the account's newest message there goes into editing.
+    pub fn edit_last(&mut self, channel: Id) -> bool {
+        let Some(message) = self.store.last_editable(channel) else { return false };
+        self.editing = Some(crate::ui::compose::Editing::new(message));
+        true
+    }
+
+    /// Enter or Escape in the message being edited.
+    pub fn finish_edit(&mut self, done: crate::ui::compose::Done) {
+        use crate::ui::compose::{DeleteAsk, Done, Outcome};
+        let Some(editing) = self.editing.take() else { return };
+        match (done, editing.outcome()) {
+            (Done::Cancel, _) | (Done::Save, Outcome::Unchanged) => {}
+            (Done::Save, Outcome::Save(content)) => self.save_edit(editing.channel, editing.message, content),
+            (Done::Save, Outcome::AskDelete) => {
+                // Saving nothing deletes the message, as in Discord: ask first, and go on editing
+                // if the answer is no.
+                if let Some(message) = self.store.message(editing.channel, editing.message) {
+                    self.delete_ask = Some(DeleteAsk::new(message));
+                }
+                self.editing = Some(editing);
+                return;
+            }
+        }
+        self.focus_composer = true;
+    }
+
+    /// Changes a message's text at once (as Discord does), then on Discord; the old text comes
+    /// back if Discord refuses.
+    pub fn save_edit(&mut self, channel: Id, message: Id, content: String) {
+        let Some(old) = self.store.message(channel, message) else { return };
+        let before = (old.content.clone(), old.edited_timestamp.clone());
+        let now = chrono::Utc::now().to_rfc3339();
+        self.store.message_update(MessageUpdate { id: message, channel_id: channel, content: Some(content.clone()), edited_timestamp: Some(now), ..Default::default() });
+        if !self.demo {
+            self.edits_sent.insert(message, before);
+            self.send(Command::EditMessage { channel, message, content });
+        }
+    }
+
+    fn edited(&mut self, channel: Id, message: Id, result: Result<Box<Message>, String>) {
+        let before = self.edits_sent.remove(&message);
+        match result {
+            // Discord's copy: the edit time it keeps and embeds of new links.
+            Ok(saved) => self.store.message_update(MessageUpdate {
+                id: message,
+                channel_id: channel,
+                content: Some(saved.content),
+                edited_timestamp: saved.edited_timestamp,
+                embeds: Some(saved.embeds),
+                attachments: Some(saved.attachments),
+            }),
+            Err(error) => {
+                if let Some((content, edited)) = before {
+                    self.store.message_update(MessageUpdate { id: message, channel_id: channel, content: Some(content), ..Default::default() });
+                    if let Some(shown) = self.store.logs.get_mut(&channel).and_then(|log| log.messages.get_mut(&message)) {
+                        shown.edited_timestamp = edited;
+                    }
+                }
+                self.notify(t!("Could not edit the message: {error}", error = error));
+            }
+        }
+    }
+
+    /// Deletes a message: it leaves the chat at once, and comes back if Discord refuses.
+    pub fn delete_message(&mut self, channel: Id, message: Id) {
+        self.forget_deleted(vec![message]);
+        if self.demo {
+            self.store.message_delete(MessageDelete { id: Some(message), ids: Vec::new(), channel_id: channel });
+            return;
+        }
+        if let Some(taken) = self.store.take_message(channel, message) {
+            self.deleting.insert(message, taken);
+        }
+        self.send(Command::DeleteMessage { channel, message });
+    }
+
+    /// Messages gone: no reply, edit or question about them stays open.
+    fn forget_deleted(&mut self, ids: Vec<Id>) {
+        self.replies.retain(|_, reply| !ids.contains(&reply.message.id));
+        if self.editing.as_ref().is_some_and(|editing| ids.contains(&editing.message)) {
+            self.editing = None;
+            self.focus_composer = true;
+        }
+        if self.delete_ask.as_ref().is_some_and(|ask| ids.contains(&ask.message.id)) {
+            self.delete_ask = None;
+        }
+        for id in &ids {
+            self.deleting.remove(id);
+        }
     }
 
     /// Starts a GIF search, unless the same one is already showing or on its way.
@@ -1584,6 +1726,11 @@ impl App {
         self.view = View::default();
         self.last_channels.clear();
         self.drafts.clear();
+        self.replies.clear();
+        self.editing = None;
+        self.delete_ask = None;
+        self.edits_sent.clear();
+        self.deleting.clear();
         self.attachments.clear();
         self.last_paste.clear();
         self.opened.clear();

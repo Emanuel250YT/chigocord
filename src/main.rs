@@ -207,6 +207,11 @@ fn main() -> eframe::Result {
         "--demo-overlay",
         "--demo-overlay-chat",
         "--demo-overlay-window",
+        "--demo-reply",
+        "--demo-edit",
+        "--demo-delete",
+        "--demo-message-menu",
+        "--demo-message-actions",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -443,6 +448,11 @@ fn main() -> eframe::Result {
                             app.expressions = Some(ui::expressions::Picker::new(channel, tab, anchor, 0).with_search(&search));
                         }
                     }
+                    Some("--demo-reply") => demo::reply(&mut app),
+                    Some("--demo-edit") => demo::edit(&mut app),
+                    Some("--demo-delete") => demo::delete(&mut app),
+                    Some("--demo-message-menu") => demo::point_at_own_message(&mut app, &cc.egui_ctx, false, true),
+                    Some("--demo-message-actions") => demo::point_at_own_message(&mut app, &cc.egui_ctx, true, false),
                     Some("--demo-group") => {
                         let group = discord::model::Id(502);
                         app.open_dm(group);

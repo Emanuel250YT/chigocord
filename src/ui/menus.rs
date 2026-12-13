@@ -6,6 +6,8 @@ use egui::{Button, Response, RichText, TextEdit, Ui};
 
 use crate::app::Viewer;
 use crate::discord::model::{Emoji, Id, Message, User};
+use crate::state::Rights;
+use crate::ui::compose;
 use crate::ui::reactions::{self, Request};
 
 /// What was right-clicked inside a message, kept while its menu is open.
@@ -112,8 +114,9 @@ pub fn message_link(guild: Option<Id>, channel: Id, message: Id) -> String {
 
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😭", "🔥"];
 
-/// The menu of a message; `viewer` opens a picture large.
-pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Option<Id>, viewer: &mut Option<Viewer>) {
+/// The menu of a message, in Discord's order: reactions, Edit Message and Reply, copying, then
+/// Delete Message (Shift+click deletes without asking). `viewer` opens a picture large.
+pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Option<Id>, rights: Rights, viewer: &mut Option<Viewer>) {
     let id = target_id(message.id);
     let ctx = &response.ctx;
     if response.container_secondary_clicked() {
@@ -167,12 +170,26 @@ pub fn message(response: &Response, message: &Message, guild: Option<Id>, me: Op
             reactions::request(ui.ctx(), Request::Pick { channel: message.channel_id, message: message.id, at });
             ui.close();
         }
+        let (channel, message_id) = (message.channel_id, message.id);
+        if rights.edit && ui.button(t!("Edit Message")).clicked() {
+            compose::request(ui.ctx(), compose::Request::Edit { channel, message: message_id });
+        }
+        if rights.reply && ui.button(t!("Reply")).clicked() {
+            compose::request(ui.ctx(), compose::Request::Reply { channel, message: message_id });
+        }
         ui.separator();
         if ui.add_enabled(!message.content.is_empty(), Button::new(t!("Copy Text"))).clicked() {
             ui.ctx().copy_text(message.content.clone());
         }
         if ui.button(t!("Copy Message Link")).clicked() {
             ui.ctx().copy_text(message_link(guild, message.channel_id, message.id));
+        }
+        if rights.delete {
+            let delete = Button::new(RichText::new(t!("Delete Message")).color(crate::theme::RED));
+            if ui.add(delete).clicked() {
+                let ask = !ui.input(|i| i.modifiers.shift);
+                compose::request(ui.ctx(), compose::Request::Delete { channel, message: message_id, ask });
+            }
         }
         ui.separator();
         if ui.button(t!("Copy Username")).clicked() {

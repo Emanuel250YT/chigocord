@@ -11,7 +11,7 @@ use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
 use crate::discord::model::{Channel, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, fetch_build_number};
 use crate::discord::remote_auth::{self, QrEvent};
-use crate::discord::rest::{CaptchaAnswer, MfaMethod, Rest, RestError};
+use crate::discord::rest::{CaptchaAnswer, MfaMethod, ReplyTo, Rest, RestError};
 use crate::secrets;
 use crate::stream::{self, StreamEvent};
 use crate::uploads::{self, OutgoingFile, Progress};
@@ -80,7 +80,12 @@ pub enum Command {
     JoinGuild(Box<Invite>),
     LeaveGuild(Id),
     LoadMessages { channel: Id, before: Option<Id> },
-    Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, stickers: Vec<Id>, progress: Arc<Progress> },
+    /// Sends a message, as a reply when `reply` says what it answers.
+    Send { channel: Id, content: String, nonce: String, files: Vec<OutgoingFile>, stickers: Vec<Id>, progress: Arc<Progress>, reply: Option<ReplyTo> },
+    /// Changes the text of one of the account's messages; the answer comes back as `Event::Edited`.
+    EditMessage { channel: Id, message: Id, content: String },
+    /// Deletes a message; the answer comes back as `Event::Deleted`.
+    DeleteMessage { channel: Id, message: Id },
     /// Opens the system file picker; the choice comes back as `Event::FilesPicked`.
     PickFiles(Id),
     Typing(Id),
@@ -128,6 +133,10 @@ pub enum Event {
     Gateway(GatewayEvent),
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     Sent { channel: Id, nonce: String, result: Result<Box<Message>, String> },
+    /// An edit saved (the message as it is now), or why not.
+    Edited { channel: Id, message: Id, result: Result<Box<Message>, String> },
+    /// A message deleted, or why not.
+    Deleted { channel: Id, message: Id, result: Result<(), String> },
     Notice(String),
     FilesPicked { channel: Id, files: Vec<OutgoingFile> },
     Voice(VoiceEvent),
@@ -578,16 +587,36 @@ async fn run(
                     sink.send(Event::Messages { channel, before, result });
                 });
             }
-            Command::Send { channel, content, nonce, files, stickers, progress } => {
+            Command::Send { channel, content, nonce, files, stickers, progress, reply } => {
                 let rest = rest.clone();
                 let sink = sink.clone();
                 tokio::spawn(async move {
                     let result = match files.is_empty() {
-                        true => rest.send_message(channel, &content, &nonce, &stickers).await,
-                        false => rest.send_with_files(channel, &content, &nonce, &files, &progress).await,
+                        true => rest.send_message(channel, &content, &nonce, &stickers, reply.as_ref()).await,
+                        false => rest.send_with_files(channel, &content, &nonce, &files, &progress, reply.as_ref()).await,
                     };
                     let result = result.map(Box::new).map_err(|e| e.to_string());
                     sink.send(Event::Sent { channel, nonce, result });
+                });
+            }
+            Command::EditMessage { channel, message, content } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let result = rest.edit_message(channel, message, &content).await.map(Box::new).map_err(|error| match error {
+                        RestError::Forbidden => t!("You can't edit this message.").to_owned(),
+                        error => error.to_string(),
+                    });
+                    sink.send(Event::Edited { channel, message, result });
+                });
+            }
+            Command::DeleteMessage { channel, message } => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let result = rest.delete_message(channel, message).await.map_err(|error| match error {
+                        RestError::Forbidden => t!("You can't delete this message.").to_owned(),
+                        error => error.to_string(),
+                    });
+                    sink.send(Event::Deleted { channel, message, result });
                 });
             }
             Command::PickFiles(channel) => {
