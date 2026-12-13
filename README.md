@@ -330,6 +330,10 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   the update toast, "What's new" and the screen picker.
 - `src/cache.rs`, `src/images.rs`, `src/secrets.rs`: the startup snapshot, pictures (disk cache,
   texture cache, GIF player) and the token in Credential Manager.
+- `site/`, `docs/`: the website (GitHub Pages, `docs/` on `main`) in the app's nine languages.
+  `site/page.html` is the English page, `site/locales/*.json` one dictionary per language and
+  `site/build.py` holds the measured numbers; `python site/build.py` writes `docs/index.html` and
+  `docs/<language>/index.html`.
 
 Paths inside the crate are absolute (`crate::...`), never `super::`.
 
