@@ -6,6 +6,26 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Reply to messages: Reply in a message's menu, or the reply button over it, puts "Replying to"
+  and the author's name over the message box. "@ ON" pings the author and a click turns it off;
+  the X or Escape drops the reply. GIFs and stickers sent from the picker go as the reply too.
+- Edit your messages in place: Edit Message in the menu, the pencil over the message, or Up in an
+  empty message box. Enter saves, Shift+Enter starts a new line and Escape cancels; saving it
+  empty asks to delete the message. The new text shows at once with "(edited)", and comes back
+  as it was if Discord refuses the edit.
+- Delete messages: Delete Message in the menu asks first, showing the message; Shift+click skips
+  the question, and holding Shift over a message shows a red button that deletes it at once.
+  With Manage Messages you can delete other people's messages in a server too.
+- A reply whose message was deleted says "Original message was deleted", and the replies to an
+  edited message show its new text.
+
+### Changed
+
+- The button over a hovered message is a small bar, as in Discord: add a reaction, reply, and
+  edit your own messages. It stays up while the pointer is on it.
+
 ## [0.4.1] - 2026-12-12
 
 ### Fixed

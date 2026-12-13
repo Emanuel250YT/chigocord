@@ -101,6 +101,11 @@ pub mod glyph {
     pub const SPEAKER: &str = "\u{E767}";
     pub const POP_OUT: &str = "\u{E8A7}";
     pub const FULL_SCREEN: &str = "\u{E740}";
+    pub const REPLY: &str = "\u{E97A}";
+    /// A pencil.
+    pub const EDIT: &str = "\u{E70F}";
+    /// A trash can.
+    pub const DELETE: &str = "\u{E74D}";
 }
 
 pub fn icon(size: f32) -> FontId {

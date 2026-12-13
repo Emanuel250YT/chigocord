@@ -836,6 +836,48 @@ pub struct StickerItem {
     pub format_type: u8,
 }
 
+/// Message types that matter for replying, editing and deleting.
+pub mod message_kind {
+    pub const DEFAULT: u8 = 0;
+    pub const RECIPIENT_ADD: u8 = 1;
+    pub const RECIPIENT_REMOVE: u8 = 2;
+    pub const CALL: u8 = 3;
+    pub const CHANNEL_NAME_CHANGE: u8 = 4;
+    pub const CHANNEL_ICON_CHANGE: u8 = 5;
+    pub const USER_JOIN: u8 = 7;
+    pub const REPLY: u8 = 19;
+    pub const CHAT_INPUT_COMMAND: u8 = 20;
+    pub const THREAD_STARTER_MESSAGE: u8 = 21;
+    pub const CONTEXT_MENU_COMMAND: u8 = 23;
+
+    /// Only plain messages and replies can be edited, as in Discord.
+    pub fn editable(kind: u8) -> bool {
+        matches!(kind, DEFAULT | REPLY)
+    }
+
+    /// Group and call notices and a thread's first message stay; Discord refuses to delete them.
+    pub fn deletable(kind: u8) -> bool {
+        !matches!(kind, RECIPIENT_ADD | RECIPIENT_REMOVE | CALL | CHANNEL_NAME_CHANGE | CHANNEL_ICON_CHANGE | THREAD_STARTER_MESSAGE)
+    }
+
+    /// Messages, command answers, welcome and boost notices take replies; other notices don't.
+    pub fn replyable(kind: u8) -> bool {
+        matches!(kind, DEFAULT | USER_JOIN | 8..=11 | REPLY | CHAT_INPUT_COMMAND | CONTEXT_MENU_COMMAND)
+    }
+}
+
+/// What a reply points at. A reply whose message was deleted keeps this and loses
+/// `referenced_message`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MessageReference {
+    #[serde(default)]
+    pub message_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Message {
     pub id: Id,
@@ -864,6 +906,8 @@ pub struct Message {
     pub kind: u8,
     #[serde(default)]
     pub referenced_message: Option<Box<Message>>,
+    #[serde(default)]
+    pub message_reference: Option<MessageReference>,
     #[serde(default, deserialize_with = "nonce", skip_serializing)]
     pub nonce: Option<String>,
     #[serde(default)]
@@ -1186,5 +1230,27 @@ mod tests {
         let m: Message =
             serde_json::from_str(r#"{"id":"1","channel_id":"2","author":{"id":"3","username":"a"},"nonce":123}"#).unwrap();
         assert_eq!(m.nonce.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn a_reply_to_a_deleted_message_keeps_its_reference() {
+        let m: Message = serde_json::from_str(
+            r#"{"id":"1","channel_id":"2","type":19,"referenced_message":null,
+                "message_reference":{"type":0,"channel_id":"2","message_id":"7","guild_id":"5"}}"#,
+        )
+        .unwrap();
+        assert!(m.referenced_message.is_none());
+        assert_eq!(m.message_reference, Some(MessageReference { message_id: Some(Id(7)), channel_id: Some(Id(2)), guild_id: Some(Id(5)) }));
+    }
+
+    #[test]
+    fn only_messages_and_replies_are_edited_and_notices_stay() {
+        use crate::discord::model::message_kind::*;
+        assert!(editable(DEFAULT) && editable(REPLY));
+        assert!(!editable(CHAT_INPUT_COMMAND) && !editable(USER_JOIN) && !editable(CALL));
+        assert!(deletable(DEFAULT) && deletable(REPLY) && deletable(USER_JOIN) && deletable(CHAT_INPUT_COMMAND));
+        assert!(!deletable(RECIPIENT_ADD) && !deletable(CALL) && !deletable(CHANNEL_NAME_CHANGE) && !deletable(THREAD_STARTER_MESSAGE));
+        assert!(replyable(DEFAULT) && replyable(REPLY) && replyable(USER_JOIN) && replyable(9));
+        assert!(!replyable(RECIPIENT_REMOVE) && !replyable(CHANNEL_ICON_CHANGE) && !replyable(6));
     }
 }
