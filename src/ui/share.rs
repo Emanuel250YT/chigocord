@@ -28,6 +28,7 @@ impl Picker {
     pub fn demo() -> Self {
         let monitor = |n: u32, left: i32, width: u32, height: u32| Monitor {
             id: (0, n),
+            device: String::new(),
             name: t!("Screen {number}", number = n + 1),
             primary: n == 0,
             left,

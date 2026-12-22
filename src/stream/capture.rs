@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, DXGI_OUTPUT_DESC, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -34,6 +34,8 @@ use windows::core::Interface;
 pub struct Monitor {
     /// Stable within a run: adapter and output order.
     pub id: (u32, u32),
+    /// Windows' name for it, like `\\.\DISPLAY1`.
+    pub device: String,
     pub name: String,
     pub primary: bool,
     /// Where it sits on the desktop, in pixels.
@@ -60,13 +62,14 @@ pub fn monitors() -> Vec<Monitor> {
                 continue;
             }
             let RECT { left, top, right, bottom } = desc.DesktopCoordinates;
-            let device = String::from_utf16_lossy(&desc.DeviceName);
-            let number = device.trim_end_matches('\0').trim_start_matches(r"\\.\DISPLAY").to_owned();
+            let device = device_name(&desc);
+            let number = device.trim_start_matches(r"\\.\DISPLAY").to_owned();
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let primary = unsafe { GetMonitorInfoW(desc.Monitor, &mut info) }.as_bool() && info.dwFlags & 1 != 0;
             found.push(Monitor {
                 id: (adapter_index, output_index),
                 name: t!("Screen {number}", number = number),
+                device,
                 primary,
                 left,
                 top,
@@ -77,6 +80,22 @@ pub fn monitors() -> Vec<Monitor> {
     }
     found.sort_by_key(|m| (!m.primary, m.left, m.top));
     found
+}
+
+fn device_name(desc: &DXGI_OUTPUT_DESC) -> String {
+    String::from_utf16_lossy(&desc.DeviceName).trim_end_matches('\0').to_owned()
+}
+
+impl Monitor {
+    /// Whether an output found by its order is still this screen: plugging one in or out between
+    /// choosing and streaming moves the others up.
+    fn is(&self, desc: &DXGI_OUTPUT_DESC) -> bool {
+        let RECT { left, top, right, bottom } = desc.DesktopCoordinates;
+        desc.AttachedToDesktop.as_bool()
+            && device_name(desc) == self.device
+            && (left, top) == (self.left, self.top)
+            && (right - left, bottom - top) == (self.width as i32, self.height as i32)
+    }
 }
 
 /// A Direct3D device on one graphics card, shared by the monitors plugged into it.
@@ -325,7 +344,11 @@ impl Source {
     fn open(factory: &IDXGIFactory1, monitor: &Monitor, devices: &mut Vec<Device>) -> anyhow::Result<Self> {
         let (adapter, (_, device, context)) = device_for(factory, monitor.id.0, devices)?;
         let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(monitor.id.1) }.context("output")?.cast()?;
-        let screen = unsafe { output.GetDesc() }.ok().and_then(|desc| Screen::of(desc.Monitor));
+        let desc = unsafe { output.GetDesc() }.context("output")?;
+        if !monitor.is(&desc) {
+            bail!("the screens changed since {} was chosen", monitor.name);
+        }
+        let screen = Screen::of(desc.Monitor).filter(|screen| screen.area == desc.DesktopCoordinates);
         Ok(Self {
             monitor: monitor.clone(),
             adapter,
@@ -799,6 +822,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         let screen = capturer.sources[0].screen.unwrap();
+        // Another screen in the chosen one's place in the list is not opened.
+        let mut other = monitors[0].clone();
+        other.device = r"\\.\DISPLAY99".into();
+        let factory = unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1() }.unwrap();
+        assert!(crate::stream::capture::Source::open(&factory, &other, &mut Vec::new()).is_err());
         // One that is not where it was is never read.
         let mut moved = screen;
         moved.area.left += 1;
