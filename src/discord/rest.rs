@@ -8,7 +8,7 @@ use reqwest::{Method, RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::discord::model::{Channel, Emoji, Id, Invite, Message, User, UserProfile};
+use crate::discord::model::{Channel, Collectible, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, user_agent};
 use crate::uploads::{OutgoingFile, Progress, Source};
 
@@ -187,14 +187,25 @@ impl Rest {
         response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
     }
 
-    pub async fn send_message(&self, channel: Id, content: &str, nonce: &str, stickers: &[Id]) -> Result<Message, RestError> {
-        let mut body = json!({ "content": content, "nonce": nonce, "tts": false, "flags": 0, "mobile_network_type": "unknown" });
-        if !stickers.is_empty() {
-            body["sticker_ids"] = json!(stickers.iter().map(|id| id.to_string()).collect::<Vec<_>>());
-        }
+    pub async fn send_message(&self, channel: Id, content: &str, nonce: &str, stickers: &[Id], reply: Option<&ReplyTo>) -> Result<Message, RestError> {
+        let body = message_body(content, nonce, stickers, reply);
         let path = format!("/channels/{channel}/messages");
         let response = self.send(|| self.request(Method::POST, &path).json(&body)).await?;
         response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
+    }
+
+    /// Changes the text of one of the account's messages; answers the message as it is now.
+    pub async fn edit_message(&self, channel: Id, message: Id, content: &str) -> Result<Message, RestError> {
+        let body = edit_body(content);
+        let path = format!("/channels/{channel}/messages/{message}");
+        let response = self.send(|| self.request(Method::PATCH, &path).json(&body)).await?;
+        response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
+    }
+
+    /// Deletes a message: the account's own, or anyone's with Manage Messages.
+    pub async fn delete_message(&self, channel: Id, message: Id) -> Result<(), RestError> {
+        let path = format!("/channels/{channel}/messages/{message}");
+        self.send(|| self.request(Method::DELETE, &path)).await.map(|_| ())
     }
 
     /// Sends a message with files the way the official clients do: ask Discord for upload slots,
@@ -206,6 +217,7 @@ impl Rest {
         nonce: &str,
         files: &[OutgoingFile],
         progress: &Arc<Progress>,
+        reply: Option<&ReplyTo>,
     ) -> Result<Message, RestError> {
         #[derive(Deserialize)]
         struct Slots {
@@ -239,7 +251,7 @@ impl Rest {
             .enumerate()
             .map(|(i, (f, s))| json!({ "id": i.to_string(), "filename": f.name, "uploaded_filename": s.upload_filename }))
             .collect();
-        let body = json!({
+        let mut body = json!({
             "content": content,
             "nonce": nonce,
             "channel_id": channel.to_string(),
@@ -250,6 +262,7 @@ impl Rest {
             "flags": 0,
             "mobile_network_type": "unknown",
         });
+        add_reply(&mut body, reply);
         let path = format!("/channels/{channel}/messages");
         let response = self.send(|| self.request(Method::POST, &path).json(&body)).await?;
         response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))
@@ -514,10 +527,28 @@ impl Rest {
         self.send(|| self.request(Method::PATCH, "/users/@me/profile").json(changes)).await.map(|_| ())
     }
 
-    /// The account's nickname in a server; `None` takes it away.
-    pub async fn set_nickname(&self, guild: Id, nick: Option<&str>) -> Result<(), RestError> {
+    /// Changes the account's synced settings: `status`, `custom_status`.
+    pub async fn update_settings(&self, changes: &serde_json::Value) -> Result<(), RestError> {
+        self.send(|| self.request(Method::PATCH, "/users/@me/settings").json(changes)).await.map(|_| ())
+    }
+
+    /// How the account looks in a server: `nick`, `avatar`, the decoration, the name's style.
+    pub async fn update_member(&self, guild: Id, changes: &serde_json::Value) -> Result<(), RestError> {
         let path = format!("/guilds/{guild}/members/@me");
-        self.send(|| self.request(Method::PATCH, &path).json(&json!({ "nick": nick }))).await.map(|_| ())
+        self.send(|| self.request(Method::PATCH, &path).json(changes)).await.map(|_| ())
+    }
+
+    /// The account's profile in a server: `pronouns`, `bio`, `banner`, the colors, the effect.
+    pub async fn update_member_profile(&self, guild: Id, changes: &serde_json::Value) -> Result<(), RestError> {
+        let path = format!("/guilds/{guild}/profile/@me");
+        self.send(|| self.request(Method::PATCH, &path).json(changes)).await.map(|_| ())
+    }
+
+    /// The decorations, nameplates and profile effects the account owns.
+    pub async fn collectibles(&self) -> Result<Vec<Collectible>, RestError> {
+        let response = self.send(|| self.request(Method::GET, "/users/@me/collectibles-purchases")).await?;
+        let products: serde_json::Value = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(crate::discord::model::collectibles(&products))
     }
 
     /// Logs in with an email or phone number and a password, as discord.com's login form does.
@@ -554,6 +585,44 @@ impl Rest {
         let answer: Answer = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
         Ok(answer.phone)
     }
+}
+
+/// The message a new one answers, and whether its author is mentioned (Discord's "@ ON").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTo {
+    /// `None` in direct messages and groups.
+    pub guild: Option<Id>,
+    pub channel: Id,
+    pub message: Id,
+    pub mention: bool,
+}
+
+/// A new message's body, as discord.com posts it.
+fn message_body(content: &str, nonce: &str, stickers: &[Id], reply: Option<&ReplyTo>) -> serde_json::Value {
+    let mut body = json!({ "content": content, "nonce": nonce, "tts": false, "flags": 0, "mobile_network_type": "unknown" });
+    if !stickers.is_empty() {
+        body["sticker_ids"] = json!(stickers.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+    }
+    add_reply(&mut body, reply);
+    body
+}
+
+/// Makes a message a reply: `message_reference` points at the message answered (type 0 is a
+/// reply, not a forward), and `allowed_mentions` keeps every mention in the text while
+/// `replied_user` says whether the author is pinged.
+fn add_reply(body: &mut serde_json::Value, reply: Option<&ReplyTo>) {
+    let Some(reply) = reply else { return };
+    let mut reference = json!({ "channel_id": reply.channel.to_string(), "message_id": reply.message.to_string(), "type": 0 });
+    if let Some(guild) = reply.guild {
+        reference["guild_id"] = json!(guild.to_string());
+    }
+    body["message_reference"] = reference;
+    body["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": reply.mention });
+}
+
+/// An edit's body: only the text changes.
+fn edit_body(content: &str) -> serde_json::Value {
+    json!({ "content": content })
 }
 
 /// What `/auth/login` answers: the token, or a ticket for the second factor.
@@ -645,7 +714,7 @@ fn with_captcha(mut request: RequestBuilder, captcha: Option<&CaptchaAnswer>) ->
 #[cfg(test)]
 mod tests {
     use crate::discord::model::{Emoji, Id};
-    use crate::discord::rest::{emoji_path, percent};
+    use crate::discord::rest::{ReplyTo, edit_body, emoji_path, message_body, percent};
 
     #[test]
     fn form_errors_say_what_is_wrong() {
@@ -674,5 +743,34 @@ mod tests {
         assert_eq!(emoji_path(&Emoji { id: Some(Id(42)), name: Some("ferris".into()), animated: false }), "ferris:42");
         assert_eq!(percent("rust-lang_2.0~"), "rust-lang_2.0~");
         assert_eq!(percent("a/b?c"), "a%2Fb%3Fc");
+    }
+
+    #[test]
+    fn a_plain_message_is_no_reply() {
+        let body = message_body("hi", "42", &[], None);
+        assert_eq!(body, serde_json::json!({ "content": "hi", "nonce": "42", "tts": false, "flags": 0, "mobile_network_type": "unknown" }));
+        let sticker = message_body("", "43", &[Id(9)], None);
+        assert_eq!(sticker["sticker_ids"], serde_json::json!(["9"]));
+        assert!(sticker.get("message_reference").is_none() && sticker.get("allowed_mentions").is_none());
+    }
+
+    #[test]
+    fn a_reply_points_at_its_message_and_pings_as_asked() {
+        let reply = ReplyTo { guild: Some(Id(1)), channel: Id(2), message: Id(3), mention: true };
+        let body = message_body("yes", "44", &[], Some(&reply));
+        assert_eq!(body["message_reference"], serde_json::json!({ "guild_id": "1", "channel_id": "2", "message_id": "3", "type": 0 }));
+        assert_eq!(body["allowed_mentions"], serde_json::json!({ "parse": ["users", "roles", "everyone"], "replied_user": true }));
+        assert_eq!(body["content"], "yes");
+
+        // In a direct message there is no server, and "@ OFF" keeps the author from being pinged.
+        let quiet = ReplyTo { guild: None, mention: false, ..reply };
+        let body = message_body("ok", "45", &[], Some(&quiet));
+        assert_eq!(body["message_reference"], serde_json::json!({ "channel_id": "2", "message_id": "3", "type": 0 }));
+        assert_eq!(body["allowed_mentions"]["replied_user"], false);
+    }
+
+    #[test]
+    fn an_edit_sends_only_the_text() {
+        assert_eq!(edit_body("fixed typo"), serde_json::json!({ "content": "fixed typo" }));
     }
 }

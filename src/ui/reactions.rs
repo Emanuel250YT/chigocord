@@ -129,20 +129,6 @@ pub fn smiley(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
     painter.vline(plus.x, (plus.y - 3.0)..=(plus.y + 3.0), Stroke::new(1.5, color));
 }
 
-/// The reaction button over a hovered message, at its top right.
-pub fn hover_button(ui: &mut Ui, row: Rect, message: &Message) {
-    let rect = Rect::from_min_size(pos2(row.right() - theme::GUTTER - 36.0, row.top() + 2.0), vec2(36.0, 26.0));
-    let response = ui
-        .interact(rect, egui::Id::unique(("react-button", message.id)), Sense::click())
-        .on_hover_text(t!("Add Reaction"))
-        .on_hover_cursor(CursorIcon::PointingHand);
-    ui.painter().rect(rect, 6.0, theme::CHAT, Stroke::new(1.0, theme::RAIL), egui::StrokeKind::Inside);
-    smiley(ui, rect.center(), 7.0, if response.hovered() { theme::BRIGHT } else { theme::MUTED });
-    if response.clicked() {
-        request(ui.ctx(), Request::Pick { channel: message.channel_id, message: message.id, at: rect.left_bottom() });
-    }
-}
-
 const PICKER: egui::Vec2 = vec2(372.0, 420.0);
 const CELL: f32 = 44.0;
 

@@ -10,6 +10,8 @@ use crate::discord::model::*;
 
 const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
+const MANAGE_MESSAGES: u64 = 1 << 13;
+const MENTION_EVERYONE: u64 = 1 << 17;
 /// Messages kept in memory per channel.
 const KEEP_MESSAGES: usize = 400;
 /// Messages kept for a chat in memory but not on screen: one page.
@@ -78,6 +80,8 @@ pub struct Pending {
     /// Names of the files going with it, and how much of them is uploaded.
     pub files: Vec<String>,
     pub progress: Option<std::sync::Arc<crate::uploads::Progress>>,
+    /// The message it answers, shown above it while it is sent.
+    pub reply: Option<Box<Message>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -123,7 +127,29 @@ impl View {
 #[derive(Clone, Debug, Default)]
 pub struct UserStatus {
     pub status: Status,
+    /// The line under their name.
     pub activity: Option<String>,
+    /// Everything they are doing, for their profile.
+    pub activities: Vec<Activity>,
+}
+
+/// The account's own status, as its settings say: Discord doesn't echo it as a presence.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnStatus {
+    /// `online`, `idle`, `dnd` or `invisible`; empty while unknown.
+    pub status: String,
+    pub custom: Option<CustomStatus>,
+}
+
+impl OwnStatus {
+    /// Online until the settings say otherwise.
+    pub fn status(&self) -> Status {
+        if self.status.is_empty() { Status::Online } else { Status::parse(&self.status) }
+    }
+
+    pub fn custom(&self) -> Option<&CustomStatus> {
+        self.custom.as_ref().filter(|custom| !custom.expired())
+    }
 }
 
 /// A person's roles and nickname in one guild.
@@ -157,6 +183,7 @@ impl MemberList {
 #[derive(Default)]
 pub struct Store {
     pub me: Option<User>,
+    pub own: OwnStatus,
     pub guilds: Vec<Guild>,
     pub dms: Vec<Channel>,
     pub reads: HashMap<Id, ReadMark>,
@@ -280,6 +307,9 @@ impl Store {
         self.muted_channels =
             settings.iter().flat_map(|s| s.channel_overrides.iter()).filter(|o| o.muted).map(|o| o.channel_id).collect();
 
+        if let Some(settings) = &ready.user_settings {
+            self.own = OwnStatus { status: settings.status.clone().unwrap_or_default(), custom: settings.custom_status.clone() };
+        }
         self.people = users.clone();
         self.relationships = ready
             .relationships
@@ -633,8 +663,31 @@ impl Store {
                 self.presences.remove(&id);
             }
             status => {
-                self.presences.insert(id, UserStatus { status, activity: presence.activity_line() });
+                self.presences.insert(id, UserStatus { status, activity: presence.activity_line(), activities: presence.activities.clone() });
             }
+        }
+    }
+
+    /// Someone's status and activities; the account's own come from its settings.
+    pub fn presence(&self, user: Id) -> UserStatus {
+        let mut presence = self.presences.get(&user).cloned().unwrap_or_default();
+        if Some(user) == self.me_id() {
+            presence.status = self.own.status();
+            presence.activities.retain(|a| a.kind != 4);
+            if let Some(custom) = self.own.custom() {
+                presence.activities.insert(0, custom.activity());
+            }
+            presence.activity = presence.activities.iter().find_map(Activity::line);
+        }
+        presence
+    }
+
+    pub fn user_settings(&mut self, update: UserSettingsUpdate) {
+        if let Some(status) = update.status {
+            self.own.status = status;
+        }
+        if let Some(custom) = update.custom_status {
+            self.own.custom = custom;
         }
     }
 
@@ -729,13 +782,25 @@ impl Store {
         self.members.get(&guild).and_then(|m| m.get(&user))
     }
 
+    /// The members of a guild known so far.
+    pub fn known_members(&self, guild: Id) -> Vec<Id> {
+        self.members.get(&guild).map(|members| members.keys().copied().collect()).unwrap_or_default()
+    }
+
     /// The members op 8 answered.
     pub fn members_chunk(&mut self, chunk: MembersChunk) {
         let known = self.members.entry(chunk.guild_id).or_default();
         for member in chunk.members {
             if let Some(id) = member.id() {
                 known.insert(id, MemberInfo { roles: member.roles, nick: member.nick });
+                // A member found by name may not have been seen anywhere else yet.
+                if let Some(user) = member.user {
+                    self.people.entry(id).or_insert(user);
+                }
             }
+        }
+        for presence in &chunk.presences {
+            self.presence_update(presence);
         }
     }
 
@@ -834,29 +899,78 @@ impl Store {
         }
     }
 
+    /// An edit, or embeds Discord added to a message; replies to it show the new text too.
     pub fn message_update(&mut self, update: MessageUpdate) {
-        let Some(message) = self.logs.get_mut(&update.channel_id).and_then(|l| l.messages.get_mut(&update.id)) else {
-            return;
+        let Some(log) = self.logs.get_mut(&update.channel_id) else { return };
+        let apply = |message: &mut Message| {
+            if let Some(content) = &update.content {
+                message.content.clone_from(content);
+            }
+            if update.edited_timestamp.is_some() {
+                message.edited_timestamp.clone_from(&update.edited_timestamp);
+            }
+            if let Some(embeds) = &update.embeds {
+                message.embeds.clone_from(embeds);
+            }
+            if let Some(attachments) = &update.attachments {
+                message.attachments.clone_from(attachments);
+            }
         };
-        if let Some(content) = update.content {
-            message.content = content;
-        }
-        if update.edited_timestamp.is_some() {
-            message.edited_timestamp = update.edited_timestamp;
-        }
-        if let Some(embeds) = update.embeds {
-            message.embeds = embeds;
-        }
-        if let Some(attachments) = update.attachments {
-            message.attachments = attachments;
+        for message in log.messages.values_mut() {
+            if message.id == update.id {
+                apply(message);
+            } else if let Some(answered) = message.referenced_message.as_deref_mut().filter(|r| r.id == update.id) {
+                apply(answered);
+            }
         }
     }
 
+    /// Messages deleted; replies to them say the original was deleted, as in Discord.
     pub fn message_delete(&mut self, event: MessageDelete) {
         let Some(log) = self.logs.get_mut(&event.channel_id) else { return };
-        for id in event.id.into_iter().chain(event.ids) {
-            log.messages.remove(&id);
+        let ids: Vec<Id> = event.id.into_iter().chain(event.ids).collect();
+        for id in &ids {
+            log.messages.remove(id);
         }
+        for message in log.messages.values_mut() {
+            if message.referenced_message.as_ref().is_some_and(|r| ids.contains(&r.id)) {
+                let answered = message.referenced_message.take().map(|r| r.id);
+                message.message_reference.get_or_insert_with(Default::default).message_id = answered;
+            }
+        }
+    }
+
+    /// Takes a message out of its chat (a deletion on its way), to put back with
+    /// `put_back_message` if Discord refuses.
+    pub fn take_message(&mut self, channel: Id, id: Id) -> Option<Message> {
+        self.logs.get_mut(&channel)?.messages.remove(&id)
+    }
+
+    pub fn put_back_message(&mut self, message: Message) {
+        if let Some(log) = self.logs.get_mut(&message.channel_id) {
+            log.messages.insert(message.id, message);
+        }
+    }
+
+    /// Whether the account may delete other people's messages in a channel. Direct messages and
+    /// groups never allow it; a server whose roles for the account are unknown counts as no.
+    pub fn can_ping_everyone(&self, channel: Id) -> bool {
+        let Some(me) = self.me_id() else { return false };
+        let Some(guild) = self.channel_guild.get(&channel).and_then(|g| self.guild(*g)) else { return false };
+        guild.channel(channel).is_some_and(|c| permissions(guild, c, me).is_some_and(|p| p & MENTION_EVERYONE != 0))
+    }
+
+    pub fn can_manage_messages(&self, channel: Id) -> bool {
+        let Some(me) = self.me_id() else { return false };
+        let Some(guild) = self.channel_guild.get(&channel).and_then(|g| self.guild(*g)) else { return false };
+        guild.channel(channel).is_some_and(|c| permissions(guild, c, me).is_some_and(|p| p & MANAGE_MESSAGES != 0))
+    }
+
+    /// The account's newest message in a chat that can be edited: what Up in an empty message
+    /// box edits.
+    pub fn last_editable(&self, channel: Id) -> Option<&Message> {
+        let me = self.me_id()?;
+        self.logs.get(&channel)?.messages.values().rev().find(|m| Rights::of(m, Some(me), false).edit)
     }
 
     pub fn reaction(&mut self, event: ReactionEvent, added: bool) {
@@ -1063,17 +1177,39 @@ fn normalize_guild(raw: RawGuild, me: Id, merged: &[Member]) -> Guild {
     }
 }
 
+/// What the account may do with a message: reply to it, edit it, delete it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    pub reply: bool,
+    pub edit: bool,
+    pub delete: bool,
+}
+
+impl Rights {
+    /// As Discord allows: anyone replies to messages (not to group or call notices), authors edit
+    /// their own plain messages, and delete them; Manage Messages deletes anyone's.
+    pub fn of(message: &Message, me: Option<Id>, manage_messages: bool) -> Rights {
+        let mine = me.is_some_and(|me| message.author.id == me);
+        Rights {
+            reply: message_kind::replyable(message.kind),
+            edit: mine && message_kind::editable(message.kind),
+            delete: (mine || manage_messages) && message_kind::deletable(message.kind),
+        }
+    }
+}
+
 /// The account's permissions in a channel, following Discord's documented order: base roles,
 /// then the @everyone overwrite, then role overwrites together, then the member overwrite.
-pub fn can_view(guild: &Guild, channel: &Channel, me: Id) -> bool {
+/// `None` when Discord did not say which roles the account has.
+pub fn permissions(guild: &Guild, channel: &Channel, me: Id) -> Option<u64> {
     if guild.owner_id == Some(me) {
-        return true;
+        return Some(u64::MAX);
     }
-    let Some(my_roles) = &guild.my_roles else { return true };
+    let my_roles = guild.my_roles.as_ref()?;
     let everyone = guild.roles.iter().find(|r| r.id == guild.id).map(|r| r.permissions).unwrap_or(0);
     let mut perms = guild.roles.iter().filter(|r| my_roles.contains(&r.id)).fold(everyone, |p, r| p | r.permissions);
     if perms & ADMINISTRATOR != 0 {
-        return true;
+        return Some(u64::MAX);
     }
     if let Some(o) = channel.permission_overwrites.iter().find(|o| o.id == guild.id) {
         perms = (perms & !o.deny) | o.allow;
@@ -1087,7 +1223,12 @@ pub fn can_view(guild: &Guild, channel: &Channel, me: Id) -> bool {
     if let Some(o) = channel.permission_overwrites.iter().find(|o| o.kind == 1 && o.id == me) {
         perms = (perms & !o.deny) | o.allow;
     }
-    perms & VIEW_CHANNEL != 0
+    Some(perms)
+}
+
+/// Whether the account sees a channel; every channel shows while its roles are unknown.
+pub fn can_view(guild: &Guild, channel: &Channel, me: Id) -> bool {
+    permissions(guild, channel, me).is_none_or(|p| p & VIEW_CHANNEL != 0)
 }
 
 /// Discord's sidebar order: loose channels first, then categories; text before voice inside each.
@@ -1198,6 +1339,50 @@ mod tests {
         assert_eq!(rows.len(), 301);
         assert!(rows[0].is_none());
         assert_eq!(row_name(&store, 200), "ana");
+    }
+
+    #[test]
+    fn an_odd_activity_does_not_lose_the_presence() {
+        let mut store = Store::default();
+        let event: Presence = serde_json::from_str(
+            r#"{"user":{"id":"5"},"status":"online","activities":[
+                {"type":0,"name":"Factorio","details":"Rockets","application_id":"7","timestamps":{"start":1000},"assets":{"large_image":"9"}},
+                {"type":2,"name":"Spotify","timestamps":"soon","assets":[1]}]}"#,
+        )
+        .unwrap();
+        store.presence_update(&event);
+        let activities = &store.presences[&Id(5)].activities;
+        assert_eq!(activities[0].timestamps.unwrap().start, Some(1000));
+        assert_eq!(activities[0].picture("9").unwrap(), "https://cdn.discordapp.com/app-assets/7/9.png?size=160");
+        assert!(activities[1].timestamps.is_none() && activities[1].assets.is_none());
+    }
+
+    #[test]
+    fn the_accounts_own_status_comes_from_its_settings() {
+        let mut store = Store { me: Some(User { id: Id(1), ..Default::default() }), ..Default::default() };
+        assert_eq!(store.presence(Id(1)).status, Status::Online);
+        let update = |json: &str| serde_json::from_str::<UserSettingsUpdate>(json).unwrap();
+        store.user_settings(update(r#"{"status":"dnd","custom_status":{"text":"busy","emoji_name":"🔥","expires_at":null}}"#));
+        let presence = store.presence(Id(1));
+        assert_eq!((presence.status, presence.activity.as_deref()), (Status::DoNotDisturb, Some("🔥 busy")));
+        // A change of something else leaves it; null takes it off.
+        store.user_settings(update(r#"{"theme":"dark"}"#));
+        assert!(store.presence(Id(1)).activity.is_some());
+        store.user_settings(update(r#"{"custom_status":null}"#));
+        assert_eq!(store.presence(Id(1)).activity, None);
+        // One whose time passed no longer shows.
+        store.user_settings(update(r#"{"custom_status":{"text":"lunch","expires_at":"2020-01-01T00:00:00.000Z"}}"#));
+        assert_eq!(store.presence(Id(1)).activity, None);
+    }
+
+    #[test]
+    fn members_found_by_name_can_be_mentioned() {
+        let mut store = Store::default();
+        let chunk = r#"{"guild_id":"1","members":[{"user":{"id":"5","username":"ana"},"roles":[],"nick":"Anita"}],"presences":[{"user":{"id":"5"},"status":"idle"}]}"#;
+        store.members_chunk(serde_json::from_str(chunk).unwrap());
+        assert_eq!(store.known_members(Id(1)), [Id(5)]);
+        assert_eq!(store.person(Id(5)).unwrap().username, "ana");
+        assert_eq!(store.status(Id(5)), Status::Idle);
     }
 
     #[test]
@@ -1336,8 +1521,93 @@ mod tests {
         assert!(!store.logs.contains_key(&Id(1)));
 
         log_of(&mut store, 2, 10);
-        store.log(Id(2)).pending.push(Pending { nonce: "1".into(), content: "hi".into(), error: None, files: Vec::new(), progress: None });
+        store.log(Id(2)).pending.push(Pending { nonce: "1".into(), content: "hi".into(), ..Default::default() });
         assert!(!store.forget_log(Id(2)), "a message being sent stays");
         assert!(!store.forget_log(Id(3)), "nothing to forget");
+    }
+
+    fn said(id: u64, author: u64, kind: u8) -> Message {
+        Message { id: Id(id), channel_id: Id(30), kind, author: User { id: Id(author), ..Default::default() }, ..Default::default() }
+    }
+
+    #[test]
+    fn authors_edit_and_delete_their_own_messages() {
+        let me = Some(Id(5));
+        let mine = Rights::of(&said(1, 5, message_kind::DEFAULT), me, false);
+        assert_eq!(mine, Rights { reply: true, edit: true, delete: true });
+        let theirs = Rights::of(&said(2, 6, message_kind::REPLY), me, false);
+        assert_eq!(theirs, Rights { reply: true, edit: false, delete: false });
+        // Manage Messages deletes anyone's, but never edits them.
+        let moderated = Rights::of(&said(2, 6, message_kind::REPLY), me, true);
+        assert_eq!(moderated, Rights { reply: true, edit: false, delete: true });
+        // A slash command's answer is the bot's; the account's own call notice stays.
+        assert!(!Rights::of(&said(3, 5, message_kind::CHAT_INPUT_COMMAND), me, false).edit);
+        assert_eq!(Rights::of(&said(4, 5, message_kind::CALL), me, true), Rights::default());
+        // Logged out (no account yet): nothing is the account's.
+        assert!(!Rights::of(&said(1, 5, message_kind::DEFAULT), None, false).edit);
+    }
+
+    #[test]
+    fn manage_messages_comes_from_roles_and_overwrites() {
+        let mut store = Store { me: Some(User { id: Id(99), ..Default::default() }), ..Default::default() };
+        let mut g = guild(vec![channel(20, channel_kind::TEXT, None, 0), channel(21, channel_kind::TEXT, None, 1)]);
+        g.roles.push(Role { id: Id(7), permissions: MANAGE_MESSAGES, ..Default::default() });
+        g.channels[1].permission_overwrites = vec![Overwrite { id: Id(7), kind: 0, allow: 0, deny: MANAGE_MESSAGES }];
+        store.guilds = vec![g];
+        store.reindex();
+        assert!(!store.can_manage_messages(Id(20)), "no role with it");
+
+        store.guilds[0].my_roles = Some(vec![Id(7)]);
+        assert!(store.can_manage_messages(Id(20)));
+        assert!(!store.can_manage_messages(Id(21)), "the channel takes it away from the role");
+
+        store.guilds[0].my_roles = None;
+        assert!(!store.can_manage_messages(Id(20)), "unknown roles never show others' Delete");
+        store.guilds[0].owner_id = Some(Id(99));
+        assert!(store.can_manage_messages(Id(21)), "owners can do everything");
+        assert!(!store.can_manage_messages(Id(500)), "not a server channel");
+    }
+
+    #[test]
+    fn up_edits_the_newest_own_plain_message() {
+        let mut store = Store { me: Some(User { id: Id(5), ..Default::default() }), ..Default::default() };
+        let log = store.log(Id(30));
+        for message in [said(1, 5, message_kind::DEFAULT), said(2, 5, message_kind::REPLY), said(3, 6, message_kind::DEFAULT), said(4, 5, message_kind::CALL)] {
+            log.messages.insert(message.id, message);
+        }
+        assert_eq!(store.last_editable(Id(30)).map(|m| m.id), Some(Id(2)));
+        assert!(store.last_editable(Id(31)).is_none());
+    }
+
+    #[test]
+    fn edits_and_deletions_reach_the_replies() {
+        let mut store = Store::default();
+        let original = Message { content: "before".into(), ..said(1, 5, message_kind::DEFAULT) };
+        let reply = Message { referenced_message: Some(Box::new(original.clone())), ..said(2, 6, message_kind::REPLY) };
+        let log = store.log(Id(30));
+        log.messages.insert(original.id, original);
+        log.messages.insert(reply.id, reply);
+
+        let edit = MessageUpdate { id: Id(1), channel_id: Id(30), content: Some("after".into()), edited_timestamp: Some("2026-12-13T10:00:00+00:00".into()), ..Default::default() };
+        store.message_update(edit);
+        let message = store.message(Id(30), Id(1)).unwrap();
+        assert_eq!((message.content.as_str(), message.edited_timestamp.is_some()), ("after", true));
+        assert_eq!(store.message(Id(30), Id(2)).unwrap().referenced_message.as_ref().unwrap().content, "after");
+
+        store.message_delete(MessageDelete { id: Some(Id(1)), ids: Vec::new(), channel_id: Id(30) });
+        assert!(store.message(Id(30), Id(1)).is_none());
+        let reply = store.message(Id(30), Id(2)).unwrap();
+        assert!(reply.referenced_message.is_none());
+        assert_eq!(reply.message_reference.as_ref().and_then(|r| r.message_id), Some(Id(1)), "shows as a reply to a deleted message");
+    }
+
+    #[test]
+    fn a_refused_deletion_puts_the_message_back() {
+        let mut store = Store::default();
+        store.log(Id(30)).messages.insert(Id(1), said(1, 5, message_kind::DEFAULT));
+        let taken = store.take_message(Id(30), Id(1)).unwrap();
+        assert!(store.message(Id(30), Id(1)).is_none());
+        store.put_back_message(taken);
+        assert!(store.message(Id(30), Id(1)).is_some());
     }
 }

@@ -46,6 +46,7 @@ pub fn call() -> crate::app::Call {
         channel: Id(111),
         state: crate::voice::CallState::Connected,
         speaking: [user(7, "Ana", 1).id].into_iter().collect(),
+        chimed: true,
     }
 }
 
@@ -236,7 +237,7 @@ pub fn fill(store: &mut Store) -> View {
         user_id: Some(user.id),
         status: status.into(),
         activities: activity
-            .map(|(kind, text)| Activity { kind, name: text.into(), state: (kind == 4).then(|| text.into()), details: None })
+            .map(|(kind, text)| Activity { kind, name: text.into(), state: (kind == 4).then(|| text.into()), ..Default::default() })
             .into_iter()
             .collect(),
         ..Default::default()
@@ -251,6 +252,13 @@ pub fn fill(store: &mut Store) -> View {
     for presence in &presences {
         store.presence_update(presence);
     }
+    // Ana's game says more than its name.
+    if let Some(game) = store.presences.get_mut(&ana.id).and_then(|p| p.activities.first_mut()) {
+        game.details = Some("Launching rockets".into());
+        game.state = Some("In a group (2 of 4)".into());
+        game.timestamps = Some(Timestamps { start: Some(chrono::Utc::now().timestamp_millis() - 4_357_000), end: None });
+    }
+    store.own.custom = Some(CustomStatus { text: Some("shipping v1.0".into()), emoji_name: Some("🚀".into()), ..Default::default() });
     let member = |user: &User, roles: Vec<Id>| {
         ListItem::Member(Box::new(ListMember { user: Some(user.clone()), roles, nick: None, presence: None }))
     };
@@ -307,7 +315,7 @@ pub fn group_call(app: &mut crate::app::App) {
     }
     app.store.call_upsert(Call { channel_id: group, ringing: Vec::new(), voice_states: states });
     let speaking = std::iter::once(ana.id).collect();
-    app.call = Some(crate::app::Call { guild: None, channel: group, state: crate::voice::CallState::Connected, speaking });
+    app.call = Some(crate::app::Call { guild: None, channel: group, state: crate::voice::CallState::Connected, speaking, chimed: true });
     app.open_dm(group);
 }
 
@@ -380,6 +388,102 @@ pub fn watched_picture(preview: &crate::stream::Preview) {
         }
     }
     preview.put(width, height, rgba);
+}
+
+/// The demo's chat in #general.
+const GENERAL: Id = Id(101);
+
+/// `--demo-reply`: answering Leo's last message with a draft typed, his ping on; above it Mia
+/// answered a message that was deleted since.
+pub fn reply(app: &mut crate::app::App) {
+    if let Some(mia) = app.store.people.values().find(|u| u.username == "mia").cloned() {
+        let mut answer = message(id_minutes_ago(4, 13), GENERAL.0, &mia, "wait, where did the link go?");
+        answer.kind = message_kind::REPLY;
+        answer.message_reference = Some(MessageReference { message_id: Some(id_minutes_ago(6, 14)), channel_id: Some(GENERAL), guild_id: Some(Id(10)) });
+        app.store.log(GENERAL).messages.insert(answer.id, answer);
+    }
+    let leo = app.store.log(GENERAL).messages.values().rev().find(|m| m.author.username == "leo").map(|m| m.id);
+    if let Some(leo) = leo {
+        crate::ui::compose::start_reply(app, GENERAL, leo);
+        app.drafts.insert(GENERAL, "On it, I'll ping them as soon as the tag is out.".into());
+    }
+}
+
+/// `--demo-edit`: the account's last message being edited, with an earlier edit marked
+/// "(edited)".
+pub fn edit(app: &mut crate::app::App) {
+    let me = app.store.me_id();
+    let earlier = app.store.log(GENERAL).messages.values_mut().find(|m| Some(m.author.id) == me && m.content.contains("```"));
+    if let Some(earlier) = earlier {
+        earlier.edited_timestamp = Some(chrono::Utc::now().to_rfc3339());
+    }
+    if app.edit_last(GENERAL)
+        && let Some(editing) = app.editing.as_mut()
+    {
+        editing.draft = "> zero JavaScript\nand `0` Chromium processes, even in a call".into();
+    }
+}
+
+/// `--demo-delete`: the question before deleting the account's last message.
+pub fn delete(app: &mut crate::app::App) {
+    if let Some(message) = app.store.last_editable(GENERAL) {
+        app.delete_ask = Some(crate::ui::compose::DeleteAsk::new(message));
+    }
+}
+
+/// A pointer the demo pretends for screenshots of a message's menu and actions: over the
+/// account's last message, with Shift held, or right-clicking it once.
+#[derive(Clone, Copy, Debug)]
+pub struct Pointer {
+    shift: bool,
+    right_click: bool,
+    clicked: bool,
+}
+
+fn target_id() -> egui::Id {
+    egui::Id::unique("demo-pointer-target")
+}
+
+fn target_rect_id() -> egui::Id {
+    egui::Id::unique("demo-pointer-rect")
+}
+
+/// `--demo-message-actions` (`shift`) and `--demo-message-menu` (`right_click`): the account
+/// just wrote, and its message is the one pointed at.
+pub fn point_at_own_message(app: &mut crate::app::App, ctx: &egui::Context, shift: bool, right_click: bool) {
+    if let Some(me) = app.store.me.clone() {
+        let note = message(id_minutes_ago(1, 15), GENERAL.0, &me, "Tag pushed, the release notes are next.");
+        app.store.log(GENERAL).messages.insert(note.id, note);
+    }
+    let Some(target) = app.store.last_editable(GENERAL).map(|m| m.id) else { return };
+    ctx.data_mut(|data| data.insert_temp(target_id(), target));
+    app.demo_pointer = Some(Pointer { shift, right_click, clicked: false });
+}
+
+/// The message the demo points at, if any (looked up once a frame by the chat).
+pub fn pointer_target(ctx: &egui::Context) -> Option<Id> {
+    ctx.data(|data| data.get_temp::<Id>(target_id()))
+}
+
+/// Where the chat drew it.
+pub fn place_target(ctx: &egui::Context, rect: egui::Rect) {
+    ctx.data_mut(|data| data.insert_temp(target_rect_id(), rect));
+}
+
+/// Adds the pretended pointer to the window's input: over the message's text, and the
+/// right-click once the chat has settled.
+pub fn pointer_input(pointer: &mut Pointer, started: std::time::Instant, ctx: &egui::Context, input: &mut egui::RawInput) {
+    let Some(rect) = ctx.data(|data| data.get_temp::<egui::Rect>(target_rect_id())) else { return };
+    let at = egui::pos2(rect.left() + 300.0, rect.center().y + 4.0);
+    let modifiers = egui::Modifiers { shift: pointer.shift, ..Default::default() };
+    input.events.push(egui::Event::ModifiersChanged(modifiers));
+    input.events.push(egui::Event::PointerMoved(at));
+    if pointer.right_click && !pointer.clicked && started.elapsed() > std::time::Duration::from_millis(2500) {
+        pointer.clicked = true;
+        for pressed in [true, false] {
+            input.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers });
+        }
+    }
 }
 
 /// `--demo-watch`: watching Mia's stream in the Lounge.

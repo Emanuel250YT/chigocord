@@ -6,6 +6,56 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- Mention people: type `@` in the message box for a list of the people and roles that match, with
+  the arrows, Enter or Tab, or a click to pick one. The box shows the name, and the whole server
+  is searched, not only who is on screen. Escape closes the list.
+- Discord's sounds when someone comes into or leaves your call, and when you join or hang up.
+  Settings > Notifications turns them off and sets their volume.
+- What people are doing: under the name in the direct messages, as in the member list, and on
+  profiles with the game, song or stream, its picture, details and the time it has been going on.
+- Your status: online, idle, do not disturb or invisible from the menu over your name, and a
+  custom status with an emoji that clears by itself when you say.
+- Every option of your profile in Settings > Profiles: the name's style, banner color, profile
+  colors, avatar decoration, nameplate and profile effect, besides what was there. Server
+  Profiles has its own nickname, avatar, banner, pronouns and about me for each server. What
+  needs Nitro says so.
+- Profiles show their colors, name style and avatar decoration.
+- Reply to messages: Reply in a message's menu, or the reply button over it, puts "Replying to"
+  and the author's name over the message box. "@ ON" pings the author and a click turns it off;
+  the X or Escape drops the reply. GIFs and stickers sent from the picker go as the reply too.
+- Edit your messages in place: Edit Message in the menu, the pencil over the message, or Up in an
+  empty message box. Enter saves, Shift+Enter starts a new line and Escape cancels; saving it
+  empty asks to delete the message. The new text shows at once with "(edited)", and comes back
+  as it was if Discord refuses the edit.
+- Delete messages: Delete Message in the menu asks first, showing the message; Shift+click skips
+  the question, and holding Shift over a message shows a red button that deletes it at once.
+  With Manage Messages you can delete other people's messages in a server too.
+- A reply whose message was deleted says "Original message was deleted", and the replies to an
+  edited message show its new text.
+
+### Fixed
+
+- Streaming with AMD graphics cards could stop after the first pictures: the encoder's requests for
+  more were lost and the stream waited for them forever. An encoder is now tried before the stream
+  starts, and when one stops working the next one takes over without ending the stream.
+- Streaming showed black in computers where Windows won't let a program duplicate the screen, such
+  as those with two graphics cards, whatever the encoder: the screen is now read another way. A
+  screen that was still when the stream began was black too, until something moved.
+- Streams recover lost packets: the ones Discord's server asks for are sent again, and keyframes
+  leave spread out instead of all at once.
+- Your voice was cut at the quiet ends of words and in short pauses, and by a busy computer: the
+  voice gate holds longer, and there is more audio ready to send. A microphone or speakers that
+  are unplugged or stop answering are opened again.
+
+### Changed
+
+- The button over a hovered message is a small bar, as in Discord: add a reaction, reply, and
+  edit your own messages. It stays up while the pointer is on it.
+
 ## [0.4.1] - 2026-12-12
 
 ### Fixed
@@ -211,7 +261,8 @@ The first release.
 - Notification-area icon, start with Windows, and memory handed back to Windows when hidden or
   in the background.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.2...v0.3.0

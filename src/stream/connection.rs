@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -434,6 +434,10 @@ pub async fn run(
 
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
     udp.connect((ip, port)).await?;
+    // The same socket for the thread that spreads the frames' packets out.
+    let udp = udp.into_std()?;
+    let pacer = Pacer::start(udp.try_clone()?, video.bitrate);
+    let udp = UdpSocket::from_std(udp)?;
     let (address, external_port) = discover(&udp, audio_ssrc).await?;
     socket
         .send(
@@ -468,6 +472,7 @@ pub async fn run(
     let chosen = description["mode"].as_str().unwrap_or(mode);
     let cipher = Cipher::new(chosen, &key)?;
     let mut packetizer = Packetizer::new(video_ssrc, cipher);
+    packetizer.resend_on(rtx_ssrc);
 
     // A stream's DAVE group is keyed by its server id minus one, as the desktop client does.
     let version = description["dave_protocol_version"].as_u64().unwrap_or(0) as u16;
@@ -508,6 +513,7 @@ pub async fn run(
     let mut stats = Stats::default();
     let mut encrypting = dave.encrypting();
     let mut datagram = vec![0u8; 2048];
+    let mut failures = 0;
     loop {
         tokio::select! {
             () = stop.notified() => {
@@ -538,9 +544,7 @@ pub async fn run(
                     keyframe.store(true, Ordering::Relaxed);
                     continue;
                 };
-                for packet in packetizer.packets(&sealed, &frame.spans, frame.timestamp)? {
-                    udp.send(&packet).await?;
-                }
+                pacer.send(packetizer.packets(&sealed, &frame.spans, frame.timestamp)?);
                 stats.encrypted += u64::from(matches!(sealed, std::borrow::Cow::Owned(_)));
             }
             _ = reports.tick() => {
@@ -552,10 +556,89 @@ pub async fn run(
                 }
             }
             received = udp.recv(&mut datagram) => {
-                let length = received?;
-                stats.read(&datagram[..length], &packetizer, video_ssrc, &keyframe, &loss);
+                match received {
+                    Ok(length) => {
+                        failures = 0;
+                        for lost in stats.read(&datagram[..length], &packetizer, video_ssrc, &keyframe, &loss) {
+                            if let Some(packet) = packetizer.resend(lost) {
+                                // Lost again if it can't go out now: the server asks again.
+                                let _ = udp.try_send(&packet?);
+                                stats.resent += 1;
+                            }
+                        }
+                    }
+                    // Windows reports a router's "unreachable" about an earlier packet here; one
+                    // is not the end of the stream, a row of them is.
+                    Err(error) => {
+                        failures += 1;
+                        if failures == 1 {
+                            crate::cache::debug_log(&format!("stream: receiving: {error}"));
+                        }
+                        if failures > 100 {
+                            return Err(error).context("The connection to the stream server was lost");
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
             }
         }
+    }
+}
+
+/// Sends the frames' packets a few at a time. A keyframe is a hundred packets or more, and sent
+/// in one go they overflow the queue of a slow uplink or a Wi-Fi router: part of every keyframe
+/// is lost and viewers never see a picture.
+struct Pacer {
+    packets: std::sync::mpsc::Sender<Vec<Vec<u8>>>,
+    /// Bytes waiting to go out.
+    waiting: Arc<AtomicUsize>,
+}
+
+/// How much faster than the stream's bitrate its packets go out, as WebRTC does.
+const PACE: u32 = 3;
+
+impl Pacer {
+    /// `udp` is non-blocking. The thread ends once the pacer is dropped.
+    fn start(udp: std::net::UdpSocket, bitrate: u32) -> Self {
+        let (packets, queue) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let left = waiting.clone();
+        // A thread, not a task: the runtime's timers are too coarse on Windows (15 ms).
+        let spawned = std::thread::Builder::new().name("stream-pacer".into()).spawn(move || {
+            let per_ms = (bitrate as usize / 8 / 1000 * PACE as usize).max(1300);
+            let mut reported = false;
+            let mut budget = 0;
+            while let Ok(first) = queue.recv() {
+                for packet in first {
+                    if budget < packet.len() {
+                        std::thread::sleep(Duration::from_millis(1));
+                        // Never more than a tenth of a second behind.
+                        budget = per_ms.max(left.load(Ordering::Relaxed) / 100) + packet.len();
+                    }
+                    budget -= packet.len();
+                    let mut result = udp.send(&packet);
+                    if result.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
+                        std::thread::sleep(Duration::from_millis(1));
+                        result = udp.send(&packet);
+                    }
+                    left.fetch_sub(packet.len(), Ordering::Relaxed);
+                    if let Err(error) = result
+                        && !std::mem::replace(&mut reported, true)
+                    {
+                        crate::cache::debug_log(&format!("stream: sending: {error}"));
+                    }
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            crate::cache::debug_log(&format!("stream pacer thread: {error}"));
+        }
+        Self { packets, waiting }
+    }
+
+    fn send(&self, packets: Vec<Vec<u8>>) {
+        self.waiting.fetch_add(packets.iter().map(Vec::len).sum(), Ordering::Relaxed);
+        let _ = self.packets.send(packets);
     }
 }
 
@@ -567,25 +650,27 @@ struct Stats {
     /// Held back because end-to-end encryption had no key yet.
     dropped: u64,
     keyframe_requests: u64,
+    /// Lost packets sent again.
+    resent: u64,
     reported: bool,
     logged: std::time::Instant,
 }
 
 impl Default for Stats {
     fn default() -> Self {
-        Self { frames: 0, encrypted: 0, dropped: 0, keyframe_requests: 0, reported: false, logged: std::time::Instant::now() }
+        Self { frames: 0, encrypted: 0, dropped: 0, keyframe_requests: 0, resent: 0, reported: false, logged: std::time::Instant::now() }
     }
 }
 
 impl Stats {
     /// RTCP from the server (RTP from others is not for a stream and is ignored).
     /// `loss` gets each receiver report's fraction lost (low byte) and a count of reports (the
-    /// rest), for the encoder's bitrate control.
-    fn read(&mut self, datagram: &[u8], packetizer: &Packetizer, ssrc: u32, keyframe: &AtomicBool, loss: &AtomicU32) {
+    /// rest), for the encoder's bitrate control. Returns the packets the server says got lost.
+    fn read(&mut self, datagram: &[u8], packetizer: &Packetizer, ssrc: u32, keyframe: &AtomicBool, loss: &AtomicU32) -> Vec<u16> {
         if datagram.len() < 8 || !(200..=206).contains(&datagram[1]) {
-            return;
+            return Vec::new();
         }
-        let Some(plain) = packetizer.cipher().open(datagram, 8) else { return };
+        let Some(plain) = packetizer.cipher().open(datagram, 8) else { return Vec::new() };
         let feedback = rtp::feedback(&plain, ssrc);
         if feedback.keyframe {
             self.keyframe_requests += 1;
@@ -604,16 +689,18 @@ impl Stats {
                 f64::from(fraction) / 2.56
             ));
         }
+        feedback.lost
     }
 
     fn log(&mut self, packetizer: &Packetizer) {
         crate::cache::debug_log(&format!(
-            "stream: {} frames ({} end-to-end encrypted, {} held back without a key), {} packets, {} KB sent; {} keyframe requests",
+            "stream: {} frames ({} end-to-end encrypted, {} held back without a key), {} packets, {} KB sent; {} lost packets sent again, {} keyframe requests",
             self.frames,
             self.encrypted,
             self.dropped,
             packetizer.sent_packets,
             packetizer.sent_bytes / 1024,
+            self.resent,
             self.keyframe_requests,
         ));
         self.logged = std::time::Instant::now();

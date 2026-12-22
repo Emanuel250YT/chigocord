@@ -7,7 +7,8 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Rect, Response, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::app::{App, Viewer};
-use crate::discord::model::{Id, User, UserProfile, channel_kind, relationship_kind};
+use crate::discord::model::{Id, NameStyle, User, UserProfile, channel_kind, relationship_kind};
+use crate::ui::activity;
 use crate::ui::friends::Confirm;
 use crate::session::Command;
 use crate::theme;
@@ -257,11 +258,7 @@ pub fn apply(app: &mut App, ctx: &egui::Context) {
         Action::AskBlock { user, name } => app.confirm = Some(Confirm::Block { user, name }),
         Action::Mention(user) => {
             if let Some(channel) = app.view.channel() {
-                let draft = app.drafts.entry(channel).or_default();
-                if !draft.is_empty() && !draft.ends_with(' ') {
-                    draft.push(' ');
-                }
-                draft.push_str(&format!("<@{user}> "));
+                crate::ui::mentions::append(app, channel, user);
                 app.focus_composer = true;
             }
             app.profile = None;
@@ -308,7 +305,7 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
     };
     let details = app.profiles.get(&user.id).cloned().flatten();
     let role_color = guild.and_then(|g| app.store.role_color(g, user.id)).and_then(theme::role_color);
-    let presence = app.store.presences.get(&user.id).cloned().unwrap_or_default();
+    let presence = app.store.presence(user.id);
     let name = member.as_ref().and_then(|m| m.nick.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| user.display_name().to_owned());
     let me = app.store.me_id();
     let in_guild = card.guild.is_some();
@@ -326,20 +323,22 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
 
     let mut action = None;
     let area = egui::Area::new(egui::Id::unique("profile-card")).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).show(ctx, |ui| {
-        egui::Frame::new()
-            .fill(theme::RAIL)
+        // The profile's colors go behind everything once its height is known.
+        let backdrop = ui.painter().add(egui::Shape::Noop);
+        let shown = egui::Frame::new()
             .corner_radius(8.0)
-            .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(140) })
             .show(ui, |ui| {
                 ui.set_width(WIDTH);
                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                if header(ui, user, details.as_deref(), role_color, presence.status, WIDTH, 60.0) {
+                if header(ui, user, card.guild, details.as_deref(), role_color, presence.status, WIDTH, 60.0) {
                     action = Some(Action::ViewAvatar(user.clone()));
                 }
                 egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 16 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add(egui::Label::new(RichText::new(&name).font(theme::bold(20.0)).color(theme::BRIGHT)).truncate());
+                        let style = details.as_deref().filter(|_| in_guild).and_then(|d| d.guild_member.as_ref()?.display_name_styles.as_ref());
+                        let style = style.or(user.display_name_styles.as_deref());
+                        ui.add(egui::Label::new(styled_name(&name, style, theme::bold(20.0), theme::BRIGHT, ui.available_width())));
                         if user.bot {
                             ui.label(RichText::new(t!(" APP ")).font(theme::bold(10.0)).color(Color32::WHITE).background_color(theme::ACCENT));
                         }
@@ -350,9 +349,13 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                         None => user.username.clone(),
                     };
                     ui.label(RichText::new(handle).size(14.0).color(theme::TEXT));
-                    if let Some(activity) = &presence.activity {
+                    if let Some(custom) = activity::custom(&presence) {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(activity).size(13.0).color(theme::MUTED));
+                        ui.label(RichText::new(custom).size(13.5).color(theme::TEXT));
+                    }
+                    if activity::any(&presence) {
+                        ui.add_space(10.0);
+                        activity::cards(ui, &presence);
                     }
                     if let Some(bio) = details.as_deref().and_then(UserProfile::bio) {
                         ui.add_space(10.0);
@@ -399,6 +402,10 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
                     }
                 });
             });
+        let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(140) };
+        let rect = shown.response.rect;
+        let colors = theme::gradient(rect, 8, theme::profile_shades(details.as_deref().and_then(UserProfile::theme_colors)));
+        ui.painter().set(backdrop, egui::Shape::Vec(vec![shadow.as_shape(rect, 8.0).into(), colors]));
     });
     ctx.data_mut(|data| data.insert_temp(height_id, area.response.rect.height()));
     if let Some(action) = action {
@@ -416,30 +423,57 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
 
 /// The banner (the person's picture, else their accent or role color) and their picture over its
 /// bottom edge, with their status. Returns whether the picture was clicked.
-fn header(ui: &mut Ui, user: &User, details: Option<&UserProfile>, role_color: Option<Color32>, status: crate::discord::model::Status, width: f32, face_radius: f32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn header(ui: &mut Ui, user: &User, guild: Option<Id>, details: Option<&UserProfile>, role_color: Option<Color32>, status: crate::discord::model::Status, width: f32, face_radius: f32) -> bool {
     // Big enough to stay sharp on the full profile (600 points wide) at 150% scaling.
     let banner_url = details.and_then(|d| d.banner_url(user.id, if width > 400.0 { 1024 } else { 600 }));
     let banner_height = if banner_url.is_some() { width * 0.35 } else { face_radius };
     let (top, _) = ui.allocate_exact_size(vec2(width, banner_height + face_radius * 0.75), Sense::hover());
     let banner_rect = Rect::from_min_size(top.min, vec2(width, banner_height));
     let color = details.and_then(UserProfile::accent_color).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)).or(role_color).unwrap_or(theme::ACCENT);
+    let background = theme::profile_shades(details.and_then(UserProfile::theme_colors))[0];
     let corner = egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
     ui.painter().rect_filled(banner_rect, corner, color);
     if let Some(url) = banner_url {
         crate::ui::paint_cover(ui, &url, banner_rect, corner);
     }
     let face = Rect::from_center_size(pos2(top.left() + 16.0 + face_radius * 0.7, banner_rect.bottom()), vec2(face_radius * 1.35, face_radius * 1.35));
-    ui.painter().circle_filled(face.center(), face.width() / 2.0 + 6.0, theme::RAIL);
-    egui::Image::from_uri(user.avatar_url(256)).corner_radius(face.width() / 2.0).show_loading_spinner(false).paint_at(ui, face);
+    ui.painter().circle_filled(face.center(), face.width() / 2.0 + 6.0, background);
+    let member = details.and_then(|d| d.guild_member.as_ref()).filter(|_| guild.is_some());
+    let avatar = guild.and_then(|guild| member?.avatar_url(guild, user.id, 256)).unwrap_or_else(|| user.avatar_url(256));
+    egui::Image::from_uri(avatar).corner_radius(face.width() / 2.0).show_loading_spinner(false).paint_at(ui, face);
+    if let Some(decoration) = member.and_then(|m| m.avatar_decoration_data.as_ref()).or(user.avatar_decoration_data.as_deref()) {
+        egui::Image::from_uri(decoration.url()).show_loading_spinner(false).paint_at(ui, face.expand(face.width() * 0.1));
+    }
     let response = ui
         .interact(face, egui::Id::unique(("profile-face", user.id, width as u32)), Sense::click())
         .on_hover_text(t!("View picture"))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if status != crate::discord::model::Status::Offline {
         let radius = face.width() * 0.11;
-        status_mark(ui, face.right_bottom() - vec2(radius * 1.2, radius * 1.2), radius, status, theme::RAIL);
+        status_mark(ui, face.right_bottom() - vec2(radius * 1.2, radius * 1.2), radius, status, background);
     }
     response.clicked()
+}
+
+/// A name in the colors of its style, on one line: one color, or a gradient letter by letter.
+pub fn styled_name(name: &str, style: Option<&NameStyle>, font: FontId, plain: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob { wrap: egui::text::TextWrapping::truncate_at_width(width), ..Default::default() };
+    let format = |color| egui::TextFormat::simple(font.clone(), color);
+    let colors: Vec<Color32> = style.map(|s| s.colors.iter().map(|c| theme::rgb(*c)).collect()).unwrap_or_default();
+    match colors.as_slice() {
+        [] => job.append(name, 0.0, format(plain)),
+        [one] => job.append(name, 0.0, format(*one)),
+        many => {
+            let last = name.chars().count().saturating_sub(1).max(1) as f32;
+            for (index, letter) in name.chars().enumerate() {
+                let at = index as f32 / last * (many.len() - 1) as f32;
+                let from = (at as usize).min(many.len() - 2);
+                job.append(letter.encode_utf8(&mut [0; 4]), 0.0, format(many[from].lerp_to_gamma(many[from + 1], at - from as f32)));
+            }
+        }
+    }
+    job
 }
 
 fn section(ui: &mut Ui, title: &str) {
@@ -492,7 +526,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
     let user = open.user.clone();
     let details = app.profiles.get(&user.id).cloned().flatten();
     let loading = app.profiles.get(&user.id).is_some_and(Option::is_none);
-    let presence = app.store.presences.get(&user.id).cloned().unwrap_or_default();
+    let presence = app.store.presence(user.id);
     let role_color = open.guild.and_then(|g| app.store.guild(g)).and_then(|g| app.store.role_color(g, user.id)).and_then(theme::role_color);
     let me = app.store.me_id();
     let relationship = app.store.relationships.get(&user.id).map(|r| r.kind);
@@ -512,21 +546,23 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
     let modal = egui::Modal::new(egui::Id::unique("full-profile")).frame(egui::Frame::new().fill(theme::RAIL).corner_radius(8.0)).show(ctx, |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-        if header(ui, &user, details.as_deref(), role_color, presence.status, width, 80.0) {
+        let backdrop = ui.painter().add(egui::Shape::Noop);
+        if header(ui, &user, open.guild, details.as_deref(), role_color, presence.status, width, 80.0) {
             action = Some(Action::ViewAvatar(user.clone()));
         }
         egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 4, bottom: 20 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(user.display_name()).font(theme::bold(22.0)).color(theme::BRIGHT));
+                    let style = user.display_name_styles.as_deref();
+                    ui.label(styled_name(user.display_name(), style, theme::bold(22.0), theme::BRIGHT, 300.0));
                     let pronouns = details.as_deref().and_then(UserProfile::pronouns);
                     let handle = match pronouns {
                         Some(pronouns) => t!("{username} · {pronouns}", username = user.username, pronouns = pronouns),
                         None => user.username.clone(),
                     };
                     ui.label(RichText::new(handle).size(14.0).color(theme::TEXT));
-                    if let Some(activity) = &presence.activity {
-                        ui.label(RichText::new(activity).size(13.0).color(theme::MUTED));
+                    if let Some(custom) = activity::custom(&presence) {
+                        ui.label(RichText::new(custom).size(13.5).color(theme::TEXT));
                     }
                 });
                 if Some(user.id) != me {
@@ -591,6 +627,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                     if loading {
                         ui.label(RichText::new(t!("Loading the profile…")).color(theme::MUTED));
                     }
+                    activity::cards(ui, &presence);
                     if let Some(bio) = details.as_deref().and_then(UserProfile::bio) {
                         section(ui, t!("ABOUT ME"));
                         ui.label(RichText::new(bio).size(14.0).color(theme::TEXT));
@@ -655,6 +692,7 @@ pub fn full_profile(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
+        ui.painter().set(backdrop, theme::gradient(ui.min_rect(), 8, theme::profile_shades(details.as_deref().and_then(UserProfile::theme_colors))));
     });
     if let Some(guild) = open_guild {
         app.full_profile = None;

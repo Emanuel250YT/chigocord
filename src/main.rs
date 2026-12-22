@@ -31,6 +31,7 @@ mod settings;
 mod soundboard;
 mod state;
 mod stream;
+mod chimes;
 mod ringer;
 mod theme;
 mod tray;
@@ -207,6 +208,12 @@ fn main() -> eframe::Result {
         "--demo-overlay",
         "--demo-overlay-chat",
         "--demo-overlay-window",
+        "--demo-mention",
+        "--demo-reply",
+        "--demo-edit",
+        "--demo-delete",
+        "--demo-message-menu",
+        "--demo-message-actions",
     ]
         .into_iter()
         .find(|flag| args.iter().any(|a| a == flag));
@@ -303,6 +310,12 @@ fn main() -> eframe::Result {
                     app.declined.extend(app.store.incoming_call());
                 }
                 match demo_screen {
+                    Some("--demo-mention") => {
+                        if let Some(channel) = app.view.channel() {
+                            app.drafts.insert(channel, "Thanks @".into());
+                            app.focus_composer = true;
+                        }
+                    }
                     Some("--demo-share") => app.share = Some(ui::share::Picker::demo()),
                     Some("--demo-live") => {
                         let monitors = ui::share::Picker::demo().monitors;
@@ -387,7 +400,7 @@ fn main() -> eframe::Result {
                     }
                     Some("--demo-profile") => {
                         if let Some(user) = app.store.people.values().find(|u| u.username == "ana").cloned() {
-                            app.profiles.insert(user.id, Some(Box::new(demo::profile(&app.store, user.id))));
+                            app.profiles.insert(user.id, Some(std::sync::Arc::new(demo::profile(&app.store, user.id))));
                             let anchor = egui::Rect::from_min_size(egui::pos2(330.0, 170.0), egui::vec2(40.0, 20.0));
                             let guild = Some(discord::model::Id(10));
                             app.profile = Some(ui::profile::Card::demo(user, guild, anchor));
@@ -405,7 +418,7 @@ fn main() -> eframe::Result {
                     }
                     Some("--demo-full-profile") => {
                         if let Some(user) = app.store.people.values().find(|u| u.username == "ana").cloned() {
-                            app.profiles.insert(user.id, Some(Box::new(demo::profile(&app.store, user.id))));
+                            app.profiles.insert(user.id, Some(std::sync::Arc::new(demo::profile(&app.store, user.id))));
                             app.full_profile = Some(ui::profile::FullProfile { user, guild: Some(discord::model::Id(10)), tab: ui::profile::Tab::About });
                         }
                     }
@@ -443,6 +456,11 @@ fn main() -> eframe::Result {
                             app.expressions = Some(ui::expressions::Picker::new(channel, tab, anchor, 0).with_search(&search));
                         }
                     }
+                    Some("--demo-reply") => demo::reply(&mut app),
+                    Some("--demo-edit") => demo::edit(&mut app),
+                    Some("--demo-delete") => demo::delete(&mut app),
+                    Some("--demo-message-menu") => demo::point_at_own_message(&mut app, &cc.egui_ctx, false, true),
+                    Some("--demo-message-actions") => demo::point_at_own_message(&mut app, &cc.egui_ctx, true, false),
                     Some("--demo-group") => {
                         let group = discord::model::Id(502);
                         app.open_dm(group);

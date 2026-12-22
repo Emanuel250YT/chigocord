@@ -64,6 +64,7 @@ pub enum GatewayEvent {
     GuildSettingsUpdate(Box<GuildSettings>),
     GuildEmojis(Box<GuildEmojisUpdate>),
     GuildStickers(Box<GuildStickersUpdate>),
+    UserSettings(Box<UserSettingsUpdate>),
 }
 
 /// Commands from the session to the open connection.
@@ -84,6 +85,10 @@ pub enum GatewayCommand {
     /// The roles and nicknames of these people in a guild (op 8), for message authors; the
     /// answer is GUILD_MEMBERS_CHUNK.
     RequestMembers { guild: Id, users: Vec<Id> },
+    /// The members of a guild whose name starts like this (op 8), to mention them.
+    SearchMembers { guild: Id, query: String },
+    /// The account's own status and custom status (op 3).
+    Presence { status: String, custom: Option<CustomStatus> },
 }
 
 #[derive(Deserialize)]
@@ -337,6 +342,27 @@ async fn connection(
                         });
                         ws.send(WsMessage::text(payload.to_string())).await?;
                     }
+                    Some(GatewayCommand::SearchMembers { guild, query }) => {
+                        let payload = json!({
+                            "op": 8,
+                            "d": { "guild_id": [guild.to_string()], "query": query, "limit": 10, "presences": true }
+                        });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
+                    Some(GatewayCommand::Presence { status, custom }) => {
+                        let activities: Vec<Value> = custom
+                            .iter()
+                            .map(|custom| {
+                                let mut activity = json!({ "name": "Custom Status", "type": 4, "state": custom.text });
+                                if let Some(name) = &custom.emoji_name {
+                                    activity["emoji"] = json!({ "id": custom.emoji_id.map(|id| id.to_string()), "name": name });
+                                }
+                                activity
+                            })
+                            .collect();
+                        let payload = json!({ "op": 3, "d": { "status": status, "since": 0, "activities": activities, "afk": false } });
+                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    }
                     Some(GatewayCommand::VoiceState { guild, channel, self_mute, self_deaf }) => {
                         let payload = json!({
                             "op": 4,
@@ -468,6 +494,7 @@ fn dispatch(kind: &str, data: &str) -> Option<GatewayEvent> {
         "STREAM_CREATE" | "STREAM_UPDATE" => GatewayEvent::Stream(Box::new(parse(data)?)),
         "STREAM_SERVER_UPDATE" => GatewayEvent::StreamServer(parse(data)?),
         "STREAM_DELETE" => GatewayEvent::StreamDelete(parse(data)?),
+        "USER_SETTINGS_UPDATE" => GatewayEvent::UserSettings(Box::new(parse(data)?)),
         "GUILD_MEMBERS_CHUNK" => GatewayEvent::MembersChunk(Box::new(parse(data)?)),
         "RELATIONSHIP_ADD" => GatewayEvent::RelationshipAdd(Box::new(parse(data)?)),
         "RELATIONSHIP_UPDATE" => GatewayEvent::RelationshipUpdate(Box::new(parse(data)?)),

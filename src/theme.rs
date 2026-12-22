@@ -62,6 +62,52 @@ pub fn dialog() -> egui::Frame {
         .shadow(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(120) })
 }
 
+pub fn rgb(color: u32) -> Color32 {
+    Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
+}
+
+/// The top and bottom color of a profile: its own two, darkened so the words on them read, or
+/// the usual one.
+pub fn profile_shades(colors: Option<[u32; 2]>) -> [Color32; 2] {
+    match colors {
+        Some(colors) => colors.map(|color| Color32::BLACK.lerp_to_gamma(rgb(color), 0.42)),
+        None => [RAIL, RAIL],
+    }
+}
+
+/// A box with round corners that goes from one color at the top to another at the bottom.
+pub fn gradient(rect: egui::Rect, radius: u8, [top, bottom]: [Color32; 2]) -> egui::Shape {
+    if top == bottom {
+        return egui::Shape::rect_filled(rect, radius, top);
+    }
+    // The corners are two plain strips; the colors change between them.
+    let edge = f32::from(radius);
+    let (upper, lower) = (rect.top() + edge, (rect.bottom() - edge).max(rect.top() + edge));
+    let cap = |top: f32, bottom: f32| egui::Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.right(), bottom));
+    let mut middle = egui::Mesh::default();
+    for (y, color) in [(upper, top), (lower, bottom)] {
+        middle.colored_vertex(egui::pos2(rect.left(), y), color);
+        middle.colored_vertex(egui::pos2(rect.right(), y), color);
+    }
+    middle.add_triangle(0, 1, 2);
+    middle.add_triangle(1, 2, 3);
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(cap(rect.top(), upper), egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, top),
+        egui::Shape::rect_filled(cap(lower, rect.bottom()), egui::CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }, bottom),
+        egui::Shape::mesh(middle),
+    ])
+}
+
+/// The frame of a list that floats over the window, like a menu's.
+pub fn menu_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(MENU)
+        .corner_radius(radius::MEDIUM)
+        .inner_margin(egui::Margin::same(space::S as i8))
+        .stroke(egui::Stroke::new(1.0, MENU_BORDER))
+        .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(120) })
+}
+
 /// The chat's side margin: the header, the messages and the message box all keep this much room
 /// on both sides, so their left and right edges line up.
 pub const GUTTER: f32 = space::XL;
@@ -101,6 +147,11 @@ pub mod glyph {
     pub const SPEAKER: &str = "\u{E767}";
     pub const POP_OUT: &str = "\u{E8A7}";
     pub const FULL_SCREEN: &str = "\u{E740}";
+    pub const REPLY: &str = "\u{E97A}";
+    /// A pencil.
+    pub const EDIT: &str = "\u{E70F}";
+    /// A trash can.
+    pub const DELETE: &str = "\u{E74D}";
 }
 
 pub fn icon(size: f32) -> FontId {

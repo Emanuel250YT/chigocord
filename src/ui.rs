@@ -13,11 +13,13 @@ use crate::app::{App, Auth, Connection, Viewer};
 use crate::discord::model::*;
 use crate::folders::{Drag, Entry, Folder, Place, Spot};
 use crate::markup::{self, Ref};
-use crate::state::{Guild, Store, TreeItem, View};
+use crate::state::{Guild, Rights, Store, TreeItem, View};
 use crate::theme;
 
+pub mod activity;
 mod call;
 pub mod clipboard;
+pub mod compose;
 pub mod expressions;
 pub mod friends;
 pub mod reactions;
@@ -26,6 +28,7 @@ pub mod zoom;
 pub mod leaving;
 pub mod login;
 mod members;
+pub mod mentions;
 mod menus;
 pub mod overlay;
 pub mod profile;
@@ -66,9 +69,12 @@ impl eframe::App for App {
         overlay::logic(self, ctx);
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(MAX_TEXTURE_SIDE, |side| side.min(MAX_TEXTURE_SIDE)));
         clipboard::filter(&mut self.paste_key_held, &mut self.paste_plain, raw_input);
+        if let Some(pointer) = self.demo_pointer.as_mut() {
+            crate::demo::pointer_input(pointer, self.started, ctx, raw_input);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -96,10 +102,12 @@ impl eframe::App for App {
             }
             let ctx = ui.ctx().clone();
             friends::confirm_dialog(self, &ctx);
+            compose::delete_dialog(self, &ctx);
             friends::group_picker(self, &ctx);
             servers::join_dialog(self, &ctx);
             call::incoming_call(self, &ctx);
             reactions::apply(self, &ctx);
+            compose::apply(self, &ctx);
             reactions::picker(self, &ctx);
             expressions::show(self, &ctx);
             profile::apply(self, &ctx);
@@ -961,7 +969,16 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
         channel_menu(&response, None, channel, unread, muted, &mut mark_read, &mut mute);
         let color = if is_selected || unread || response.hovered() { theme::BRIGHT } else { theme::MUTED };
         let font = if unread { theme::bold(15.0) } else { FontId::proportional(15.0) };
-        paint_text(ui, pos2(row.left() + 50.0, row.center().y), &name, font, color, row.width() - 60.0);
+        let activity = match channel.recipients.as_slice() {
+            [person] => app.store.presences.get(&person.id).and_then(|p| p.activity.as_deref()),
+            _ => None,
+        };
+        let middle = row.center().y;
+        let width = row.width() - if unread && !is_selected { 86.0 } else { 60.0 };
+        paint_text(ui, pos2(row.left() + 50.0, if activity.is_some() { middle - 8.0 } else { middle }), &name, font, color, width);
+        if let Some(activity) = activity {
+            paint_text(ui, pos2(row.left() + 50.0, middle + 9.0), activity, FontId::proportional(12.0), theme::MUTED, width);
+        }
         if unread && !is_selected {
             badge(ui, pos2(row.right() - 16.0, row.center().y), app.store.mentions(channel.id).max(1));
         }
@@ -1016,8 +1033,12 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
     }
     let face = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(32.0, 32.0));
     egui::Image::from_uri(me.avatar_url(64)).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face);
+    let own = app.store.presence(me.id);
     let (dot_color, status) = match &app.connection {
-        Connection::Online => (theme::GREEN, t!("Online").to_owned()),
+        Connection::Online => {
+            let line = activity::custom(&own).unwrap_or_else(|| switcher::status_name(&app.store.own.status).to_owned());
+            (members::status_color(own.status), line)
+        }
         Connection::Connecting => (theme::YELLOW, t!("Connecting…").to_owned()),
         Connection::Reconnecting(_) => (theme::YELLOW, t!("Reconnecting…").to_owned()),
         Connection::Failed(_) => (theme::RED, t!("Disconnected").to_owned()),
@@ -1170,6 +1191,7 @@ fn overlay_open(app: &App) -> bool {
         || app.join.is_some()
         || app.full_profile.is_some()
         || app.confirm.is_some()
+        || app.delete_ask.is_some()
         || app.group_picker.is_some()
         || app.emoji_picker.is_some()
         || app.expressions.is_some()
@@ -1293,7 +1315,23 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
             ui.ctx().input_mut(|i| i.events.retain(|event| !matches!(event, egui::Event::Paste(_))));
         }
     }
-    let frame = fill(theme::INPUT).corner_radius(8.0).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
+    // Escape drops the reply and Up in an empty box edits the account's last message there, as
+    // in Discord; not while a dialog, menu or picker is open.
+    let quiet = !overlay_open(app) && app.profile.is_none() && !egui::Popup::is_any_open(ui.ctx());
+    let empty = app.drafts.get(&channel).is_none_or(String::is_empty) && app.attachments.get(&channel).is_none_or(Vec::is_empty);
+    if focused && quiet && empty && ui.input(|i| i.key_pressed(Key::ArrowUp) && i.modifiers.is_none()) {
+        app.edit_last(channel);
+    }
+    let mentioning = if quiet { mentions::keys(app, ui, channel, focused) } else { mentions::Keys::default() };
+    let escape = quiet && !mentioning.escaped && ui.input(|i| i.key_pressed(Key::Escape)) && ui.ctx().memory(|memory| memory.had_focus_last_frame(edit_id));
+    // The reply bar sits right on the box.
+    let spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let replying = compose::reply_bar(app, ui, channel, escape);
+    ui.spacing_mut().item_spacing.y = spacing;
+    let radius = theme::radius::MEDIUM;
+    let corners = if replying { CornerRadius { nw: 0, ne: 0, sw: radius, se: radius } } else { CornerRadius::same(radius) };
+    let frame = fill(theme::INPUT).corner_radius(corners).inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
         if let Some(files) = app.attachments.get(&channel).filter(|f| !f.is_empty()) {
             remove = attachment_cards(ui, files);
             ui.add_space(8.0);
@@ -1314,6 +1352,7 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
                     .desired_rows(1)
                     .desired_width(ui.available_width() - expressions::BUTTONS_WIDTH)
                     .font(FontId::proportional(15.0))
+                    .lock_focus(mentioning.open)
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
             );
             open_tab = expressions::buttons(ui);
@@ -1354,6 +1393,7 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     if let Some(pasted) = pasted {
         after_paste(app, channel, pasted);
     }
+    mentions::show(app, ui.ctx(), channel, frame.response.rect);
     expressions::follow(app, channel, frame.response.rect);
     if let Some(tab) = open_tab {
         expressions::toggle(app, ui.ctx(), channel, tab, frame.response.rect);
@@ -1392,7 +1432,12 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
     let guild = app.view.guild();
     let store = &app.store;
     let viewer = &mut app.viewer;
+    let editing = &mut app.editing;
     let log = store.logs.get(&channel);
+    let manage = store.can_manage_messages(channel);
+    let me_id = store.me_id();
+    compose::begin_toolbars(ui.ctx());
+    let demo_target = if app.demo { crate::demo::pointer_target(ui.ctx()) } else { None };
     egui::ScrollArea::vertical()
         .id_salt(("messages", channel))
         .stick_to_bottom(true)
@@ -1448,16 +1493,22 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
                 let grouped = previous.is_some_and(|p| {
                     p.author.id == message.author.id
                         && message.id.timestamp_ms().saturating_sub(p.id.timestamp_ms()) < 7 * 60 * 1000
-                        && message.referenced_message.is_none()
+                        && !has_reply_line(message)
                         && is_regular(p)
                         && is_regular(message)
                 });
                 let top = ui.cursor().top();
+                // The message being edited is always laid out, so its box can take the focus.
+                let edit = editing.as_mut().filter(|e| e.channel == channel && e.message == message.id);
                 match heights.rows.get(&message.id) {
-                    Some(&height) if !near.intersects(egui::Rangef::new(top, top + height)) => ui.add_space(height),
+                    Some(&height) if edit.is_none() && !near.intersects(egui::Rangef::new(top, top + height)) => ui.add_space(height),
                     _ => {
-                        message_view(ui, store, guild, message, grouped, viewer);
+                        let rights = Rights::of(message, me_id, manage);
+                        message_view(ui, store, guild, message, grouped, rights, edit, viewer);
                         heights.rows.insert(message.id, ui.cursor().top() - top);
+                        if demo_target == Some(message.id) {
+                            crate::demo::place_target(ui.ctx(), Rect::from_x_y_ranges(ui.min_rect().x_range(), top..=ui.cursor().top()));
+                        }
                     }
                 }
                 previous = Some(message);
@@ -1465,10 +1516,10 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
             ui.data_mut(|d| d.insert_temp(heights_id, heights));
             for pending in &log.pending {
                 let me = store.me.clone().unwrap_or_default();
-                let fake = Message { author: me, content: pending.content.clone(), id: Id::now(), ..Default::default() };
-                let grouped = previous.is_some_and(|p| Some(p.author.id) == store.me_id());
+                let fake = Message { author: me, content: pending.content.clone(), id: Id::now(), referenced_message: pending.reply.clone(), ..Default::default() };
+                let grouped = pending.reply.is_none() && previous.is_some_and(|p| Some(p.author.id) == store.me_id());
                 let color = if pending.error.is_some() { theme::RED } else { theme::FAINT };
-                message_body(ui, store, guild, &fake, grouped, color, viewer);
+                message_body(ui, store, guild, &fake, grouped, color, None, viewer);
                 if let Some(progress) = pending.progress.as_ref().filter(|_| pending.error.is_none()) {
                     ui.horizontal(|ui| {
                         ui.add_space(TEXT_LEFT);
@@ -1489,6 +1540,9 @@ fn messages(app: &mut App, ui: &mut Ui, channel: Id, title: &str) {
             }
             ui.add_space(14.0);
         });
+    if let Some(done) = app.editing.as_mut().and_then(|e| e.done.take()) {
+        app.finish_edit(done);
+    }
     match action {
         Some(Action::LoadOlder) => app.load_older(channel),
         Some(Action::Retry) => {
@@ -1511,6 +1565,11 @@ struct Heights {
 
 fn is_regular(message: &Message) -> bool {
     matches!(message.kind, 0 | 19 | 20)
+}
+
+/// A reply shows the message it answers above it, or that the message was deleted.
+fn has_reply_line(message: &Message) -> bool {
+    message.referenced_message.is_some() || (message.kind == message_kind::REPLY && message.message_reference.is_some())
 }
 
 fn channel_intro(ui: &mut Ui, in_guild: bool, title: &str) {
@@ -1551,11 +1610,13 @@ fn date_divider(ui: &mut Ui, day: chrono::NaiveDate) {
 
 fn resolver<'a>(store: &'a Store, guild: Option<&'a Guild>, message: &'a Message) -> impl Fn(Ref) -> String + 'a {
     move |r| match r {
-        Ref::User(id) => message
-            .mentions
-            .iter()
-            .find(|u| u.id == id)
-            .map(|u| format!("@{}", u.display_name()))
+        // The nickname, as Discord shows; a message still being sent carries no mentions.
+        Ref::User(id) => guild
+            .and_then(|g| store.member(g.id, id))
+            .and_then(|m| m.nick.as_deref())
+            .filter(|nick| !nick.is_empty())
+            .or_else(|| message.mentions.iter().find(|u| u.id == id).or_else(|| store.person(id)).map(|u| u.display_name()))
+            .map(|name| format!("@{name}"))
             .unwrap_or_else(|| "@unknown-user".to_owned()),
         Ref::Role(id) => guild
             .and_then(|g| g.roles.iter().find(|r| r.id == id))
@@ -1606,12 +1667,24 @@ fn author_click(ui: &Ui, response: &egui::Response, message: &Message, guild: Op
 /// Where message text starts: the margin, the 40-point picture and the gap after it.
 const TEXT_LEFT: f32 = theme::GUTTER + 56.0;
 
-fn message_view(ui: &mut Ui, store: &Store, guild: Option<&Guild>, message: &Message, grouped: bool, viewer: &mut Option<Viewer>) {
-    let response = message_body(ui, store, guild, message, grouped, theme::TEXT, viewer);
-    if ui.rect_contains_pointer(response.rect) {
-        reactions::hover_button(ui, response.rect, message);
+/// A message with its menu and, on hover, its actions; `edit` when it is being edited.
+#[allow(clippy::too_many_arguments)]
+fn message_view(
+    ui: &mut Ui,
+    store: &Store,
+    guild: Option<&Guild>,
+    message: &Message,
+    grouped: bool,
+    rights: Rights,
+    edit: Option<&mut compose::Editing>,
+    viewer: &mut Option<Viewer>,
+) {
+    let editing = edit.is_some();
+    let response = message_body(ui, store, guild, message, grouped, theme::TEXT, edit, viewer);
+    if !editing && compose::pointer_on(ui, message.id, response.rect) {
+        compose::toolbar(ui, response.rect, message, rights);
     }
-    menus::message(&response, message, guild.map(|g| g.id), store.me_id(), viewer);
+    menus::message(&response, message, guild.map(|g| g.id), store.me_id(), rights, viewer);
 }
 
 /// A message whose text is only the link of its GIF or picture shows just the picture, as in Discord.
@@ -1622,7 +1695,9 @@ fn only_media_link(message: &Message) -> bool {
         && message.embeds.iter().any(|e| matches!(e.kind.as_deref(), Some("gifv" | "image")) && e.url.as_deref() == Some(content))
 }
 
-/// Returns the message's area, for its menu.
+/// Returns the message's area, for its menu. `edit`: the message is being edited, and its text
+/// shows as a box to change it.
+#[allow(clippy::too_many_arguments)]
 fn message_body(
     ui: &mut Ui,
     store: &Store,
@@ -1630,8 +1705,10 @@ fn message_body(
     message: &Message,
     grouped: bool,
     text_color: Color32,
+    edit: Option<&mut compose::Editing>,
     viewer: &mut Option<Viewer>,
 ) -> egui::Response {
+    let editing = edit.is_some();
     if !grouped {
         ui.add_space(14.0);
     }
@@ -1644,6 +1721,8 @@ fn message_body(
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         if let Some(reply) = &message.referenced_message {
             reply_line(ui, store, guild, reply);
+        } else if has_reply_line(message) {
+            deleted_reply_line(ui);
         }
         if !grouped {
             ui.horizontal(|ui| {
@@ -1659,6 +1738,8 @@ fn message_body(
         }
         if let Some(system) = system_text(message) {
             ui.label(RichText::new(system).italics().color(theme::MUTED));
+        } else if let Some(edit) = edit {
+            compose::edit_box(ui, edit);
         } else if !message.content.is_empty() && !only_media_link(message) {
             let resolve = resolver(store, guild, message);
             let blocks = markup::parse(&message.content, &resolve);
@@ -1684,12 +1765,12 @@ fn message_body(
     });
     let body = response.response.rect;
     let row = Rect::from_min_max(pos2(top.x, top.y - if grouped { 1.0 } else { 2.0 }), pos2(top.x + width, body.bottom() + 2.0));
-    let hovered = ui.rect_contains_pointer(row);
-    if hovered {
+    let hovered = compose::pointer_on(ui, message.id, row);
+    if hovered || editing {
         ui.painter().set(background, egui::Shape::rect_filled(row, 0.0, Color32::from_rgb(0x2e, 0x30, 0x35)));
     }
     if !grouped {
-        let face = Rect::from_min_size(pos2(top.x + theme::GUTTER, top.y + 2.0 + if message.referenced_message.is_some() { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
+        let face = Rect::from_min_size(pos2(top.x + theme::GUTTER, top.y + 2.0 + if has_reply_line(message) { 22.0 } else { 0.0 }), vec2(40.0, 40.0));
         paint_visible(ui, egui::Image::from_uri(message.author.avatar_url(80)).corner_radius(20.0).show_loading_spinner(false), face);
         let response = ui.interact(face, egui::Id::unique(("author-face", message.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         author_click(ui, &response, message, guild);
@@ -1724,6 +1805,15 @@ fn system_text(message: &Message) -> Option<String> {
         18 => t!("{who} started a thread: {content}", who = who, content = message.content),
         _ => return if message.content.is_empty() { Some(t!("System message").into()) } else { None },
     })
+}
+
+/// The line over a reply whose message was deleted.
+fn deleted_reply_line(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("↱").size(14.0).color(theme::FAINT));
+        ui.label(RichText::new(t!("Original message was deleted")).size(13.0).italics().color(theme::MUTED));
+    });
 }
 
 fn reply_line(ui: &mut Ui, store: &Store, guild: Option<&Guild>, reply: &Message) {

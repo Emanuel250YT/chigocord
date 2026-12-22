@@ -72,6 +72,25 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
+/// Extras whose shape may change: what can't be read is left out, instead of losing the person or
+/// presence that carries them.
+pub fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// Tells a field set to null (`Some(None)`) from one that is not there (`None`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// Permission bit sets arrive as decimal strings (they no longer fit in a JSON number).
 fn permissions<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     struct PermVisitor;
@@ -145,6 +164,97 @@ pub struct User {
     /// Nitro: 1 Classic, 2 Nitro, 3 Basic; only READY says it, for the account itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premium_type: Option<u8>,
+    /// The picture drawn over the avatar.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub avatar_decoration_data: Option<Box<Decoration>>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub display_name_styles: Option<Box<NameStyle>>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub collectibles: Option<Box<Worn>>,
+}
+
+/// How a name is drawn: Discord's number for the font and the effect, and its colors.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct NameStyle {
+    pub font_id: u32,
+    pub effect_id: u32,
+    #[serde(default)]
+    pub colors: Vec<u32>,
+}
+
+/// What a person wears besides the decoration and the profile effect.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Worn {
+    #[serde(default)]
+    pub nameplate: Option<Nameplate>,
+}
+
+/// The picture behind a name in member lists.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Nameplate {
+    #[serde(default)]
+    pub sku_id: Option<Id>,
+}
+
+/// The kinds of things bought in Discord's Shop.
+pub mod collectible_kind {
+    pub const DECORATION: u32 = 0;
+    pub const EFFECT: u32 = 1;
+    pub const NAMEPLATE: u32 = 2;
+}
+
+/// Something the account owns and can wear.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collectible {
+    pub kind: u32,
+    /// What the profile is told to wear.
+    pub id: Id,
+    pub name: String,
+    /// A still picture of it.
+    pub picture: Option<String>,
+}
+
+/// The things in `GET /users/@me/collectibles-purchases`: products that hold items, alone, in
+/// bundles or as variants (colors) of one another.
+pub fn collectibles(products: &serde_json::Value) -> Vec<Collectible> {
+    fn walk(product: &serde_json::Value, found: &mut Vec<Collectible>) {
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+        for item in product["items"].as_array().into_iter().flatten() {
+            let Some(kind) = item["type"].as_u64().map(|k| k as u32).filter(|k| *k <= collectible_kind::NAMEPLATE) else { continue };
+            // An effect goes by its own id where Discord still gives one.
+            let id = if kind == collectible_kind::EFFECT { text(&item["id"]) } else { None };
+            let Some(id) = id.or_else(|| text(&item["sku_id"])).and_then(|id| id.parse().ok()).map(Id) else { continue };
+            let picture = match (kind, item["asset"].as_str()) {
+                (collectible_kind::DECORATION, Some(asset)) => Some(Decoration { asset: asset.to_owned(), sku_id: None }.url()),
+                (collectible_kind::NAMEPLATE, Some(asset)) => Some(format!("{CDN}/assets/collectibles/{asset}static.png")),
+                _ => text(&item["staticFrameSrc"]).or_else(|| text(&item["reducedMotionSrc"])).or_else(|| text(&item["thumbnailPreviewSrc"])),
+            };
+            let name = text(&product["name"]).or_else(|| text(&item["title"])).unwrap_or_default();
+            if !found.iter().any(|c| c.kind == kind && c.id == id) {
+                found.push(Collectible { kind, id, name, picture: picture.filter(|url| crate::media::allowed(url)) });
+            }
+        }
+        for inner in ["bundled_products", "variants"] {
+            product[inner].as_array().into_iter().flatten().for_each(|product| walk(product, found));
+        }
+    }
+    let mut found = Vec::new();
+    products.as_array().into_iter().flatten().for_each(|product| walk(product, &mut found));
+    found
+}
+
+/// An avatar decoration being worn.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Decoration {
+    pub asset: String,
+    #[serde(default)]
+    pub sku_id: Option<Id>,
+}
+
+impl Decoration {
+    pub fn url(&self) -> String {
+        format!("{CDN}/avatar-decoration-presets/{}.png?size=160&passthrough=false", self.asset)
+    }
 }
 
 impl User {
@@ -171,6 +281,9 @@ pub struct Role {
     pub position: i32,
     #[serde(default, deserialize_with = "nd")]
     pub color: u32,
+    /// Anyone can mention it.
+    #[serde(default, deserialize_with = "nd")]
+    pub mentionable: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -573,12 +686,34 @@ pub struct ProfileDetails {
     pub bio: Option<String>,
     #[serde(default)]
     pub pronouns: Option<String>,
+    /// The profile's two colors.
+    #[serde(default, deserialize_with = "lenient")]
+    pub theme_colors: Option<Vec<u32>>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub profile_effect: Option<UserRef>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ProfileMember {
     #[serde(default)]
     pub joined_at: Option<String>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    /// The avatar of this server only.
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub avatar_decoration_data: Option<Decoration>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub display_name_styles: Option<NameStyle>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub collectibles: Option<Worn>,
+}
+
+impl ProfileMember {
+    pub fn avatar_url(&self, guild: Id, user: Id, size: u32) -> Option<String> {
+        self.avatar.as_ref().map(|hash| format!("{CDN}/guilds/{guild}/users/{user}/avatars/{hash}.png?size={size}"))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -609,6 +744,23 @@ impl UserProfile {
             Some(guild) => format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.png?size={size}"),
             None => format!("https://cdn.discordapp.com/banners/{user}/{hash}.png?size={size}"),
         })
+    }
+
+    /// The banner of the user profile, or the one set in a server, without falling back.
+    pub fn own_banner_url(&self, user: Id, guild: Option<Id>, size: u32) -> Option<String> {
+        let details = if guild.is_some() { self.guild_member_profile.as_ref()? } else { self.user_profile.as_ref().unwrap_or(&self.user) };
+        let hash = details.banner.as_ref().or(self.user.banner.as_ref().filter(|_| guild.is_none())).filter(|b| !b.is_empty())?;
+        Some(match guild {
+            Some(guild) => format!("{CDN}/guilds/{guild}/users/{user}/banners/{hash}.png?size={size}"),
+            None => format!("{CDN}/banners/{user}/{hash}.png?size={size}"),
+        })
+    }
+
+    pub fn theme_colors(&self) -> Option<[u32; 2]> {
+        [self.guild_member_profile.as_ref(), self.user_profile.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|d| <[u32; 2]>::try_from(d.theme_colors.as_deref()?).ok())
     }
 
     pub fn accent_color(&self) -> Option<u32> {
@@ -700,6 +852,52 @@ pub struct RecipientEvent {
 pub struct LegacyUserSettings {
     #[serde(default, deserialize_with = "nd")]
     pub guild_folders: Vec<DiscordFolder>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub custom_status: Option<CustomStatus>,
+}
+
+/// USER_SETTINGS_UPDATE: only what changed, here or in another of the account's clients.
+#[derive(Debug, Default, Deserialize)]
+pub struct UserSettingsUpdate {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub custom_status: Option<Option<CustomStatus>>,
+}
+
+/// The line someone writes under their name, with an emoji and until when it shows.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct CustomStatus {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub emoji_id: Option<Id>,
+    #[serde(default)]
+    pub emoji_name: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+impl CustomStatus {
+    pub fn expired(&self) -> bool {
+        self.expires_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t <= chrono::Utc::now())
+    }
+
+    pub fn activity(&self) -> Activity {
+        let emoji = self.emoji_name.clone().map(|name| Emoji { id: self.emoji_id, name: Some(name), animated: false });
+        Activity { kind: 4, name: "Custom Status".into(), state: self.text.clone(), emoji, ..Default::default() }
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "text": self.text,
+            "emoji_id": self.emoji_id.map(|id| id.to_string()),
+            "emoji_name": self.emoji_name,
+            "expires_at": self.expires_at,
+        })
+    }
 }
 
 /// A folder as Discord keeps it; one without an id is a lone server.
@@ -836,6 +1034,48 @@ pub struct StickerItem {
     pub format_type: u8,
 }
 
+/// Message types that matter for replying, editing and deleting.
+pub mod message_kind {
+    pub const DEFAULT: u8 = 0;
+    pub const RECIPIENT_ADD: u8 = 1;
+    pub const RECIPIENT_REMOVE: u8 = 2;
+    pub const CALL: u8 = 3;
+    pub const CHANNEL_NAME_CHANGE: u8 = 4;
+    pub const CHANNEL_ICON_CHANGE: u8 = 5;
+    pub const USER_JOIN: u8 = 7;
+    pub const REPLY: u8 = 19;
+    pub const CHAT_INPUT_COMMAND: u8 = 20;
+    pub const THREAD_STARTER_MESSAGE: u8 = 21;
+    pub const CONTEXT_MENU_COMMAND: u8 = 23;
+
+    /// Only plain messages and replies can be edited, as in Discord.
+    pub fn editable(kind: u8) -> bool {
+        matches!(kind, DEFAULT | REPLY)
+    }
+
+    /// Group and call notices and a thread's first message stay; Discord refuses to delete them.
+    pub fn deletable(kind: u8) -> bool {
+        !matches!(kind, RECIPIENT_ADD | RECIPIENT_REMOVE | CALL | CHANNEL_NAME_CHANGE | CHANNEL_ICON_CHANGE | THREAD_STARTER_MESSAGE)
+    }
+
+    /// Messages, command answers, welcome and boost notices take replies; other notices don't.
+    pub fn replyable(kind: u8) -> bool {
+        matches!(kind, DEFAULT | USER_JOIN | 8..=11 | REPLY | CHAT_INPUT_COMMAND | CONTEXT_MENU_COMMAND)
+    }
+}
+
+/// What a reply points at. A reply whose message was deleted keeps this and loses
+/// `referenced_message`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MessageReference {
+    #[serde(default)]
+    pub message_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Message {
     pub id: Id,
@@ -864,6 +1104,8 @@ pub struct Message {
     pub kind: u8,
     #[serde(default)]
     pub referenced_message: Option<Box<Message>>,
+    #[serde(default)]
+    pub message_reference: Option<MessageReference>,
     #[serde(default, deserialize_with = "nonce", skip_serializing)]
     pub nonce: Option<String>,
     #[serde(default)]
@@ -961,6 +1203,8 @@ pub struct MembersChunk {
     pub guild_id: Id,
     #[serde(default, deserialize_with = "nd")]
     pub members: Vec<Member>,
+    #[serde(default, deserialize_with = "nd")]
+    pub presences: Vec<Presence>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1008,9 +1252,48 @@ pub struct Activity {
     pub state: Option<String>,
     #[serde(default)]
     pub details: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub application_id: Option<Id>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub timestamps: Option<Timestamps>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub assets: Option<ActivityAssets>,
+    /// Only on a custom status.
+    #[serde(default, deserialize_with = "lenient")]
+    pub emoji: Option<Emoji>,
+}
+
+/// When an activity started and ends, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+pub struct Timestamps {
+    #[serde(default)]
+    pub start: Option<i64>,
+    #[serde(default)]
+    pub end: Option<i64>,
+}
+
+/// An activity's pictures.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ActivityAssets {
+    #[serde(default)]
+    pub large_image: Option<String>,
+    #[serde(default)]
+    pub small_image: Option<String>,
 }
 
 impl Activity {
+    /// Where one of its pictures is: an upload of its application, or one Discord proxies.
+    pub fn picture(&self, image: &str) -> Option<String> {
+        if let Some(path) = image.strip_prefix("mp:") {
+            return Some(format!("https://media.discordapp.net/{path}"));
+        }
+        if let Some(id) = image.strip_prefix("spotify:") {
+            return id.chars().all(|c| c.is_ascii_alphanumeric()).then(|| format!("https://i.scdn.co/image/{id}"));
+        }
+        let id: u64 = image.parse().ok()?;
+        Some(format!("{CDN}/app-assets/{}/{id}.png?size=160", self.application_id?))
+    }
+
     /// The line under a name in the member list, as Discord words it.
     pub fn line(&self) -> Option<String> {
         let name = &self.name;
@@ -1019,7 +1302,15 @@ impl Activity {
             1 => Some(t!("Streaming {name}", name = self.details.as_deref().unwrap_or(name))),
             2 => Some(t!("Listening to {name}", name = name)),
             3 => Some(t!("Watching {name}", name = name)),
-            4 => self.state.clone().filter(|s| !s.is_empty()),
+            4 => {
+                let text = self.state.as_deref().filter(|s| !s.is_empty());
+                // An emoji of a server is a picture: only the standard ones are text.
+                let emoji = self.emoji.as_ref().filter(|e| e.id.is_none()).and_then(|e| e.name.as_deref());
+                match (emoji, text) {
+                    (Some(emoji), Some(text)) => Some(format!("{emoji} {text}")),
+                    (emoji, text) => text.or(emoji).map(str::to_owned),
+                }
+            }
             5 => Some(t!("Competing in {name}", name = name)),
             _ => None,
         }
@@ -1145,6 +1436,23 @@ mod tests {
     use crate::discord::model::*;
 
     #[test]
+    fn owned_things_are_found_in_products_bundles_and_variants() {
+        let products = serde_json::json!([
+            { "name": "Cat Ears", "items": [{ "type": 0, "sku_id": "1", "asset": "a_1" }] },
+            { "name": "Pack", "items": [], "bundled_products": [{ "name": "Night", "items": [{ "type": 2, "sku_id": "2", "asset": "nameplates/x/night/" }] }] },
+            { "name": "Colors", "items": [], "variants": [{ "name": "Red", "items": [{ "type": 1, "sku_id": "3", "thumbnailPreviewSrc": "https://evil.example/x.png" }] }] },
+            { "name": "Odd", "items": [{ "type": 9, "sku_id": "4" }, { "type": 0 }] }
+        ]);
+        let found = collectibles(&products);
+        let short: Vec<(u32, u64, &str)> = found.iter().map(|c| (c.kind, c.id.0, c.name.as_str())).collect();
+        assert_eq!(short, [(0, 1, "Cat Ears"), (2, 2, "Night"), (1, 3, "Red")]);
+        assert_eq!(found[1].picture.as_deref(), Some("https://cdn.discordapp.com/assets/collectibles/nameplates/x/night/static.png"));
+        // Pictures only from the places the app loads from.
+        assert_eq!(found[2].picture, None);
+        assert!(collectibles(&serde_json::json!({ "message": "no" })).is_empty());
+    }
+
+    #[test]
     fn ids_parse_from_strings_and_numbers() {
         let a: Id = serde_json::from_str("\"175928847299117063\"").unwrap();
         let b: Id = serde_json::from_str("175928847299117063").unwrap();
@@ -1186,5 +1494,27 @@ mod tests {
         let m: Message =
             serde_json::from_str(r#"{"id":"1","channel_id":"2","author":{"id":"3","username":"a"},"nonce":123}"#).unwrap();
         assert_eq!(m.nonce.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn a_reply_to_a_deleted_message_keeps_its_reference() {
+        let m: Message = serde_json::from_str(
+            r#"{"id":"1","channel_id":"2","type":19,"referenced_message":null,
+                "message_reference":{"type":0,"channel_id":"2","message_id":"7","guild_id":"5"}}"#,
+        )
+        .unwrap();
+        assert!(m.referenced_message.is_none());
+        assert_eq!(m.message_reference, Some(MessageReference { message_id: Some(Id(7)), channel_id: Some(Id(2)), guild_id: Some(Id(5)) }));
+    }
+
+    #[test]
+    fn only_messages_and_replies_are_edited_and_notices_stay() {
+        use crate::discord::model::message_kind::*;
+        assert!(editable(DEFAULT) && editable(REPLY));
+        assert!(!editable(CHAT_INPUT_COMMAND) && !editable(USER_JOIN) && !editable(CALL));
+        assert!(deletable(DEFAULT) && deletable(REPLY) && deletable(USER_JOIN) && deletable(CHAT_INPUT_COMMAND));
+        assert!(!deletable(RECIPIENT_ADD) && !deletable(CALL) && !deletable(CHANNEL_NAME_CHANGE) && !deletable(THREAD_STARTER_MESSAGE));
+        assert!(replyable(DEFAULT) && replyable(REPLY) && replyable(USER_JOIN) && replyable(9));
+        assert!(!replyable(RECIPIENT_REMOVE) && !replyable(CHANNEL_ICON_CHANGE) && !replyable(6));
     }
 }
