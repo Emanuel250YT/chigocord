@@ -247,6 +247,8 @@ struct Picked {
 
 #[derive(Default)]
 pub struct Editor {
+    /// The account whose profile it is.
+    owner: Option<Id>,
     pub tab: Tab,
     user: Side,
     server: Side,
@@ -271,6 +273,7 @@ impl Editor {
         let base = app.store.me.as_ref().map(|me| user_draft(me, None)).unwrap_or_default();
         let status = StatusDraft::from_own(&app.store.own);
         Editor {
+            owner: app.store.me_id(),
             user: Side { draft: base.clone(), base, profile: None },
             status_base: status.clone(),
             status,
@@ -368,7 +371,7 @@ fn demo_profile(editor: &mut Editor) {
 /// The account's profile arrived: the user one, or (`guild`) the one in a server.
 pub fn loaded(app: &mut App, guild: Option<Id>, result: &Result<Arc<UserProfile>, String>) {
     let Some(me) = app.store.me.clone() else { return };
-    let Some(editor) = app.profile_editor.as_mut() else { return };
+    let Some(editor) = app.profile_editor.as_mut().filter(|editor| editor.owner == Some(me.id)) else { return };
     match (result, guild) {
         (Err(error), _) => editor.error = Some(error.clone()),
         (Ok(profile), None) => editor.user.load(user_draft(&me, Some(profile)), Some(profile.clone())),
@@ -421,6 +424,9 @@ pub fn close(app: &mut App, ctx: &egui::Context) {
 pub fn page(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let Some(me) = app.store.me.clone() else { return };
+    if app.profile_editor.as_ref().is_some_and(|editor| editor.owner != Some(me.id)) {
+        close(app, &ctx);
+    }
     if app.profile_editor.is_none() {
         let mut editor = Editor::new(app);
         if app.demo {

@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW,
-    HBITMAP, HDC, HGDIOBJ, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
@@ -198,6 +198,8 @@ struct Source {
     first_version: bool,
     /// Since when duplicating has failed without a break.
     refused: Option<Instant>,
+    /// The chosen screen as it was when the stream began.
+    screen: Option<Screen>,
     /// The slower way to read the screen, while Windows refuses to duplicate it.
     gdi: Option<Gdi>,
 }
@@ -210,21 +212,45 @@ const RETRY: Duration = Duration::from_secs(5);
 /// The screen read through GDI. Windows refuses to duplicate a screen in some computers for as
 /// long as they are on (two graphics cards, with the screen on the other one; a remote session;
 /// too many programs duplicating it): this works in all of them, but copies every picture.
+/// A screen by Windows' own handle, and its place on the desktop.
+#[derive(Clone, Copy, Debug)]
+struct Screen {
+    handle: HMONITOR,
+    area: RECT,
+}
+
+impl Screen {
+    fn of(handle: HMONITOR) -> Option<Self> {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool().then_some(Self { handle, area: info.rcMonitor })
+    }
+
+    /// Still plugged in and in the same place. GDI reads a part of the desktop, not a screen:
+    /// after a change, that part can belong to a screen nobody chose to share.
+    fn in_place(&self) -> bool {
+        Self::of(self.handle).is_some_and(|now| now.area == self.area)
+    }
+}
+
 struct Gdi {
     context: HDC,
     bitmap: HBITMAP,
     before: HGDIOBJ,
     pixels: *mut u8,
-    left: i32,
-    top: i32,
+    /// The screen chosen and where it was when the stream began.
+    screen: Screen,
     size: (u32, u32),
     /// When duplicating is tried again.
     retry: Instant,
 }
 
 impl Gdi {
-    fn open(monitor: &Monitor) -> anyhow::Result<Self> {
-        let size = (monitor.width, monitor.height);
+    fn open(screen: Screen) -> anyhow::Result<Self> {
+        let RECT { left, top, right, bottom } = screen.area;
+        let size = ((right - left).max(0) as u32, (bottom - top).max(0) as u32);
+        if !screen.in_place() || size.0 == 0 || size.1 == 0 {
+            bail!("the screen is gone or moved");
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -253,19 +279,28 @@ impl Gdi {
             }
         };
         let before = unsafe { SelectObject(context, bitmap.into()) };
-        Ok(Self { context, bitmap, before, pixels: pixels.cast(), left: monitor.left, top: monitor.top, size, retry: Instant::now() + RETRY })
+        Ok(Self { context, bitmap, before, pixels: pixels.cast(), screen, size, retry: Instant::now() + RETRY })
     }
 
-    /// Copies the screen into the bitmap.
-    fn read(&mut self) -> windows::core::Result<()> {
+    /// Copies the screen into the bitmap; an error means the bitmap must not be shown.
+    fn read(&mut self) -> anyhow::Result<()> {
+        if !self.screen.in_place() {
+            bail!("the screen is gone or moved");
+        }
+        let (left, top) = (self.screen.area.left, self.screen.area.top);
         unsafe {
             let screen = GetDC(None);
-            let copied = BitBlt(self.context, 0, 0, self.size.0 as i32, self.size.1 as i32, Some(screen), self.left, self.top, SRCCOPY);
+            let copied = BitBlt(self.context, 0, 0, self.size.0 as i32, self.size.1 as i32, Some(screen), left, top, SRCCOPY);
             ReleaseDC(None, screen);
             // The pixels are read right after: GDI must be done with them.
             let _ = GdiFlush();
-            copied
+            copied?;
         }
+        // It may have changed during the copy.
+        if !self.screen.in_place() {
+            bail!("the screen is gone or moved");
+        }
+        Ok(())
     }
 
     /// The picture as BGRA rows of `width * 4` bytes.
@@ -290,6 +325,7 @@ impl Source {
     fn open(factory: &IDXGIFactory1, monitor: &Monitor, devices: &mut Vec<Device>) -> anyhow::Result<Self> {
         let (adapter, (_, device, context)) = device_for(factory, monitor.id.0, devices)?;
         let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(monitor.id.1) }.context("output")?.cast()?;
+        let screen = unsafe { output.GetDesc() }.ok().and_then(|desc| Screen::of(desc.Monitor));
         Ok(Self {
             monitor: monitor.clone(),
             adapter,
@@ -308,6 +344,7 @@ impl Source {
             device_lost: false,
             first_version: false,
             refused: None,
+            screen,
             gdi: None,
         })
     }
@@ -374,7 +411,7 @@ impl Source {
             return match gdi.read() {
                 Ok(()) => Ok(true),
                 Err(error) => {
-                    self.note(format!("GDI: {error}"));
+                    self.note(format!("GDI: {error:#}"));
                     Ok(false)
                 }
             };
@@ -397,7 +434,7 @@ impl Source {
                     if let Some(gdi) = self.gdi.as_mut() {
                         gdi.retry = Instant::now() + RETRY;
                     } else if refused.elapsed() > REFUSED {
-                        match Gdi::open(&self.monitor) {
+                        match self.screen.ok_or_else(|| anyhow!("unknown screen")).and_then(Gdi::open) {
                             Ok(gdi) => {
                                 crate::cache::debug_log(&format!("capture {}: Windows won't duplicate it; reading it through GDI", self.monitor.name));
                                 self.gdi = Some(gdi);
@@ -761,7 +798,12 @@ mod tests {
             picture = capturer.frame().unwrap().to_vec();
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
-        let mut gdi = Gdi::open(&monitors[0]).unwrap();
+        let screen = capturer.sources[0].screen.unwrap();
+        // One that is not where it was is never read.
+        let mut moved = screen;
+        moved.area.left += 1;
+        assert!(Gdi::open(moved).is_err());
+        let mut gdi = Gdi::open(screen).unwrap();
         let began = std::time::Instant::now();
         gdi.read().unwrap();
         println!("GDI read in {:?}", began.elapsed());

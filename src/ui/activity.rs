@@ -62,10 +62,10 @@ fn card(ui: &mut Ui, activity: &Activity, now: i64) {
         lines.push(&activity.name);
     }
     let times = activity.timestamps.unwrap_or_default();
-    let track = times.start.zip(times.end).filter(|(start, end)| end > start);
+    let track = track(times.start, times.end);
     let clock = match track {
         Some(_) => None,
-        None => times.start.map(|start| t!("{time} elapsed", time = clock(now - start))),
+        None => times.start.map(|start| t!("{time} elapsed", time = clock(now.saturating_sub(start)))),
     };
     let text_height = LINE * (lines.len() + usize::from(clock.is_some()) + usize::from(track.is_some())) as f32;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), text_height.max(PICTURE)), Sense::hover());
@@ -98,9 +98,16 @@ fn card(ui: &mut Ui, activity: &Activity, now: i64) {
     if let Some(clock) = clock {
         paint_text(ui, pos2(left, y), &clock, FontId::proportional(13.0), theme::MUTED, width);
     }
-    if let Some((start, end)) = track {
-        progress(ui, pos2(left, y), width, (now - start).clamp(0, end - start), end - start);
+    if let Some((start, length)) = track {
+        progress(ui, pos2(left, y), width, now.saturating_sub(start).clamp(0, length), length);
     }
+}
+
+/// When a song or video started and how long it is. Whoever it belongs to chose both numbers, so
+/// they may be anything.
+fn track(start: Option<i64>, end: Option<i64>) -> Option<(i64, i64)> {
+    let start = start?;
+    end?.checked_sub(start).filter(|length| *length > 0).map(|length| (start, length))
 }
 
 /// How far a song or video is, between its two times.
@@ -131,6 +138,15 @@ mod tests {
         assert_eq!(clock(3_723_000), "1:02:03");
         // A computer whose clock is behind.
         assert_eq!(clock(-5_000), "0:00");
+    }
+
+    #[test]
+    fn absurd_times_are_left_out() {
+        assert_eq!(track(Some(1_000), Some(4_000)), Some((1_000, 3_000)));
+        assert_eq!(track(Some(i64::MIN), Some(i64::MAX)), None);
+        assert_eq!(track(Some(5), Some(5)), None);
+        assert_eq!(track(None, Some(5)), None);
+        clock(0i64.saturating_sub(i64::MIN));
     }
 
     #[test]

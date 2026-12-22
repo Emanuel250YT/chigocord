@@ -1794,6 +1794,8 @@ impl App {
         self.last_channels.clear();
         self.drafts.clear();
         self.mentions.clear();
+        // A profile being written belongs to that account, never to the next one.
+        self.profile_editor = None;
         self.mention_popup = None;
         self.replies.clear();
         self.editing = None;
