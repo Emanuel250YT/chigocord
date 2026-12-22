@@ -6,6 +6,8 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 
 - Mention people: type `@` in the message box for a list of the people and roles that match, with
@@ -259,7 +261,8 @@ The first release.
 - Notification-area icon, start with Windows, and memory handed back to Windows when hidden or
   in the background.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.2.2...v0.3.0
