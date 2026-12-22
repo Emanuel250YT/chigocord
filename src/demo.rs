@@ -46,6 +46,7 @@ pub fn call() -> crate::app::Call {
         channel: Id(111),
         state: crate::voice::CallState::Connected,
         speaking: [user(7, "Ana", 1).id].into_iter().collect(),
+        chimed: true,
     }
 }
 
@@ -236,7 +237,7 @@ pub fn fill(store: &mut Store) -> View {
         user_id: Some(user.id),
         status: status.into(),
         activities: activity
-            .map(|(kind, text)| Activity { kind, name: text.into(), state: (kind == 4).then(|| text.into()), details: None })
+            .map(|(kind, text)| Activity { kind, name: text.into(), state: (kind == 4).then(|| text.into()), ..Default::default() })
             .into_iter()
             .collect(),
         ..Default::default()
@@ -251,6 +252,13 @@ pub fn fill(store: &mut Store) -> View {
     for presence in &presences {
         store.presence_update(presence);
     }
+    // Ana's game says more than its name.
+    if let Some(game) = store.presences.get_mut(&ana.id).and_then(|p| p.activities.first_mut()) {
+        game.details = Some("Launching rockets".into());
+        game.state = Some("In a group (2 of 4)".into());
+        game.timestamps = Some(Timestamps { start: Some(chrono::Utc::now().timestamp_millis() - 4_357_000), end: None });
+    }
+    store.own.custom = Some(CustomStatus { text: Some("shipping v1.0".into()), emoji_name: Some("🚀".into()), ..Default::default() });
     let member = |user: &User, roles: Vec<Id>| {
         ListItem::Member(Box::new(ListMember { user: Some(user.clone()), roles, nick: None, presence: None }))
     };
@@ -307,7 +315,7 @@ pub fn group_call(app: &mut crate::app::App) {
     }
     app.store.call_upsert(Call { channel_id: group, ringing: Vec::new(), voice_states: states });
     let speaking = std::iter::once(ana.id).collect();
-    app.call = Some(crate::app::Call { guild: None, channel: group, state: crate::voice::CallState::Connected, speaking });
+    app.call = Some(crate::app::Call { guild: None, channel: group, state: crate::voice::CallState::Connected, speaking, chimed: true });
     app.open_dm(group);
 }
 

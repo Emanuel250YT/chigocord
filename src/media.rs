@@ -11,8 +11,9 @@ use crate::discord::model::{Attachment, CDN, Embed, EmbedMedia, Emoji, MEDIA_IS_
 /// Hosts pictures are fetched from. Everything else is loaded through Discord's media proxy
 /// (`proxy_url`), as the official client does, so a posted link can't learn anyone's IP. The GIF
 /// services are fetched directly because their GIF renditions have no proxied URL; KLIPY's
-/// previews are what Discord's own GIF picker loads.
-const HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net", "media.tenor.com", "i.imgur.com", "i.giphy.com", "static.klipy.com"];
+/// previews are what Discord's own GIF picker loads. `i.scdn.co` has Spotify's album covers, for
+/// what someone listens to; Discord loads them from there too.
+const HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net", "media.tenor.com", "i.imgur.com", "i.giphy.com", "static.klipy.com", "i.scdn.co"];
 const HOST_SUFFIXES: &[&str] = &[".discordapp.net", ".giphy.com"];
 
 /// Hosts of the GIF sites searched in this run, added as their results arrive: the picker loads

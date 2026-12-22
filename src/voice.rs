@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use songbird::driver::{DecodeConfig, DecodeMode};
@@ -310,6 +311,8 @@ impl Link {
     }
 }
 
+const VOICE_BITRATE: i32 = 64_000;
+
 /// Starts the call; it runs until `Control::Leave` or until the sender is dropped.
 fn start(target: Target, controls: Arc<Controls>, events: UnboundedSender<VoiceEvent>) -> UnboundedSender<Control> {
     let (tx, rx) = unbounded_channel();
@@ -326,6 +329,9 @@ async fn run(
     let _ = events.send(VoiceEvent::State(CallState::Connecting));
     let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
     let mut driver = Driver::new(config);
+    // Discord's own rate for voice. songbird's default is twice that, which a slow uplink (more
+    // so one with a stream on it) drops part of.
+    driver.set_bitrate(songbird::driver::Bitrate::Bits(VOICE_BITRATE));
     let mic = MicQueue::new();
     let speaker = Buffer::new(2, audio::RATE);
     let receiver = Arc::new(Receiver::new(target.me, speaker.clone(), controls.clone(), events.clone()));
@@ -349,9 +355,24 @@ async fn run(
     // Nothing is sent until the voice gate opens.
     driver.mute(true);
     connect(&mut driver, &target, &events);
+    // When the devices were last opened, and when lost ones are due to be opened again.
+    let mut opened = Instant::now();
+    let mut reopen: Option<tokio::time::Instant> = None;
 
     loop {
+        let due = async {
+            match reopen {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            () = due => {
+                reopen = None;
+                opened = Instant::now();
+                drop(devices);
+                devices = audio::open(mic.clone(), speaker.clone(), controls.clone(), signal_tx.clone());
+            }
             message = control.recv() => match message {
                 Some(Control::Reconnect(next)) => {
                     target = next;
@@ -391,6 +412,8 @@ async fn run(
                     }
                 }
                 Some(Control::Devices) => {
+                    reopen = None;
+                    opened = Instant::now();
                     drop(devices);
                     devices = audio::open(mic.clone(), speaker.clone(), controls.clone(), signal_tx.clone());
                 }
@@ -404,6 +427,15 @@ async fn run(
                 }
                 Signal::Failed(reason) => {
                     let _ = events.send(VoiceEvent::Notice(reason));
+                }
+                Signal::Lost => {
+                    // Soon when they worked for a while; one that keeps failing is asked for now
+                    // and then.
+                    let wait = if opened.elapsed() > Duration::from_secs(20) { Duration::from_millis(500) } else { Duration::from_secs(10) };
+                    reopen.get_or_insert(tokio::time::Instant::now() + wait);
+                    // The gate that would have closed is gone with the microphone.
+                    driver.mute(true);
+                    receiver.set_me_speaking(false);
                 }
             },
         }

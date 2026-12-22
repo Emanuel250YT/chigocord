@@ -29,7 +29,7 @@ impl Account {
 
     /// As a `User`, for the helpers that draw names and pictures.
     pub fn user(&self) -> User {
-        User { id: self.id, username: self.username.clone(), global_name: self.global_name.clone(), avatar: self.avatar.clone(), bot: false, premium_type: None }
+        User { id: self.id, username: self.username.clone(), global_name: self.global_name.clone(), avatar: self.avatar.clone(), bot: false, ..User::default() }
     }
 }
 

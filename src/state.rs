@@ -11,6 +11,7 @@ use crate::discord::model::*;
 const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
 const MANAGE_MESSAGES: u64 = 1 << 13;
+const MENTION_EVERYONE: u64 = 1 << 17;
 /// Messages kept in memory per channel.
 const KEEP_MESSAGES: usize = 400;
 /// Messages kept for a chat in memory but not on screen: one page.
@@ -126,7 +127,29 @@ impl View {
 #[derive(Clone, Debug, Default)]
 pub struct UserStatus {
     pub status: Status,
+    /// The line under their name.
     pub activity: Option<String>,
+    /// Everything they are doing, for their profile.
+    pub activities: Vec<Activity>,
+}
+
+/// The account's own status, as its settings say: Discord doesn't echo it as a presence.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnStatus {
+    /// `online`, `idle`, `dnd` or `invisible`; empty while unknown.
+    pub status: String,
+    pub custom: Option<CustomStatus>,
+}
+
+impl OwnStatus {
+    /// Online until the settings say otherwise.
+    pub fn status(&self) -> Status {
+        if self.status.is_empty() { Status::Online } else { Status::parse(&self.status) }
+    }
+
+    pub fn custom(&self) -> Option<&CustomStatus> {
+        self.custom.as_ref().filter(|custom| !custom.expired())
+    }
 }
 
 /// A person's roles and nickname in one guild.
@@ -160,6 +183,7 @@ impl MemberList {
 #[derive(Default)]
 pub struct Store {
     pub me: Option<User>,
+    pub own: OwnStatus,
     pub guilds: Vec<Guild>,
     pub dms: Vec<Channel>,
     pub reads: HashMap<Id, ReadMark>,
@@ -283,6 +307,9 @@ impl Store {
         self.muted_channels =
             settings.iter().flat_map(|s| s.channel_overrides.iter()).filter(|o| o.muted).map(|o| o.channel_id).collect();
 
+        if let Some(settings) = &ready.user_settings {
+            self.own = OwnStatus { status: settings.status.clone().unwrap_or_default(), custom: settings.custom_status.clone() };
+        }
         self.people = users.clone();
         self.relationships = ready
             .relationships
@@ -636,8 +663,31 @@ impl Store {
                 self.presences.remove(&id);
             }
             status => {
-                self.presences.insert(id, UserStatus { status, activity: presence.activity_line() });
+                self.presences.insert(id, UserStatus { status, activity: presence.activity_line(), activities: presence.activities.clone() });
             }
+        }
+    }
+
+    /// Someone's status and activities; the account's own come from its settings.
+    pub fn presence(&self, user: Id) -> UserStatus {
+        let mut presence = self.presences.get(&user).cloned().unwrap_or_default();
+        if Some(user) == self.me_id() {
+            presence.status = self.own.status();
+            presence.activities.retain(|a| a.kind != 4);
+            if let Some(custom) = self.own.custom() {
+                presence.activities.insert(0, custom.activity());
+            }
+            presence.activity = presence.activities.iter().find_map(Activity::line);
+        }
+        presence
+    }
+
+    pub fn user_settings(&mut self, update: UserSettingsUpdate) {
+        if let Some(status) = update.status {
+            self.own.status = status;
+        }
+        if let Some(custom) = update.custom_status {
+            self.own.custom = custom;
         }
     }
 
@@ -732,13 +782,25 @@ impl Store {
         self.members.get(&guild).and_then(|m| m.get(&user))
     }
 
+    /// The members of a guild known so far.
+    pub fn known_members(&self, guild: Id) -> Vec<Id> {
+        self.members.get(&guild).map(|members| members.keys().copied().collect()).unwrap_or_default()
+    }
+
     /// The members op 8 answered.
     pub fn members_chunk(&mut self, chunk: MembersChunk) {
         let known = self.members.entry(chunk.guild_id).or_default();
         for member in chunk.members {
             if let Some(id) = member.id() {
                 known.insert(id, MemberInfo { roles: member.roles, nick: member.nick });
+                // A member found by name may not have been seen anywhere else yet.
+                if let Some(user) = member.user {
+                    self.people.entry(id).or_insert(user);
+                }
             }
+        }
+        for presence in &chunk.presences {
+            self.presence_update(presence);
         }
     }
 
@@ -892,6 +954,12 @@ impl Store {
 
     /// Whether the account may delete other people's messages in a channel. Direct messages and
     /// groups never allow it; a server whose roles for the account are unknown counts as no.
+    pub fn can_ping_everyone(&self, channel: Id) -> bool {
+        let Some(me) = self.me_id() else { return false };
+        let Some(guild) = self.channel_guild.get(&channel).and_then(|g| self.guild(*g)) else { return false };
+        guild.channel(channel).is_some_and(|c| permissions(guild, c, me).is_some_and(|p| p & MENTION_EVERYONE != 0))
+    }
+
     pub fn can_manage_messages(&self, channel: Id) -> bool {
         let Some(me) = self.me_id() else { return false };
         let Some(guild) = self.channel_guild.get(&channel).and_then(|g| self.guild(*g)) else { return false };
@@ -1271,6 +1339,50 @@ mod tests {
         assert_eq!(rows.len(), 301);
         assert!(rows[0].is_none());
         assert_eq!(row_name(&store, 200), "ana");
+    }
+
+    #[test]
+    fn an_odd_activity_does_not_lose_the_presence() {
+        let mut store = Store::default();
+        let event: Presence = serde_json::from_str(
+            r#"{"user":{"id":"5"},"status":"online","activities":[
+                {"type":0,"name":"Factorio","details":"Rockets","application_id":"7","timestamps":{"start":1000},"assets":{"large_image":"9"}},
+                {"type":2,"name":"Spotify","timestamps":"soon","assets":[1]}]}"#,
+        )
+        .unwrap();
+        store.presence_update(&event);
+        let activities = &store.presences[&Id(5)].activities;
+        assert_eq!(activities[0].timestamps.unwrap().start, Some(1000));
+        assert_eq!(activities[0].picture("9").unwrap(), "https://cdn.discordapp.com/app-assets/7/9.png?size=160");
+        assert!(activities[1].timestamps.is_none() && activities[1].assets.is_none());
+    }
+
+    #[test]
+    fn the_accounts_own_status_comes_from_its_settings() {
+        let mut store = Store { me: Some(User { id: Id(1), ..Default::default() }), ..Default::default() };
+        assert_eq!(store.presence(Id(1)).status, Status::Online);
+        let update = |json: &str| serde_json::from_str::<UserSettingsUpdate>(json).unwrap();
+        store.user_settings(update(r#"{"status":"dnd","custom_status":{"text":"busy","emoji_name":"🔥","expires_at":null}}"#));
+        let presence = store.presence(Id(1));
+        assert_eq!((presence.status, presence.activity.as_deref()), (Status::DoNotDisturb, Some("🔥 busy")));
+        // A change of something else leaves it; null takes it off.
+        store.user_settings(update(r#"{"theme":"dark"}"#));
+        assert!(store.presence(Id(1)).activity.is_some());
+        store.user_settings(update(r#"{"custom_status":null}"#));
+        assert_eq!(store.presence(Id(1)).activity, None);
+        // One whose time passed no longer shows.
+        store.user_settings(update(r#"{"custom_status":{"text":"lunch","expires_at":"2020-01-01T00:00:00.000Z"}}"#));
+        assert_eq!(store.presence(Id(1)).activity, None);
+    }
+
+    #[test]
+    fn members_found_by_name_can_be_mentioned() {
+        let mut store = Store::default();
+        let chunk = r#"{"guild_id":"1","members":[{"user":{"id":"5","username":"ana"},"roles":[],"nick":"Anita"}],"presences":[{"user":{"id":"5"},"status":"idle"}]}"#;
+        store.members_chunk(serde_json::from_str(chunk).unwrap());
+        assert_eq!(store.known_members(Id(1)), [Id(5)]);
+        assert_eq!(store.person(Id(5)).unwrap().username, "ana");
+        assert_eq!(store.status(Id(5)), Status::Idle);
     }
 
     #[test]

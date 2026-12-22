@@ -13,11 +13,25 @@ pub fn popup_id() -> egui::Id {
     egui::Id::unique("account-switcher")
 }
 
+/// The statuses the account can choose, as Discord names them in its settings.
+pub const STATUSES: [&str; 4] = ["online", "idle", "dnd", "invisible"];
+
+pub fn status_name(status: &str) -> &'static str {
+    match status {
+        "idle" => t!("Idle"),
+        "dnd" => t!("Do Not Disturb"),
+        "invisible" | "offline" => t!("Invisible"),
+        _ => t!("Online"),
+    }
+}
+
 /// What the switcher asked for.
 enum Pick {
     Switch(Id),
     Add,
     Manage,
+    Status(&'static str),
+    EditProfile,
 }
 
 pub fn show(app: &mut App, response: &egui::Response) {
@@ -38,6 +52,16 @@ pub fn show(app: &mut App, response: &egui::Response) {
         menus::look(ui);
         ui.set_min_width(280.0);
         ui.add_space(theme::space::XS);
+        let current = if app.store.own.status.is_empty() { "online" } else { app.store.own.status.as_str() };
+        for status in STATUSES {
+            if status_row(ui, status, status == current).clicked() {
+                pick = Some(Pick::Status(status));
+            }
+        }
+        if ui.button(t!("Edit Profile and Custom Status")).clicked() {
+            pick = Some(Pick::EditProfile);
+        }
+        ui.separator();
         ui.horizontal(|ui| {
             ui.add_space(theme::space::S);
             ui.label(RichText::new(t!("SWITCH ACCOUNTS")).font(theme::bold(12.0)).color(theme::MUTED));
@@ -62,12 +86,36 @@ pub fn show(app: &mut App, response: &egui::Response) {
     match pick {
         Some(Pick::Switch(id)) => app.switch_account(id),
         Some(Pick::Add) => app.add_account(),
+        Some(Pick::Status(status)) => {
+            let own = crate::state::OwnStatus { status: status.into(), ..app.store.own.clone() };
+            app.set_status(own);
+        }
+        Some(Pick::EditProfile) => {
+            app.settings_open = true;
+            app.settings_page = crate::ui::settings::Page::Profiles;
+        }
         Some(Pick::Manage) => {
             app.settings_open = true;
             app.settings_page = crate::ui::settings::Page::Account;
         }
         None => {}
     }
+}
+
+/// A status: its mark, its name, and a check on the one in use.
+fn status_row(ui: &mut Ui, status: &str, current: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let background = if response.hovered() { theme::MENU_HOVER } else { theme::MENU };
+    if response.hovered() {
+        ui.painter().rect_filled(rect, theme::radius::SMALL, background);
+    }
+    let mark = pos2(rect.left() + theme::space::S + 14.0, rect.center().y);
+    crate::ui::members::status_mark(ui, mark, 5.0, crate::discord::model::Status::parse(status), background);
+    paint_text(ui, pos2(mark.x + 14.0 + theme::space::M, rect.center().y), status_name(status), egui::FontId::proportional(14.0), theme::BRIGHT, rect.width() - 90.0);
+    if current {
+        ui.painter().text(pos2(rect.right() - 18.0, rect.center().y), Align2::CENTER_CENTER, theme::glyph::CHECK, theme::icon(12.0), theme::BRIGHT);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// An account: picture, names, and a check on the one in use.

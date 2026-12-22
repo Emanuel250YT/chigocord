@@ -7,6 +7,7 @@ use std::time::Duration;
 use egui::{Align2, Color32, Margin, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 
 use crate::app::App;
+use crate::chimes::Chime;
 use crate::audio::{self, Device, DeviceList, FLOOR_DB};
 use crate::settings::autostart;
 use crate::stream::encoder::{self, Choice};
@@ -852,6 +853,25 @@ fn notifications(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Set
     if response.drag_stopped() && playing {
         app.ring_test = Some(ring_test(settings));
     }
+    ui.add_space(20.0);
+    row(
+        ui,
+        t!("Join and leave sounds"),
+        t!("Plays Discord's sounds when someone comes into or leaves your call, and when you hang up."),
+        &mut settings.join_sounds,
+        true,
+    );
+    let response = volume_slider(ui, t!("Join and Leave Volume"), &mut settings.join_volume, settings.join_sounds);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (label, chime) in [(t!("Hear Joining"), Chime::Joined), (t!("Hear Leaving"), Chime::Left)] {
+            let clicked = ui.add_enabled(settings.join_sounds && !app.demo, egui::Button::new(label).min_size(vec2(96.0, 32.0))).clicked();
+            if clicked || (chime == Chime::Joined && response.drag_stopped() && !app.demo) {
+                crate::chimes::fetch();
+                crate::chimes::play(chime, settings.output_device.clone(), settings.join_volume);
+            }
+        }
+    });
 }
 
 /// Settings > Overlay: turning it on, its key and corner, and what it shows.

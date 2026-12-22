@@ -56,6 +56,10 @@ pub struct Settings {
     pub call_window: bool,
     /// How loud the ringtone plays (0..1).
     pub call_volume: f32,
+    /// A sound when someone comes into or leaves the account's call, and when it hangs up.
+    pub join_sounds: bool,
+    /// How loud those play (0..1).
+    pub join_volume: f32,
     /// Soundboard sounds others play in a call are heard.
     pub soundboard_sounds: bool,
     /// How loud soundboard sounds play (0..1).
@@ -121,6 +125,8 @@ impl Default for Settings {
             call_sound: true,
             call_window: true,
             call_volume: 0.6,
+            join_sounds: true,
+            join_volume: 0.7,
             soundboard_sounds: true,
             soundboard_volume: 0.8,
             voice_reactions: true,

@@ -8,7 +8,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
-use crate::discord::model::{Channel, Emoji, Id, Invite, Message, User, UserProfile};
+use crate::discord::model::{Channel, Collectible, CustomStatus, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, fetch_build_number};
 use crate::discord::remote_auth::{self, QrEvent};
 use crate::discord::rest::{CaptchaAnswer, MfaMethod, ReplyTo, Rest, RestError};
@@ -57,6 +57,11 @@ pub enum Command {
     WatchMembers { guild: Id, channel: Id, ranges: Vec<[u32; 2]> },
     /// Roles and nicknames of these people in a guild.
     RequestMembers { guild: Id, users: Vec<Id> },
+    /// The members of a guild whose name starts like this, to mention them.
+    SearchMembers { guild: Id, query: String },
+    /// The account's status (`online`, `idle`, `dnd`, `invisible`) and custom status, kept by
+    /// Discord for its other clients too.
+    SetStatus { status: String, custom: Option<CustomStatus> },
     /// Opens the direct message with someone; the channel comes back as `Event::DmOpened`.
     OpenDm(Id),
     /// Sends a friend request to a username.
@@ -72,6 +77,9 @@ pub enum Command {
     React { channel: Id, message: Id, emoji: Emoji, add: bool },
     /// Someone's full profile; it comes back as `Event::Profile`.
     FetchProfile { user: Id, guild: Option<Id> },
+    /// The decorations, nameplates and effects the account owns; they come back as
+    /// `Event::Collectibles`.
+    FetchCollectibles,
     /// Mutes or unmutes a server, a channel, or (`guild: None`) a direct message.
     SetMuted { guild: Option<Id>, channel: Option<Id>, muted: bool },
     /// What an invite leads to; it comes back as `Event::Invite`.
@@ -143,7 +151,9 @@ pub enum Event {
     Stream(StreamEvent),
     Watch(stream::watch::WatchEvent),
     DmOpened(Box<Channel>),
-    Profile { user: Id, result: Result<Box<UserProfile>, String> },
+    Profile { user: Id, guild: Option<Id>, result: Result<Arc<UserProfile>, String> },
+    /// The decorations, nameplates and effects the account owns.
+    Collectibles(Result<Vec<Collectible>, String>),
     Invite { code: String, result: Result<Box<Invite>, String> },
     /// The server just joined, to open once it arrives.
     Joined(Id),
@@ -152,12 +162,16 @@ pub enum Event {
 /// Changes to the account's profile, by the route that takes them.
 #[derive(Debug, Default)]
 pub struct ProfileChanges {
-    /// `PATCH /users/@me`: `global_name`, `avatar`.
+    /// `PATCH /users/@me`: `global_name`, `avatar`, the name's style, the decoration and nameplate.
     pub account: serde_json::Map<String, serde_json::Value>,
-    /// `PATCH /users/@me/profile`: `pronouns`, `bio`, `banner`.
+    /// `PATCH /users/@me/profile`: `pronouns`, `bio`, `banner`, the colors and the effect.
     pub profile: serde_json::Map<String, serde_json::Value>,
-    /// A server nickname; `None` takes it away.
-    pub nickname: Option<(Id, Option<String>)>,
+    /// The server the last two are for.
+    pub guild: Option<Id>,
+    /// `PATCH /guilds/{id}/members/@me`: `nick`, `avatar` and what is worn there.
+    pub member: serde_json::Map<String, serde_json::Value>,
+    /// `PATCH /guilds/{id}/profile/@me`: as `profile`, there.
+    pub member_profile: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The steps of a password login the UI shows.
@@ -554,8 +568,13 @@ async fn run(
                         if !changes.profile.is_empty() {
                             rest.update_profile(&serde_json::Value::Object(changes.profile)).await?;
                         }
-                        if let Some((guild, nick)) = changes.nickname {
-                            rest.set_nickname(guild, nick.as_deref()).await?;
+                        if let Some(guild) = changes.guild {
+                            if !changes.member.is_empty() {
+                                rest.update_member(guild, &serde_json::Value::Object(changes.member)).await?;
+                            }
+                            if !changes.member_profile.is_empty() {
+                                rest.update_member_profile(guild, &serde_json::Value::Object(changes.member_profile)).await?;
+                            }
                         }
                         Ok::<_, RestError>(user)
                     }
@@ -578,6 +597,23 @@ async fn run(
                 if let Some(connection) = connection.as_ref() {
                     let _ = connection.commands.send(GatewayCommand::RequestMembers { guild, users });
                 }
+            }
+            Command::SearchMembers { guild, query } => {
+                if let Some(connection) = connection.as_ref() {
+                    let _ = connection.commands.send(GatewayCommand::SearchMembers { guild, query });
+                }
+            }
+            Command::SetStatus { status, custom } => {
+                if let Some(connection) = connection.as_ref() {
+                    let _ = connection.commands.send(GatewayCommand::Presence { status: status.clone(), custom: custom.clone() });
+                }
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let changes = serde_json::json!({ "status": status, "custom_status": custom.map(|c| c.json()) });
+                    if let Err(error) = rest.update_settings(&changes).await {
+                        sink.send(Event::Notice(t!("Could not change your status: {error}", error = error)));
+                    }
+                });
             }
             Command::LoadMessages { channel, before } => {
                 let rest = rest.clone();
@@ -708,8 +744,14 @@ async fn run(
             Command::FetchProfile { user, guild } => {
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
-                    let result = rest.profile(user, guild).await.map(Box::new).map_err(|e| e.to_string());
-                    sink.send(Event::Profile { user, result });
+                    let result = rest.profile(user, guild).await.map(Arc::new).map_err(|e| e.to_string());
+                    sink.send(Event::Profile { user, guild, result });
+                });
+            }
+            Command::FetchCollectibles => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    sink.send(Event::Collectibles(rest.collectibles().await.map_err(|error| error.to_string())));
                 });
             }
             Command::SetMuted { guild, channel, muted } => {

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cache::{self, Snapshot};
+use crate::chimes::Chime;
 use crate::discord::gateway::GatewayEvent;
 use crate::discord::model::{Id, Message, MessageDelete, MessageUpdate};
 use crate::discord::rest::ReplyTo;
@@ -63,6 +64,18 @@ pub struct Call {
     pub state: CallState,
     /// Who is talking in it right now.
     pub speaking: HashSet<Id>,
+    /// The sound of coming in played.
+    pub chimed: bool,
+}
+
+/// The sound for someone going from one voice channel to another, for an account in `call`.
+fn call_chime(before: Option<Id>, now: Option<Id>, call: Id) -> Option<Chime> {
+    match (before == Some(call), now == Some(call)) {
+        (false, true) => Some(Chime::Joined),
+        (true, false) => Some(Chime::Left),
+        // Also a mute or a camera: the same channel before and after.
+        _ => None,
+    }
 }
 
 /// An emoji reaction floating over someone in the call.
@@ -193,6 +206,10 @@ pub struct App {
     pub last_channels: HashMap<Id, Id>,
     pub collapsed: HashSet<Id>,
     pub drafts: HashMap<Id, String>,
+    /// The people and roles mentioned in each draft, which shows only their names.
+    pub mentions: HashMap<Id, Vec<crate::ui::mentions::Mentioned>>,
+    /// The list open for the `@` being typed.
+    pub mention_popup: Option<crate::ui::mentions::Popup>,
     /// The message each channel's message box answers ("Replying to …").
     pub replies: HashMap<Id, crate::ui::compose::Reply>,
     /// The message being edited in place.
@@ -306,7 +323,7 @@ pub struct App {
     /// Checks GitHub for new versions; `None` in the demo and development builds.
     pub updater: Option<std::sync::Arc<crate::update::Updater>>,
     /// Profiles asked for (banner, about me, mutual servers); `None` while loading or failed.
-    pub profiles: HashMap<Id, Option<Box<crate::discord::model::UserProfile>>>,
+    pub profiles: HashMap<Id, Option<Arc<crate::discord::model::UserProfile>>>,
     /// The full profile open over the window.
     pub full_profile: Option<crate::ui::profile::FullProfile>,
     /// Joining a server by invite, while its dialog is open.
@@ -432,6 +449,8 @@ impl App {
             last_channels: HashMap::new(),
             collapsed: HashSet::new(),
             drafts: HashMap::new(),
+            mentions: HashMap::new(),
+            mention_popup: None,
             replies: HashMap::new(),
             editing: None,
             delete_ask: None,
@@ -545,6 +564,9 @@ impl App {
                     me.username = user.username.clone();
                     me.global_name = user.global_name.clone();
                     me.avatar = user.avatar.clone();
+                    me.avatar_decoration_data = user.avatar_decoration_data.clone();
+                    me.display_name_styles = user.display_name_styles.clone();
+                    me.collectibles = user.collectibles.clone();
                     let me = me.clone();
                     if crate::accounts::remember(&mut self.accounts, crate::accounts::Account::from_user(&me)) {
                         crate::accounts::save(&self.accounts);
@@ -643,11 +665,19 @@ impl App {
                     self.start_call(id);
                 }
             }
-            Event::Profile { user, result } => {
+            Event::Collectibles(result) => crate::ui::profile_edit::owned(self, result),
+            Event::Profile { user, guild, result } => {
                 if let Err(error) = &result {
                     crate::cache::debug_log(&format!("profile {user}: {error}"));
                 }
-                self.profiles.insert(user, result.ok());
+                let mine = self.store.me_id() == Some(user);
+                if mine {
+                    crate::ui::profile_edit::loaded(self, guild, &result);
+                }
+                // The one asked for by the editor of server profiles is not for the cards.
+                if !(mine && guild.is_some() && self.profile_editor.is_some()) {
+                    self.profiles.insert(user, result.ok());
+                }
             }
             Event::Invite { code, result } => {
                 if let Some(join) = self.join.as_mut()
@@ -836,11 +866,17 @@ impl App {
     fn voice(&mut self, event: VoiceEvent) {
         match event {
             VoiceEvent::Joining { guild, channel } => {
-                let speaking = self.call.take().filter(|c| c.channel == channel).map(|c| c.speaking).unwrap_or_default();
-                self.call = Some(Call { guild, channel, state: CallState::Connecting, speaking });
+                crate::chimes::fetch();
+                let before = self.call.take().filter(|c| c.channel == channel);
+                // Connecting again to the same call is not coming in again.
+                let chimed = before.as_ref().is_some_and(|c| c.chimed);
+                let speaking = before.map(|c| c.speaking).unwrap_or_default();
+                self.call = Some(Call { guild, channel, state: CallState::Connecting, speaking, chimed });
             }
             VoiceEvent::Left(reason) => {
-                self.call = None;
+                if self.call.take().is_some_and(|call| call.chimed) {
+                    self.chime(Chime::Disconnected);
+                }
                 if let Some(reason) = reason {
                     self.notify(reason);
                 }
@@ -849,8 +885,14 @@ impl App {
                 if let CallState::Failed(reason) = &state {
                     self.notify(reason.clone());
                 }
+                let mut came_in = false;
                 if let Some(call) = &mut self.call {
+                    came_in = state == CallState::Connected && !call.chimed;
+                    call.chimed |= came_in;
                     call.state = state;
+                }
+                if came_in {
+                    self.chime(Chime::Joined);
                 }
             }
             VoiceEvent::Speaking(speaking) => {
@@ -859,6 +901,21 @@ impl App {
                 }
             }
             VoiceEvent::Notice(text) => self.notify(text),
+        }
+    }
+
+    /// Plays a call's sound, unless the settings or being deafened say otherwise.
+    fn chime(&self, chime: Chime) {
+        if self.settings.join_sounds && !self.deafened && !self.demo {
+            crate::chimes::play(chime, self.settings.output_device.clone(), self.settings.join_volume);
+        }
+    }
+
+    /// Sets the account's status and custom status, here and in its other clients.
+    pub fn set_status(&mut self, own: crate::state::OwnStatus) {
+        self.store.own = own.clone();
+        if !self.demo {
+            self.send(Command::SetStatus { status: if own.status.is_empty() { "online".into() } else { own.status }, custom: own.custom });
         }
     }
 
@@ -1047,7 +1104,16 @@ impl App {
             GatewayEvent::GuildEmojis(update) => self.store.guild_emojis(*update),
             GatewayEvent::GuildStickers(update) => self.store.guild_stickers(*update),
             GatewayEvent::MemberUpdate(event) => self.store.member_update(event),
-            GatewayEvent::VoiceStateUpdate(state) => self.store.voice_state_update(*state),
+            GatewayEvent::VoiceStateUpdate(state) => {
+                let before = self.store.voice.get(&(state.guild_id, state.user_id)).and_then(|s| s.channel_id);
+                if let Some(call) = self.call.as_ref().filter(|c| c.state == CallState::Connected && self.store.me_id() != Some(state.user_id))
+                    && let Some(chime) = call_chime(before, state.channel_id, call.channel)
+                {
+                    self.chime(chime);
+                }
+                self.store.voice_state_update(*state);
+            }
+            GatewayEvent::UserSettings(update) => self.store.user_settings(*update),
             // Taken by the session for the voice connection.
             GatewayEvent::VoiceServerUpdate(_) => {}
             GatewayEvent::CallUpsert(call) => self.store.call_upsert(*call),
@@ -1412,7 +1478,8 @@ impl App {
     // ---- Composer -----------------------------------------------------------------------------
 
     pub fn send_message(&mut self, channel: Id, content: String) {
-        let content = content.trim().to_owned();
+        let mentions = self.mentions.remove(&channel).unwrap_or_default();
+        let content = crate::ui::mentions::wire(content.trim(), &mentions);
         let files = self.attachments.remove(&channel).unwrap_or_default();
         self.last_paste.remove(&channel);
         if content.is_empty() && files.is_empty() {
@@ -1726,6 +1793,8 @@ impl App {
         self.view = View::default();
         self.last_channels.clear();
         self.drafts.clear();
+        self.mentions.clear();
+        self.mention_popup = None;
         self.replies.clear();
         self.editing = None;
         self.delete_ask = None;
@@ -1897,4 +1966,23 @@ fn refresh_texture(ctx: &egui::Context, preview: &stream::Preview, slot: &mut Op
         }
     }
     slot.as_ref().map(|(_, texture)| texture.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::call_chime;
+    use crate::chimes::Chime;
+    use crate::discord::model::Id;
+
+    #[test]
+    fn a_call_sounds_only_for_who_comes_and_goes() {
+        let (call, other) = (Id(1), Id(2));
+        assert_eq!(call_chime(None, Some(call), call), Some(Chime::Joined));
+        assert_eq!(call_chime(Some(other), Some(call), call), Some(Chime::Joined));
+        assert_eq!(call_chime(Some(call), None, call), Some(Chime::Left));
+        assert_eq!(call_chime(Some(call), Some(other), call), Some(Chime::Left));
+        // A mute, or someone in another channel.
+        assert_eq!(call_chime(Some(call), Some(call), call), None);
+        assert_eq!(call_chime(None, Some(other), call), None);
+    }
 }

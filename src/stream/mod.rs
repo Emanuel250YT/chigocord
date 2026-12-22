@@ -620,10 +620,12 @@ fn produce(
 ) {
     let fps = request.quality.fps();
     let bitrate = request.quality.bitrate();
+    // Encoders that stopped working in this stream.
+    let mut failed: Vec<String> = Vec::new();
     let setup = || -> anyhow::Result<(Capturer, Encoder)> {
         let capturer = Capturer::new(&request.monitors, request.quality.size())?;
         let (width, height) = capturer.size();
-        let encoder = Encoder::new(request.encoder, encoder::Settings { width, height, fps, bitrate })?;
+        let encoder = Encoder::new(request.encoder, encoder::Settings { width, height, fps, bitrate }, &[])?;
         Ok((capturer, encoder))
     };
     let (mut capturer, mut encoder) = match setup() {
@@ -657,9 +659,7 @@ fn produce(
     }
 
     let mut sets = ParameterSets::default();
-    if let Some(header) = encoder.sequence_header() {
-        sets.learn(&header);
-    }
+    sets.learn(&encoder.sequence_header());
     let base: u32 = rand::random();
     let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
     let begin = Instant::now();
@@ -746,7 +746,22 @@ fn produce(
         let force = keyframe.swap(false, Ordering::Relaxed);
         let units = match encoder.encode(picture, force, (elapsed.as_nanos() / 100) as i64) {
             Ok(units) => units,
-            Err(error) => return fail(error),
+            Err(error) => {
+                // The stream goes on with the next encoder, from a new keyframe.
+                crate::cache::debug_log(&format!("stream: encoder {} failed: {error:#}; trying another", encoder.name));
+                failed.push(encoder.name.clone());
+                let settings = encoder::Settings { width, height, fps, bitrate: encoder.bitrate() };
+                drop(encoder);
+                encoder = match Encoder::new(request.encoder, settings, &failed) {
+                    Ok(encoder) => encoder,
+                    Err(error) => return fail(error),
+                };
+                sets = ParameterSets::default();
+                sets.learn(&encoder.sequence_header());
+                adaptive = true;
+                keyframe.store(true, Ordering::Relaxed);
+                continue;
+            }
         };
         for unit in units {
             // 100-nanosecond units to the 90 kHz RTP clock.
@@ -952,11 +967,9 @@ mod tests {
             }
         }
         nv12[(width * height) as usize..].fill(128);
-        let mut encoder = encoder::Encoder::new(Choice::Automatic, encoder::Settings { width, height, fps: 30, bitrate: 4_000_000 }).unwrap();
+        let mut encoder = encoder::Encoder::new(Choice::Automatic, encoder::Settings { width, height, fps: 30, bitrate: 4_000_000 }, &[]).unwrap();
         let mut sets = ParameterSets::default();
-        if let Some(header) = encoder.sequence_header() {
-            sets.learn(&header);
-        }
+        sets.learn(&encoder.sequence_header());
         let key = [7u8; 32];
         let mut packetizer = rtp::Packetizer::new(1, rtp::Cipher::new(rtp::Cipher::MODES[1], &key).unwrap());
         let cipher = rtp::Cipher::new(rtp::Cipher::MODES[1], &key).unwrap();

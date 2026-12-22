@@ -8,7 +8,7 @@ use reqwest::{Method, RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::discord::model::{Channel, Emoji, Id, Invite, Message, User, UserProfile};
+use crate::discord::model::{Channel, Collectible, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, user_agent};
 use crate::uploads::{OutgoingFile, Progress, Source};
 
@@ -527,10 +527,28 @@ impl Rest {
         self.send(|| self.request(Method::PATCH, "/users/@me/profile").json(changes)).await.map(|_| ())
     }
 
-    /// The account's nickname in a server; `None` takes it away.
-    pub async fn set_nickname(&self, guild: Id, nick: Option<&str>) -> Result<(), RestError> {
+    /// Changes the account's synced settings: `status`, `custom_status`.
+    pub async fn update_settings(&self, changes: &serde_json::Value) -> Result<(), RestError> {
+        self.send(|| self.request(Method::PATCH, "/users/@me/settings").json(changes)).await.map(|_| ())
+    }
+
+    /// How the account looks in a server: `nick`, `avatar`, the decoration, the name's style.
+    pub async fn update_member(&self, guild: Id, changes: &serde_json::Value) -> Result<(), RestError> {
         let path = format!("/guilds/{guild}/members/@me");
-        self.send(|| self.request(Method::PATCH, &path).json(&json!({ "nick": nick }))).await.map(|_| ())
+        self.send(|| self.request(Method::PATCH, &path).json(changes)).await.map(|_| ())
+    }
+
+    /// The account's profile in a server: `pronouns`, `bio`, `banner`, the colors, the effect.
+    pub async fn update_member_profile(&self, guild: Id, changes: &serde_json::Value) -> Result<(), RestError> {
+        let path = format!("/guilds/{guild}/profile/@me");
+        self.send(|| self.request(Method::PATCH, &path).json(changes)).await.map(|_| ())
+    }
+
+    /// The decorations, nameplates and profile effects the account owns.
+    pub async fn collectibles(&self) -> Result<Vec<Collectible>, RestError> {
+        let response = self.send(|| self.request(Method::GET, "/users/@me/collectibles-purchases")).await?;
+        let products: serde_json::Value = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(crate::discord::model::collectibles(&products))
     }
 
     /// Logs in with an email or phone number and a password, as discord.com's login form does.

@@ -160,18 +160,18 @@ fn group_list(app: &mut App, ui: &mut Ui, channel: Id) {
         people.push(me);
     }
     let me = app.store.me_id();
-    let status_of = |user: &User| -> Option<&UserStatus> { app.store.presences.get(&user.id) };
+    // The account's own comes from its settings; Discord doesn't echo it.
+    let own = me.map(|me| app.store.presence(me)).unwrap_or_default();
+    let status_of = |user: &User| -> Option<&UserStatus> { if Some(user.id) == me { Some(&own) } else { app.store.presences.get(&user.id) } };
     let mut people: Vec<Person> = people
         .into_iter()
         .map(|user| {
             let status = status_of(user);
-            // The account itself is online while connected; Discord doesn't echo its own presence.
-            let own = Some(user.id) == me;
             Person {
                 user,
                 name: user.display_name().to_owned(),
                 color: theme::TEXT,
-                status: if own { Status::Online } else { status.map(|s| s.status).unwrap_or_default() },
+                status: status.map(|s| s.status).unwrap_or_default(),
                 activity: status.and_then(|s| s.activity.as_deref()),
             }
         })

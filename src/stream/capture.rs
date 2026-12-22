@@ -21,7 +21,10 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW,
+    HBITMAP, HDC, HGDIOBJ, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
 use windows::core::Interface;
@@ -193,6 +196,94 @@ struct Source {
     device_lost: bool,
     /// `DuplicateOutput1` failed once and that was logged.
     first_version: bool,
+    /// Since when duplicating has failed without a break.
+    refused: Option<Instant>,
+    /// The slower way to read the screen, while Windows refuses to duplicate it.
+    gdi: Option<Gdi>,
+}
+
+/// How long duplicating may fail (a permission prompt, a mode change) before the screen is read
+/// through GDI, and how often duplicating is tried again from then on.
+const REFUSED: Duration = Duration::from_millis(1_500);
+const RETRY: Duration = Duration::from_secs(5);
+
+/// The screen read through GDI. Windows refuses to duplicate a screen in some computers for as
+/// long as they are on (two graphics cards, with the screen on the other one; a remote session;
+/// too many programs duplicating it): this works in all of them, but copies every picture.
+struct Gdi {
+    context: HDC,
+    bitmap: HBITMAP,
+    before: HGDIOBJ,
+    pixels: *mut u8,
+    left: i32,
+    top: i32,
+    size: (u32, u32),
+    /// When duplicating is tried again.
+    retry: Instant,
+}
+
+impl Gdi {
+    fn open(monitor: &Monitor) -> anyhow::Result<Self> {
+        let size = (monitor.width, monitor.height);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.0 as i32,
+                // Negative: the first row is the top one.
+                biHeight: -(size.1 as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let context = unsafe { CreateCompatibleDC(None) };
+        if context.is_invalid() {
+            bail!("no GDI context");
+        }
+        let mut pixels = std::ptr::null_mut();
+        let bitmap = match unsafe { CreateDIBSection(Some(context), &info, DIB_RGB_COLORS, &mut pixels, None, 0) } {
+            Ok(bitmap) if !pixels.is_null() => bitmap,
+            other => {
+                unsafe {
+                    let _ = DeleteDC(context);
+                }
+                bail!("no GDI bitmap: {:?}", other.err());
+            }
+        };
+        let before = unsafe { SelectObject(context, bitmap.into()) };
+        Ok(Self { context, bitmap, before, pixels: pixels.cast(), left: monitor.left, top: monitor.top, size, retry: Instant::now() + RETRY })
+    }
+
+    /// Copies the screen into the bitmap.
+    fn read(&mut self) -> windows::core::Result<()> {
+        unsafe {
+            let screen = GetDC(None);
+            let copied = BitBlt(self.context, 0, 0, self.size.0 as i32, self.size.1 as i32, Some(screen), self.left, self.top, SRCCOPY);
+            ReleaseDC(None, screen);
+            // The pixels are read right after: GDI must be done with them.
+            let _ = GdiFlush();
+            copied
+        }
+    }
+
+    /// The picture as BGRA rows of `width * 4` bytes.
+    fn picture(&self) -> &[u8] {
+        // SAFETY: the bitmap is a 32-bit DIB section of this size, alive as long as `self`, and
+        // GDI only writes to it in `read`, which takes `&mut self`.
+        unsafe { std::slice::from_raw_parts(self.pixels, self.size.0 as usize * self.size.1 as usize * 4) }
+    }
+}
+
+impl Drop for Gdi {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.context, self.before);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.context);
+        }
+    }
 }
 
 impl Source {
@@ -216,6 +307,8 @@ impl Source {
             quiet_logged: false,
             device_lost: false,
             first_version: false,
+            refused: None,
+            gdi: None,
         })
     }
 
@@ -277,6 +370,15 @@ impl Source {
                 }
             }
         }
+        if let Some(gdi) = self.gdi.as_mut().filter(|gdi| Instant::now() < gdi.retry) {
+            return match gdi.read() {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    self.note(format!("GDI: {error}"));
+                    Ok(false)
+                }
+            };
+        }
         if self.duplication.is_none() {
             // Fails while a secure desktop (UAC, lock screen) is shown or during a mode change;
             // tried again next frame.
@@ -286,9 +388,23 @@ impl Source {
                         crate::cache::debug_log(&format!("capture {}: duplicating again", self.monitor.name));
                     }
                     self.duplication = Some(duplication);
+                    self.refused = None;
+                    self.gdi = None;
                 }
                 Err(error) => {
                     self.reset(&error, "DuplicateOutput");
+                    let refused = *self.refused.get_or_insert_with(Instant::now);
+                    if let Some(gdi) = self.gdi.as_mut() {
+                        gdi.retry = Instant::now() + RETRY;
+                    } else if refused.elapsed() > REFUSED {
+                        match Gdi::open(&self.monitor) {
+                            Ok(gdi) => {
+                                crate::cache::debug_log(&format!("capture {}: Windows won't duplicate it; reading it through GDI", self.monitor.name));
+                                self.gdi = Some(gdi);
+                            }
+                            Err(error) => self.note(format!("GDI: {error:#}")),
+                        }
+                    }
                     return Ok(false);
                 }
             }
@@ -315,7 +431,9 @@ impl Source {
             }
         }
         // Only the pointer moved: the picture is the same, and the pointer is drawn separately.
-        let changed = info.LastPresentTime != 0;
+        // The first picture counts always: a screen that was still when the stream began would
+        // stay black until something moved on it.
+        let changed = info.LastPresentTime != 0 || self.staging.is_none();
         let copied = if changed { self.copy(resource) } else { Ok(()) };
         unsafe {
             let _ = duplication.ReleaseFrame();
@@ -364,6 +482,14 @@ impl Source {
 
     /// Scales the newest frame into its place in `nv12`, reading the staging texture in place.
     fn scale(&mut self, nv12: &mut [u8], width: u32) {
+        if let Some(gdi) = &self.gdi {
+            let (w, h) = gdi.size;
+            if self.taps_for != (w, h, w * 4) {
+                self.taps = Taps::new((w, h), (self.target.2, self.target.3), w * 4);
+                self.taps_for = (w, h, w * 4);
+            }
+            return scale_into_nv12(self.target, &self.taps, gdi.picture(), nv12, width);
+        }
         let Some(staging) = self.staging.clone() else { return };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if let Err(error) = unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) } {
@@ -621,6 +747,45 @@ fn scale_into_nv12(target: Place, taps: &Taps, pixels: &[u8], nv12: &mut [u8], w
 #[cfg(test)]
 mod tests {
     use crate::stream::capture::{Taps, chroma, draw_arrow, grid, luma, nv12_len};
+
+    /// Needs a screen, so not in CI: both ways of reading it give the same picture.
+    #[test]
+    #[ignore]
+    fn gdi_reads_what_duplication_reads() {
+        use crate::stream::capture::{Capturer, Gdi, monitors};
+        let monitors = monitors();
+        let mut capturer = Capturer::new(&monitors[..1], (1280, 720)).unwrap();
+        let (width, height) = capturer.size();
+        let mut picture = Vec::new();
+        for _ in 0..20 {
+            picture = capturer.frame().unwrap().to_vec();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let mut gdi = Gdi::open(&monitors[0]).unwrap();
+        let began = std::time::Instant::now();
+        gdi.read().unwrap();
+        println!("GDI read in {:?}", began.elapsed());
+        capturer.sources[0].gdi = Some(gdi);
+        let again = capturer.frame().unwrap();
+        let pixels = (width * height) as usize;
+        let difference: f64 = picture[..pixels].iter().zip(&again[..pixels]).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / pixels as f64;
+        let light: f64 = again[..pixels].iter().map(|v| f64::from(*v)).sum::<f64>() / pixels as f64;
+        println!("mean difference {difference:.2}, mean light {light:.1}");
+        assert!(difference < 12.0);
+    }
+
+    /// Needs a screen, so not in CI: what a second stream gets while a first one, hung, still
+    /// holds the screen.
+    #[test]
+    #[ignore]
+    fn a_screen_held_by_another_capture() {
+        let monitors = crate::stream::capture::monitors();
+        let first = crate::stream::capture::Capturer::new(&monitors[..1], (1280, 720)).unwrap();
+        let second = crate::stream::capture::Capturer::new(&monitors[..1], (1280, 720));
+        println!("while held: {:?}", second.as_ref().map(|c| c.size()).map_err(|e| format!("{e:#}")));
+        drop((first, second));
+        crate::stream::capture::Capturer::new(&monitors[..1], (1280, 720)).unwrap();
+    }
 
     #[test]
     fn one_monitor_fills_the_picture() {

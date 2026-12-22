@@ -101,8 +101,9 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   Windows Credential Manager. Logging in with a pasted token also works.
 - Up to five accounts, switched from your name at the bottom left; only the one in use is
   connected.
-- Profile settings: display name, pronouns, avatar, banner, about me and server nicknames, with
-  a live preview.
+- Profile settings with a live preview: status and custom status, display name and its style,
+  pronouns, avatar, banner, colors, avatar decoration, nameplate, profile effect and about me,
+  and a separate profile for each server.
 - Servers, categories and channels with permission-aware visibility, unread markers and mention
   badges; direct messages and group DMs.
 - Message history with infinite "load older", live messages, edits, deletions, reactions and
@@ -126,12 +127,13 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 - Clicking a picture or GIF opens it large over the chat, with copy, save and open in browser.
 - Right-click menus on messages, links, pictures, channels, servers and people (copy text, link,
   ID); copy, cut, paste and select all in every text box.
+- Mentions: `@` in the message box lists the people and roles that match, across the whole server.
 - The member list of server channels and groups, grouped by role with online and offline
   sections, and everyone's status (online, idle, do not disturb) and activity.
 - Names in the chat take the color of the person's highest colored role, as in Discord; the roles
   of authors seen only in history are asked for over the gateway.
 - Clicking a name or picture (in the chat, the member list or a call) opens the person's profile
-  card: banner, names, pronouns, about me, member since, roles, and Message, Call and More; the
+  card: banner, names, pronouns, what they are doing, about me, member since, roles, and Message, Call and More; the
   picture opens large, and View Full Profile shows mutual servers and friends and connected
   accounts. Right-clicking opens their menu (Message, Call, Mention, add or remove as a friend,
   Block, their volume or mute in a call, Copy ID).
@@ -180,6 +182,8 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   priority. `debug.log` notes the microphone's format and any gaps.
 - Clicking a voice channel joins it and shows its view: a tile for everyone in it (talking, muted,
   deafened, live) and the call's buttons.
+- Discord's sounds play when someone comes into or leaves your call (fetched once from Discord's
+  site; they are not part of this project).
 - Incoming calls ring (a synthesized ringtone on the chosen speakers, and a soft ring back while
   you call someone), flash the taskbar button, and while Chigocord is not in front show a small
   card in the bottom-right corner of the screen, over other windows but without taking the focus,
@@ -275,7 +279,7 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-reply, --demo-edit, --demo-delete, --demo-message-menu, --demo-message-actions, --demo-quiet, --language es, --probe-instance [secs] (would this start run or hand over?)
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-mention, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-reply, --demo-edit, --demo-delete, --demo-message-menu, --demo-message-actions, --demo-quiet, --language es, --probe-instance [secs] (would this start run or hand over?)
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo run --release -- --probe-screen shot.png   # what screen capture sees on the main monitor
@@ -302,7 +306,8 @@ Every push and pull request runs Clippy, the tests and a build on Windows
 - `src/voice.rs`, `src/audio.rs`: calls. songbird runs the voice connection (voice gateway, UDP,
   DAVE, Opus); cpal opens the microphone and speakers and converts to and from 48 kHz; RNNoise
   cleans the microphone. `src/soundboard.rs` decodes soundboard sounds (symphonia) for the
-  speakers' mix, `src/ringer.rs` synthesizes the ringtones, and `src/attention.rs` flashes the
+  speakers' mix, `src/ringer.rs` synthesizes the ringtones, `src/chimes.rs`
+  plays the sounds of people coming and going, and `src/attention.rs` flashes the
   taskbar button and places the incoming-call window.
 - `src/instance.rs`: one Chigocord at a time (a named mutex, and an event a second start sets
   to bring the first to the front).

@@ -16,6 +16,7 @@ use crate::markup::{self, Ref};
 use crate::state::{Guild, Rights, Store, TreeItem, View};
 use crate::theme;
 
+pub mod activity;
 mod call;
 pub mod clipboard;
 pub mod compose;
@@ -27,6 +28,7 @@ pub mod zoom;
 pub mod leaving;
 pub mod login;
 mod members;
+pub mod mentions;
 mod menus;
 pub mod overlay;
 pub mod profile;
@@ -967,7 +969,16 @@ fn dm_list(app: &mut App, ui: &mut Ui) {
         channel_menu(&response, None, channel, unread, muted, &mut mark_read, &mut mute);
         let color = if is_selected || unread || response.hovered() { theme::BRIGHT } else { theme::MUTED };
         let font = if unread { theme::bold(15.0) } else { FontId::proportional(15.0) };
-        paint_text(ui, pos2(row.left() + 50.0, row.center().y), &name, font, color, row.width() - 60.0);
+        let activity = match channel.recipients.as_slice() {
+            [person] => app.store.presences.get(&person.id).and_then(|p| p.activity.as_deref()),
+            _ => None,
+        };
+        let middle = row.center().y;
+        let width = row.width() - if unread && !is_selected { 86.0 } else { 60.0 };
+        paint_text(ui, pos2(row.left() + 50.0, if activity.is_some() { middle - 8.0 } else { middle }), &name, font, color, width);
+        if let Some(activity) = activity {
+            paint_text(ui, pos2(row.left() + 50.0, middle + 9.0), activity, FontId::proportional(12.0), theme::MUTED, width);
+        }
         if unread && !is_selected {
             badge(ui, pos2(row.right() - 16.0, row.center().y), app.store.mentions(channel.id).max(1));
         }
@@ -1022,8 +1033,12 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
     }
     let face = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(32.0, 32.0));
     egui::Image::from_uri(me.avatar_url(64)).corner_radius(16.0).show_loading_spinner(false).paint_at(ui, face);
+    let own = app.store.presence(me.id);
     let (dot_color, status) = match &app.connection {
-        Connection::Online => (theme::GREEN, t!("Online").to_owned()),
+        Connection::Online => {
+            let line = activity::custom(&own).unwrap_or_else(|| switcher::status_name(&app.store.own.status).to_owned());
+            (members::status_color(own.status), line)
+        }
         Connection::Connecting => (theme::YELLOW, t!("Connecting…").to_owned()),
         Connection::Reconnecting(_) => (theme::YELLOW, t!("Reconnecting…").to_owned()),
         Connection::Failed(_) => (theme::RED, t!("Disconnected").to_owned()),
@@ -1307,7 +1322,8 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     if focused && quiet && empty && ui.input(|i| i.key_pressed(Key::ArrowUp) && i.modifiers.is_none()) {
         app.edit_last(channel);
     }
-    let escape = quiet && ui.input(|i| i.key_pressed(Key::Escape)) && ui.ctx().memory(|memory| memory.had_focus_last_frame(edit_id));
+    let mentioning = if quiet { mentions::keys(app, ui, channel, focused) } else { mentions::Keys::default() };
+    let escape = quiet && !mentioning.escaped && ui.input(|i| i.key_pressed(Key::Escape)) && ui.ctx().memory(|memory| memory.had_focus_last_frame(edit_id));
     // The reply bar sits right on the box.
     let spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1336,6 +1352,7 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
                     .desired_rows(1)
                     .desired_width(ui.available_width() - expressions::BUTTONS_WIDTH)
                     .font(FontId::proportional(15.0))
+                    .lock_focus(mentioning.open)
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
             );
             open_tab = expressions::buttons(ui);
@@ -1376,6 +1393,7 @@ fn composer(app: &mut App, ui: &mut Ui, channel: Id, icon: &str, title: &str) {
     if let Some(pasted) = pasted {
         after_paste(app, channel, pasted);
     }
+    mentions::show(app, ui.ctx(), channel, frame.response.rect);
     expressions::follow(app, channel, frame.response.rect);
     if let Some(tab) = open_tab {
         expressions::toggle(app, ui.ctx(), channel, tab, frame.response.rect);
@@ -1592,11 +1610,13 @@ fn date_divider(ui: &mut Ui, day: chrono::NaiveDate) {
 
 fn resolver<'a>(store: &'a Store, guild: Option<&'a Guild>, message: &'a Message) -> impl Fn(Ref) -> String + 'a {
     move |r| match r {
-        Ref::User(id) => message
-            .mentions
-            .iter()
-            .find(|u| u.id == id)
-            .map(|u| format!("@{}", u.display_name()))
+        // The nickname, as Discord shows; a message still being sent carries no mentions.
+        Ref::User(id) => guild
+            .and_then(|g| store.member(g.id, id))
+            .and_then(|m| m.nick.as_deref())
+            .filter(|nick| !nick.is_empty())
+            .or_else(|| message.mentions.iter().find(|u| u.id == id).or_else(|| store.person(id)).map(|u| u.display_name()))
+            .map(|name| format!("@{name}"))
             .unwrap_or_else(|| "@unknown-user".to_owned()),
         Ref::Role(id) => guild
             .and_then(|g| g.roles.iter().find(|r| r.id == id))
