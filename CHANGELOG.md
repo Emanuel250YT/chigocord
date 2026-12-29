@@ -6,6 +6,8 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
 - What you are doing shows to others, as with Discord's own app: the game you are playing, found
@@ -20,7 +22,7 @@ All notable changes to Chigocord are listed here. The format follows
   close it until the next time you leave Chigocord. Settings > Overlay turns it off and sets its
   size.
 - People's cameras: they show on their tiles in voice channels and in direct message calls. Only
-  the cameras on screen are received.
+  the cameras on screen are received. If one does not show, please report it with your `debug.log`.
 
 ### Changed
 
@@ -281,7 +283,8 @@ The first release.
 - Notification-area icon, start with Windows, and memory handed back to Windows when hidden or
   in the background.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigocord/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Emanuel250YT/chigocord/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Emanuel250YT/chigocord/compare/v0.3.0...v0.4.0
