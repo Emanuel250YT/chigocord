@@ -16,6 +16,11 @@ pub fn custom(presence: &UserStatus) -> Option<String> {
     presence.activities.iter().find(|a| a.kind == 4).and_then(Activity::line)
 }
 
+/// The first thing they are doing, as the line under a name says it.
+pub fn first(presence: &UserStatus) -> Option<String> {
+    presence.activities.iter().find(|a| shown(a)).and_then(Activity::line)
+}
+
 /// Whether there is anything for `cards` to show.
 pub fn any(presence: &UserStatus) -> bool {
     presence.activities.iter().any(shown)
@@ -81,7 +86,12 @@ fn card(ui: &mut Ui, activity: &Activity, now: i64) {
                 egui::Image::from_uri(small).corner_radius(10.0).show_loading_spinner(false).paint_at(ui, badge);
             }
         }
-        // Most games say nothing but their name: its first letter.
+        // Most games say nothing but their name: their icon, or its first letter when it is not
+        // known.
+        None if activity.icon_url().is_some() => {
+            let icon = activity.icon_url().unwrap_or_default();
+            egui::Image::from_uri(icon).corner_radius(theme::radius::MEDIUM).show_loading_spinner(false).paint_at(ui, picture);
+        }
         None => {
             let letter: String = activity.name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
             ui.painter().text(picture.center(), Align2::CENTER_CENTER, letter, theme::bold(26.0), theme::MUTED);

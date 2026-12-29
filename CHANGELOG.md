@@ -6,6 +6,26 @@ All notable changes to Chigocord are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- What you are doing shows to others, as with Discord's own app: the game you are playing, found
+  by its program with Discord's list of games, and what your programs say themselves (an editor,
+  a music player) over Discord's local connection, with their details, pictures, buttons and
+  time. It follows your account's "Display current activity as a status message", and Settings >
+  Activity turns it on and off and hides games and programs one by one. With Discord's own app
+  open too, what that app already tells is not told twice.
+- A mini player: while you use another program, the stream you are watching, or the cameras in
+  your call, go on in a small window in the bottom-right corner of the screen. It never takes the
+  focus and stays out of what you share; drag it to move it, double-click it to come back, or
+  close it until the next time you leave Chigocord. Settings > Overlay turns it off and sets its
+  size.
+- People's cameras: they show on their tiles in voice channels and in direct message calls. Only
+  the cameras on screen are received.
+
+### Changed
+
+- Your own row in the member list shows your status and activity at once.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

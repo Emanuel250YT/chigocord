@@ -91,6 +91,11 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
+/// An option that shows something to others: anything there but `true` is a no.
+fn clear_yes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    serde_json::Value::deserialize(d).map(|value| Some(value == serde_json::Value::Bool(true)))
+}
+
 /// Permission bit sets arrive as decimal strings (they no longer fit in a JSON number).
 fn permissions<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     struct PermVisitor;
@@ -650,6 +655,28 @@ pub struct Ready {
     pub user_settings: Option<LegacyUserSettings>,
     #[serde(default, deserialize_with = "nd")]
     pub relationships: Vec<Relationship>,
+    /// The account's clients open now, this one too.
+    #[serde(default, deserialize_with = "nd")]
+    pub sessions: Vec<ClientSession>,
+}
+
+/// One of the account's clients, in READY and SESSIONS_REPLACE.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ClientSession {
+    /// `all` stands for every client together.
+    #[serde(default, deserialize_with = "nd")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "nd")]
+    pub client_info: ClientInfo,
+    #[serde(default, deserialize_with = "nd")]
+    pub activities: Vec<Activity>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ClientInfo {
+    /// `desktop`, `web`, `mobile`…
+    #[serde(default, deserialize_with = "nd")]
+    pub client: String,
 }
 
 /// What `GET /users/{id}/profile` says about someone beyond their user: banner, about me,
@@ -856,6 +883,9 @@ pub struct LegacyUserSettings {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub custom_status: Option<CustomStatus>,
+    /// "Display current activity as a status message".
+    #[serde(default, deserialize_with = "clear_yes")]
+    pub show_current_game: Option<bool>,
 }
 
 /// USER_SETTINGS_UPDATE: only what changed, here or in another of the account's clients.
@@ -865,6 +895,8 @@ pub struct UserSettingsUpdate {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub custom_status: Option<Option<CustomStatus>>,
+    #[serde(default, deserialize_with = "clear_yes")]
+    pub show_current_game: Option<bool>,
 }
 
 /// The line someone writes under their name, with an emoji and until when it shows.
@@ -1242,7 +1274,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Activity {
     #[serde(rename = "type", default, deserialize_with = "nd")]
     pub kind: u8,
@@ -1261,6 +1293,10 @@ pub struct Activity {
     /// Only on a custom status.
     #[serde(default, deserialize_with = "lenient")]
     pub emoji: Option<Emoji>,
+    /// Its application's icon, for one without pictures of its own; only known for the
+    /// account's (Discord sends no icon with an activity).
+    #[serde(skip)]
+    pub icon: Option<String>,
 }
 
 /// When an activity started and ends, in milliseconds.
@@ -1273,7 +1309,7 @@ pub struct Timestamps {
 }
 
 /// An activity's pictures.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct ActivityAssets {
     #[serde(default)]
     pub large_image: Option<String>,
@@ -1292,6 +1328,11 @@ impl Activity {
         }
         let id: u64 = image.parse().ok()?;
         Some(format!("{CDN}/app-assets/{}/{id}.png?size=160", self.application_id?))
+    }
+
+    /// Its application's icon.
+    pub fn icon_url(&self) -> Option<String> {
+        Some(format!("{CDN}/app-icons/{}/{}.png?size=160", self.application_id?, self.icon.as_deref()?))
     }
 
     /// The line under a name in the member list, as Discord words it.

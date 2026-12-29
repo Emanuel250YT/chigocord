@@ -30,6 +30,7 @@ pub mod login;
 mod members;
 pub mod mentions;
 mod menus;
+pub mod mini;
 pub mod overlay;
 pub mod profile;
 pub mod profile_edit;
@@ -67,6 +68,9 @@ impl eframe::App for App {
         // Also while the window is hidden: calls ring there too, and the overlay shows.
         call::ring(self, ctx);
         overlay::logic(self, ctx);
+        mini::logic(self, ctx);
+        self.forget_cameras();
+        crate::activity::logic(self, ctx);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -81,10 +85,12 @@ impl eframe::App for App {
         call::call_window(self, &ui.ctx().clone());
         call::stream_window(self, &ui.ctx().clone());
         overlay::show(self, &ui.ctx().clone());
-        // Drawn while hidden only for the incoming-call window: nothing else would show.
+        mini::show(self, &ui.ctx().clone());
+        // Drawn while hidden only for the windows above: nothing else would show.
         if ui.ctx().input(|i| i.viewport().visible()) == Some(false) {
             return;
         }
+        self.mini.new_frame();
         self.record_first_frame();
         zoom::handle(self, &ui.ctx().clone());
         self.screenshot_tick(&ui.ctx().clone());
@@ -1036,7 +1042,10 @@ fn user_panel(app: &mut App, ui: &mut Ui) {
     let own = app.store.presence(me.id);
     let (dot_color, status) = match &app.connection {
         Connection::Online => {
-            let line = activity::custom(&own).unwrap_or_else(|| switcher::status_name(&app.store.own.status).to_owned());
+            // What others see under the name, so it is plain when an activity is being shared.
+            let line = activity::custom(&own)
+                .or_else(|| activity::first(&own).filter(|_| app.store.own.status != "invisible"))
+                .unwrap_or_else(|| switcher::status_name(&app.store.own.status).to_owned());
             (members::status_color(own.status), line)
         }
         Connection::Connecting => (theme::YELLOW, t!("Connecting…").to_owned()),
@@ -1111,7 +1120,7 @@ fn chat(app: &mut App, ui: &mut Ui) {
         });
     if is_dm && call::has_call(app, channel_id) {
         egui::Panel::top("call-area")
-            .exact_size(190.0)
+            .exact_size(call::area_height(app, channel_id))
             .show_separator_line(false)
             .frame(fill(theme::RAIL))
             .show(ui, |ui| call::call_area(app, ui, channel_id));

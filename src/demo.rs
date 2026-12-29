@@ -258,6 +258,8 @@ pub fn fill(store: &mut Store) -> View {
         game.state = Some("In a group (2 of 4)".into());
         game.timestamps = Some(Timestamps { start: Some(chrono::Utc::now().timestamp_millis() - 4_357_000), end: None });
     }
+    store.own.status = "online".into();
+    store.share_activity = true;
     store.own.custom = Some(CustomStatus { text: Some("shipping v1.0".into()), emoji_name: Some("🚀".into()), ..Default::default() });
     let member = |user: &User, roles: Vec<Id>| {
         ListItem::Member(Box::new(ListMember { user: Some(user.clone()), roles, nick: None, presence: None }))
@@ -352,6 +354,48 @@ pub fn voice_reactions(app: &mut crate::app::App) {
             app.voice_effects.push(crate::app::VoiceFx { user, emoji: emoji(name), at: later(at) });
         }
     }
+}
+
+/// What the demo's account is doing: a game found by its program, and one that says more.
+pub fn doing() -> Vec<crate::activity::Doing> {
+    let since = chrono::Utc::now().timestamp_millis() - 2_715_000;
+    let doing = |id: u64, json: serde_json::Value| crate::activity::Doing { id: Id(id), name: json["name"].as_str().unwrap_or_default().into(), also: Vec::new(), unsure: false, icon: None, json };
+    vec![
+        doing(960, serde_json::json!({ "name": "Code Editor", "type": 0, "application_id": "960", "details": "Editing main.rs", "state": "chigocord", "timestamps": { "start": since } })),
+        doing(961, serde_json::json!({ "name": "Factorio", "type": 0, "application_id": "961", "timestamps": { "start": since } })),
+    ]
+}
+
+/// `--demo-cameras`: Ana's and Mia's cameras on in the call, over pictures made here.
+pub fn cameras(app: &mut crate::app::App) {
+    let shared = std::sync::Arc::new(crate::stream::cameras::Cameras::default());
+    for (slot, name) in ["ana", "mia"].into_iter().enumerate() {
+        let Some(user) = app.store.people.values().find(|u| u.username == name).map(|u| u.id) else { continue };
+        let state = app.store.voice_in(app.call.as_ref().map_or(Id(111), |call| call.channel)).into_iter().find(|state| state.user_id == user).cloned();
+        let Some(state) = state else { continue };
+        app.store.voice_state_update(VoiceState { self_video: true, ..state });
+        camera_picture(&shared.of(user), slot);
+    }
+    app.cameras = Some(crate::app::CallCameras::new(shared));
+}
+
+/// Someone at their desk, as plain shapes: a lit wall, a head and shoulders.
+fn camera_picture(preview: &crate::stream::Preview, slot: usize) {
+    let (width, height) = (640u32, 360u32);
+    let (wall, skin, shirt) = [([92, 84, 120], [224, 178, 148], [58, 122, 140]), ([70, 104, 96], [156, 108, 82], [196, 120, 72])][slot % 2];
+    let center = if slot.is_multiple_of(2) { 300.0 } else { 350.0 };
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x as f32 - center, y as f32);
+            let inside = |cy: f32, rx: f32, ry: f32| (dx / rx).powi(2) + ((dy - cy) / ry).powi(2) < 1.0;
+            let light = 1.15 - (dx.abs() / 640.0) - dy / 1200.0;
+            let color: [u8; 3] = if inside(150.0, 58.0, 74.0) { skin } else if inside(390.0, 170.0, 150.0) { shirt } else { wall };
+            rgba.extend(color.map(|channel| (f32::from(channel) * light).clamp(0.0, 255.0) as u8));
+            rgba.push(255);
+        }
+    }
+    preview.put(width, height, rgba);
 }
 
 /// A made-up picture for a watched stream: a code editor-like layout in the demo's colors, so

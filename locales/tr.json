@@ -715,5 +715,22 @@
  "WATCHING": "İZLİYOR",
  "What's happening?": "Neler oluyor?",
  "You don't have any yet: Discord sells them in its Shop.": "Henüz yok: Discord bunları Mağazasında satıyor.",
- "{time} elapsed": "{time} geçti"
+ "{time} elapsed": "{time} geçti",
+ "Activity": "Etkinlik",
+ "ACTIVITY SHARING": "ETKİNLİK PAYLAŞIMI",
+ "Share what you are doing": "Ne yaptığını paylaş",
+ "Others see the game you are playing and what your programs tell Discord, such as the song you are listening to. It is an option of your account, the same in all your Discord apps.": "Başkaları oynadığın oyunu ve programlarının Discord'a bildirdiklerini, örneğin dinlediğin şarkıyı görür. Bu, hesabının bir seçeneğidir ve tüm Discord uygulamalarında aynıdır.",
+ "GAMES AND PROGRAMS": "OYUNLAR VE PROGRAMLAR",
+ "Not running now.": "Şu anda çalışmıyor.",
+ "Nothing right now. Games and programs show here while they run, to choose which ones others see.": "Şimdilik bir şey yok. Oyunlar ve programlar çalışırken burada görünür; başkalarının hangilerini göreceğini seçebilirsin.",
+ "Could not save that on your account: {error}": "Bu, hesabına kaydedilemedi: {error}",
+ "MINI PLAYER": "MİNİ OYNATICI",
+ "Keep watching in a small window": "Küçük bir pencerede izlemeye devam et",
+ "While you use another program, the stream you are watching or the cameras in your call go on in the bottom-right corner of the screen. Drag it to move it; double-click it to come back.": "Başka bir program kullanırken izlediğin yayın veya aramandaki kameralar ekranın sağ alt köşesinde devam eder. Taşımak için sürükle; geri dönmek için çift tıkla.",
+ "Size": "Boyut",
+ "Small": "Küçük",
+ "Medium": "Orta",
+ "Large": "Büyük",
+ "Close": "Kapat",
+ "Go back to Chigocord": "Chigocord'a dön"
 }

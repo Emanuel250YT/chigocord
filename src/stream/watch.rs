@@ -1,12 +1,9 @@
 //! Watching someone's stream: the viewer's side of a Go Live connection. Discord is asked to
 //! watch (STREAM_WATCH), answers with the stream's server like for the person's own stream, and
 //! the viewer connects there: the same signalling and DAVE group as the streamer's side, but the
-//! video comes in. Packets are put back into frames (`receive`), opened with DAVE, decoded on a
-//! thread of their own (`decoder`) and shown through a `Preview`, made only as big as it is drawn.
+//! video comes in (`incoming`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -17,16 +14,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::discord::model::Id;
 use crate::stream::connection::{Dave, Incoming, Socket, Target, discover, id_of, op, uuid};
-use crate::stream::decoder::Decoder;
-use crate::stream::receive::{self, Assembled, Depacketizer};
+use crate::stream::Preview;
+use crate::stream::incoming::IncomingVideo;
+use crate::stream::receive;
 use crate::stream::rtp::{self, Cipher, Packetizer};
-use crate::stream::{Preview, thumbnail};
-
-/// Frames waiting for the decoder; more means it cannot keep up, and frames are skipped up to
-/// the next keyframe.
-const DECODE_QUEUE: usize = 6;
-/// Keyframe requests at most this often: one is enough while it travels.
-const KEYFRAME_EVERY: Duration = Duration::from_millis(600);
 
 /// How watching goes, for the app.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,17 +28,6 @@ pub enum WatchEvent {
     Showing { width: u32, height: u32 },
     /// Watching stopped; `Some` says why when it was not the person's choice.
     Ended(Option<String>),
-}
-
-/// What the connection counted, for the log.
-#[derive(Default)]
-struct Counts {
-    packets: u64,
-    unreadable: u64,
-    frames: u64,
-    undecryptable: u64,
-    skipped: u64,
-    keyframe_requests: u64,
 }
 
 /// Connects to the stream as a viewer and hands its frames to a decoder thread until `stop`.
@@ -158,42 +138,26 @@ pub async fn run(
     socket.send(op::MEDIA_SINK_WANTS, sink_wants(streamer_ssrc)).await?;
     report(WatchEvent::Connected);
 
-    // The decoder thread: decodes every frame (later ones need the earlier ones) and makes a
-    // picture for the app only as often and as big as the app shows it.
-    let keyframe = Arc::new(AtomicBool::new(true));
-    let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<Assembled>(DECODE_QUEUE);
-    let failure = Arc::new(Mutex::new(None::<String>));
-    {
-        let (keyframe, failure, report) = (keyframe.clone(), failure.clone(), report.clone());
-        std::thread::Builder::new()
-            .name("stream-decoder".into())
-            .spawn(move || decode(frames_rx, preview, keyframe, failure, move |event| report(event)))
-            .context("decoder thread")?;
-    }
+    let mut video = {
+        let report = report.clone();
+        IncomingVideo::start(preview, move |width, height| report(WatchEvent::Showing { width, height }))?
+    };
 
     let mut heartbeat = tokio::time::interval(Duration::from_millis(interval.max(1000.0) as u64));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reports = tokio::time::interval(Duration::from_secs(1));
     reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut depacketizer = Depacketizer::default();
-    let mut counts = Counts::default();
-    let mut asked: Option<Instant> = None;
+    let mut unreadable = 0u64;
     let mut logged = Instant::now();
-    // Packets expected and received at the last receiver report.
-    let mut reported = (0u64, 0u64);
-    let mut waiting_for_key = true;
     // The stream's sound: Opus at 48 kHz stereo, played in the order it was sent.
     let mut opus = opus2::Decoder::new(crate::audio::RATE, opus2::Channels::Stereo).context("Opus decoder")?;
     let mut pcm = vec![0f32; 5760 * 2];
     let mut last_sound: Option<u16> = None;
     let mut datagram = vec![0u8; 2048];
     loop {
-        if keyframe.load(Ordering::Relaxed)
-            && let Some(media) = streamer_ssrc
-            && asked.is_none_or(|at| at.elapsed() >= KEYFRAME_EVERY)
+        if let Some(media) = streamer_ssrc
+            && video.keyframe_due()
         {
-            asked = Some(Instant::now());
-            counts.keyframe_requests += 1;
             udp.send(&rtcp.rtcp(receive::picture_loss(own_ssrc, media))?).await?;
         }
         tokio::select! {
@@ -211,29 +175,22 @@ pub async fn run(
                         socket.send(op::MEDIA_SINK_WANTS, sink_wants(streamer_ssrc)).await?;
                     }
                     if dave.handle(&mut socket, message).await? {
-                        keyframe.store(true, Ordering::Relaxed);
+                        video.need_keyframe();
                     }
                 }
             }
             _ = reports.tick() => {
-                if let Some(error) = failure.lock().ok().and_then(|f| f.clone()) {
+                if let Some(error) = video.failure() {
                     anyhow::bail!(error);
                 }
-                let (expected, received) = depacketizer.counts();
-                if let Some(media) = streamer_ssrc && expected > 0 {
-                    // Share of the packets lost since the last report, out of 256.
-                    let (expected_now, received_now) = (expected - reported.0, received.saturating_sub(reported.1));
-                    let fraction = (expected_now.saturating_sub(received_now) * 256 / expected_now.max(1)).min(255) as u8;
-                    reported = (expected, received);
-                    let lost = expected.saturating_sub(received) as u32;
-                    udp.send(&rtcp.rtcp(receive::receiver_report(own_ssrc, media, fraction, lost, depacketizer.highest_sequence()))?).await?;
+                if let Some(media) = streamer_ssrc
+                    && let Some(report) = video.report(own_ssrc, media)
+                {
+                    udp.send(&rtcp.rtcp(report)?).await?;
                 }
                 if logged.elapsed() >= Duration::from_secs(30) {
                     logged = Instant::now();
-                    crate::cache::debug_log(&format!(
-                        "watch: packets={} unreadable={} frames={} lost frames={} undecryptable={} skipped={} keyframe requests={}",
-                        counts.packets, counts.unreadable, counts.frames, depacketizer.lost_frames, counts.undecryptable, counts.skipped, counts.keyframe_requests,
-                    ));
+                    crate::cache::debug_log(&format!("watch: {} unreadable={unreadable}", video.summary()));
                 }
             }
             received = udp.recv(&mut datagram) => {
@@ -243,7 +200,7 @@ pub async fn run(
                     continue;
                 }
                 let Some(plain) = receive::clear_len(packet).and_then(|clear| cipher.open(packet, clear)) else {
-                    counts.unreadable += 1;
+                    unreadable += 1;
                     continue;
                 };
                 let Some(rtp_packet) = receive::parse(&plain) else { continue };
@@ -262,37 +219,8 @@ pub async fn run(
                     // Retransmissions, which this side never asks for.
                     continue;
                 }
-                counts.packets += 1;
                 streamer_ssrc.get_or_insert(rtp_packet.ssrc);
-                for frame in depacketizer.push(&rtp_packet) {
-                    counts.frames += 1;
-                    if frame.after_loss {
-                        waiting_for_key = true;
-                        keyframe.store(true, Ordering::Relaxed);
-                    }
-                    let Some(data) = dave.decrypt(streamer.0, davey::MediaType::VIDEO, &frame.data) else {
-                        counts.undecryptable += 1;
-                        waiting_for_key = true;
-                        keyframe.store(true, Ordering::Relaxed);
-                        continue;
-                    };
-                    let frame = Assembled { data, ..frame };
-                    // After a loss, only a keyframe decodes cleanly again.
-                    if waiting_for_key && !frame.keyframe() {
-                        counts.skipped += 1;
-                        continue;
-                    }
-                    waiting_for_key = false;
-                    match frames_tx.try_send(frame) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            counts.skipped += 1;
-                            waiting_for_key = true;
-                            keyframe.store(true, Ordering::Relaxed);
-                        }
-                        Err(TrySendError::Disconnected(_)) => anyhow::bail!("The video decoder stopped."),
-                    }
-                }
+                video.push(&rtp_packet, |frame| dave.decrypt(streamer.0, davey::MediaType::VIDEO, frame))?;
             }
         }
     }
@@ -322,55 +250,6 @@ fn sink_wants(streamer_ssrc: Option<u32>) -> Value {
         wants[ssrc.to_string()] = json!(100);
     }
     wants
-}
-
-/// The decoder thread's work: every frame decoded, a picture for the app when it wants one.
-fn decode(frames: Receiver<Assembled>, preview: Arc<Preview>, keyframe: Arc<AtomicBool>, failure: Arc<Mutex<Option<String>>>, report: impl Fn(WatchEvent)) {
-    let mut decoder = match Decoder::new() {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            crate::cache::debug_log(&format!("watch: decoder: {error:#}"));
-            if let Ok(mut failure) = failure.lock() {
-                *failure = Some(t!("Could not start the video decoder: {error}", error = error));
-            }
-            return;
-        }
-    };
-    let mut shown: Option<Instant> = None;
-    let mut first = true;
-    while let Ok(frame) = frames.recv() {
-        if frame.keyframe() {
-            keyframe.store(false, Ordering::Relaxed);
-        }
-        // 90 kHz to Media Foundation's 100 ns.
-        let time = i64::from(frame.timestamp) * 1_000 / 9;
-        let pictures = match decoder.decode(&frame.data, time) {
-            Ok(pictures) => pictures,
-            Err(error) => {
-                crate::cache::debug_log(&format!("watch: decode: {error:#}"));
-                keyframe.store(true, Ordering::Relaxed);
-                continue;
-            }
-        };
-        let Some(picture) = pictures.into_iter().last() else { continue };
-        if first {
-            first = false;
-            report(WatchEvent::Showing { width: picture.width, height: picture.height });
-        }
-        let Some(wanted) = preview.wanted_width() else {
-            // Nothing shows the stream now: the last picture leaves memory (decoding goes on,
-            // as later frames need the earlier ones).
-            if shown.take().is_some() {
-                preview.clear();
-            }
-            continue;
-        };
-        if shown.is_none_or(|at| at.elapsed() >= preview.interval()) {
-            shown = Some(Instant::now());
-            let (w, h, rgba) = thumbnail(&picture.nv12, picture.width, picture.height, wanted);
-            preview.put(w, h, rgba);
-        }
-    }
 }
 
 #[cfg(test)]

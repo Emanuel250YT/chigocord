@@ -5,8 +5,10 @@
 
 pub mod capture;
 mod connection;
+pub mod cameras;
 mod decoder;
 pub mod encoder;
+mod incoming;
 mod rate;
 mod receive;
 mod rtp;
@@ -191,6 +193,8 @@ const PREVIEW_NARROWEST: u32 = 160;
 const PREVIEW_WIDEST: u32 = 2560;
 /// Wider than this, the preview is big on screen and comes 30 times a second instead of 10.
 const PREVIEW_BIG: u32 = 400;
+/// Asking for pictures this wide (pixels) makes them come 30 times a second.
+pub const SMOOTH: u32 = PREVIEW_BIG;
 
 /// An NV12 picture (BT.601, limited range, as the encoder gets it) scaled down to at most
 /// `max_width` wide, as RGBA. Shrinking averages four samples per pixel, so small text stays

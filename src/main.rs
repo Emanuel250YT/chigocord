@@ -8,6 +8,7 @@
 // First, so `t!` is there for every module after it.
 #[macro_use]
 mod i18n;
+mod activity;
 mod app;
 mod instance;
 mod attention;
@@ -205,6 +206,10 @@ fn main() -> eframe::Result {
         "--demo-stream-window",
         "--demo-watch",
         "--demo-watch-window",
+        "--demo-cameras",
+        "--demo-mini",
+        "--demo-mini-cameras",
+        "--demo-mini-window",
         "--demo-overlay",
         "--demo-overlay-chat",
         "--demo-overlay-window",
@@ -344,7 +349,12 @@ fn main() -> eframe::Result {
                         app.qr = app::QrState::Code("https://discord.com/ra/chigocord-demo-code".into());
                     }
                     Some("--demo-call-window") => app.demo_call_window = true,
-                    Some("--demo-group-call") => demo::group_call(&mut app),
+                    Some("--demo-group-call") => {
+                        demo::group_call(&mut app);
+                        if args.iter().any(|a| a == "--demo-cameras") {
+                            demo::cameras(&mut app);
+                        }
+                    }
                     Some("--demo-soundboard") => {
                         app.open_call_view();
                         ui::soundboard::open(&cc.egui_ctx, "soundboard");
@@ -363,6 +373,23 @@ fn main() -> eframe::Result {
                         app.open_call_view();
                         demo::watch(&mut app);
                         app.stream_window = Some((app::StreamSource::Watched, false));
+                    }
+                    Some("--demo-cameras") => {
+                        app.open_call_view();
+                        demo::cameras(&mut app);
+                    }
+                    Some("--demo-mini") => {
+                        demo::watch(&mut app);
+                        app.mini.inline = true;
+                    }
+                    Some("--demo-mini-cameras") => {
+                        demo::cameras(&mut app);
+                        app.mini.inline = true;
+                    }
+                    Some("--demo-mini-window") => {
+                        // The real window, which shows while another program is in front.
+                        demo::watch(&mut app);
+                        app.mini.demo_window = true;
                     }
                     Some("--demo-overlay") => {
                         app.open_call_view();

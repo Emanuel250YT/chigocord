@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
+use crate::activity::Tracker;
 use crate::discord::gateway::{self, GatewayCommand, GatewayEvent};
 use crate::discord::model::{Channel, Collectible, CustomStatus, Emoji, Id, Invite, Message, User, UserProfile};
 use crate::discord::props::{ClientProps, fetch_build_number};
@@ -62,6 +63,12 @@ pub enum Command {
     /// The account's status (`online`, `idle`, `dnd`, `invisible`) and custom status, kept by
     /// Discord for its other clients too.
     SetStatus { status: String, custom: Option<CustomStatus> },
+    /// What others see now: the status, the custom one and what the account is doing.
+    Presence { status: String, custom: Option<CustomStatus>, activities: Vec<serde_json::Value> },
+    /// Looks for what this account is doing on this PC, or stops; it comes back as `Event::Doing`.
+    TrackActivity(Option<Box<User>>),
+    /// Whether others see what the account is doing, kept by Discord for all its clients.
+    ShareActivity(bool),
     /// Opens the direct message with someone; the channel comes back as `Event::DmOpened`.
     OpenDm(Id),
     /// Sends a friend request to a username.
@@ -139,6 +146,8 @@ pub enum Event {
     /// Discord's soundboard sounds (`guild: None`) or a server's.
     Sounds { guild: Option<Id>, sounds: Vec<crate::soundboard::Sound> },
     Gateway(GatewayEvent),
+    /// What the account is doing on this PC changed.
+    Doing(Vec<crate::activity::Doing>),
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     Sent { channel: Id, nonce: String, result: Result<Box<Message>, String> },
     /// An edit saved (the message as it is now), or why not.
@@ -341,6 +350,7 @@ async fn run(
     // The token in use, kept here (never in the UI) to remember it as its account's.
     let mut current_token = token.clone();
     let mut login_task: Option<JoinHandle<()>> = None;
+    let mut tracker: Option<Tracker> = None;
     let mut mfa_ticket: Option<String> = None;
     // Soundboard files played lately, so a sound played again is not downloaded again.
     let sound_files: Arc<std::sync::Mutex<std::collections::HashMap<Id, Arc<Vec<u8>>>>> = Arc::default();
@@ -603,10 +613,26 @@ async fn run(
                     let _ = connection.commands.send(GatewayCommand::SearchMembers { guild, query });
                 }
             }
+            Command::Presence { status, custom, activities } => {
+                to_gateway(&connection, Some(GatewayCommand::Presence { status, custom, activities }));
+            }
+            Command::TrackActivity(user) => {
+                // The old one goes first: its pipe is free for the new one.
+                drop(tracker.take());
+                tracker = user.map(|user| {
+                    let sink = sink.clone();
+                    Tracker::start(rest.clone(), &user, move |doing| sink.send(Event::Doing(doing)))
+                });
+            }
+            Command::ShareActivity(on) => {
+                let (rest, sink) = (rest.clone(), sink.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = rest.update_settings(&serde_json::json!({ "show_current_game": on })).await {
+                        sink.send(Event::Notice(t!("Could not save that on your account: {error}", error = error)));
+                    }
+                });
+            }
             Command::SetStatus { status, custom } => {
-                if let Some(connection) = connection.as_ref() {
-                    let _ = connection.commands.send(GatewayCommand::Presence { status: status.clone(), custom: custom.clone() });
-                }
                 let (rest, sink) = (rest.clone(), sink.clone());
                 tokio::spawn(async move {
                     let changes = serde_json::json!({ "status": status, "custom_status": custom.map(|c| c.json()) });

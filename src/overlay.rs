@@ -8,20 +8,22 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyNameTextW, HOT_KEY_MODIFIERS, MAPVK_VK_TO_VSC, MAPVK_VSC_TO_VK, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MapVirtualKeyW,
     RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetMessageW,
-    GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WINEVENT_OUTOFCONTEXT, WM_HOTKEY, WM_QUIT, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow,
+    GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic,
+    IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+    WINEVENT_OUTOFCONTEXT, WM_HOTKEY, WM_QUIT, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::HSTRING;
 
@@ -327,9 +329,19 @@ pub fn place(title: &str, corner: Corner, screen: [i32; 4], size: egui::Vec2, ma
         let margin = (margin * scale).round() as i32;
         let x = if corner.right() { screen[2] - width - margin } else { screen[0] + margin };
         let y = if corner.bottom() { screen[3] - height - margin } else { screen[1] + margin };
+        focusable(window, interactive);
+        let _ = SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        Some(scale)
+    }
+}
+
+/// Whether `window` can take the focus; either way it stays out of the taskbar and Alt+Tab.
+fn focusable(window: HWND, can: bool) {
+    // SAFETY: a stale handle only makes the calls fail.
+    unsafe {
         let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         let mut wanted = style | WS_EX_TOOLWINDOW.0 as isize;
-        if interactive {
+        if can {
             wanted &= !(WS_EX_NOACTIVATE.0 as isize);
         } else {
             wanted |= WS_EX_NOACTIVATE.0 as isize;
@@ -337,9 +349,124 @@ pub fn place(title: &str, corner: Corner, screen: [i32; 4], size: egui::Vec2, ma
         if wanted != style {
             SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
         }
-        let _ = SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        Some(scale)
     }
+}
+
+// ---- The mini player's window ----------------------------------------------------------------
+
+fn titled(title: &str) -> Option<HWND> {
+    // SAFETY: a lookup by a string that lives for the call.
+    unsafe { FindWindowW(None, &HSTRING::from(title)) }.ok().filter(|window| !window.is_invalid())
+}
+
+/// Where a window may go on the screen of `near`, in pixels (all of it while the program in front
+/// fills it, else what the taskbar leaves), and that screen's scale.
+fn room(near: HWND) -> ([i32; 4], f32) {
+    // SAFETY: reads into locals.
+    unsafe {
+        let monitor = MonitorFromWindow(near, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let area = if front().full_screen { info.rcMonitor } else { info.rcWork };
+        let (mut across, mut down) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut across, &mut down);
+        ([area.left, area.top, area.right, area.bottom], across.max(1) as f32 / 96.0)
+    }
+}
+
+/// The top-left corner of a window of `size` that is `offset` in from the bottom-right corner of
+/// `room`, kept inside it.
+fn from_corner(room: [i32; 4], size: [i32; 2], offset: [i32; 2]) -> [i32; 2] {
+    let along = |axis: usize| {
+        let (start, end) = (room[axis], room[axis + 2] - size[axis]);
+        (end - offset[axis]).clamp(start, end.max(start))
+    };
+    [along(0), along(1)]
+}
+
+/// Puts the window titled `title` on the screen in use, `offset` points in from its bottom-right
+/// corner (and `beside` more from the right), over every window, without ever taking the focus
+/// and left out of what is captured. `false` while the window does not exist yet.
+pub fn place_from_corner(title: &str, size: egui::Vec2, offset: [f32; 2], beside: f32) -> bool {
+    let Some(window) = titled(title) else { return false };
+    // SAFETY: plain Win32 calls on a window found just before; pointers are to locals.
+    unsafe {
+        let (room, scale) = room(GetForegroundWindow());
+        let pixels = |points: f32| (points * scale).round() as i32;
+        let size = [pixels(size.x), pixels(size.y)];
+        let [x, y] = from_corner(room, size, [pixels(offset[0] + beside), pixels(offset[1])]);
+        // Sharing the screen while watching would show the picture within the picture.
+        if SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            let _ = SetWindowDisplayAffinity(window, WDA_MONITOR);
+        }
+        let round = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of_val(&round) as u32);
+        focusable(window, false);
+        SetWindowPos(window, Some(HWND_TOPMOST), x, y, size[0], size[1], SWP_NOACTIVATE | SWP_FRAMECHANGED).is_ok()
+    }
+}
+
+/// How far in from the bottom-right corner of its screen the window is, in points.
+pub fn offset_from_corner(title: &str) -> Option<[f32; 2]> {
+    let window = titled(title)?;
+    let mut rect = RECT::default();
+    // SAFETY: reads into a local.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    let (room, scale) = room(window);
+    Some([(room[2] - rect.right) as f32 / scale, (room[3] - rect.bottom) as f32 / scale])
+}
+
+/// The window's top-left corner, in pixels.
+pub fn corner_of(title: &str) -> Option<[i32; 2]> {
+    let mut rect = RECT::default();
+    // SAFETY: reads into a local.
+    unsafe { GetWindowRect(titled(title)?, &mut rect) }.ok()?;
+    Some([rect.left, rect.top])
+}
+
+/// The pointer, in pixels of the whole desktop.
+pub fn pointer() -> [i32; 2] {
+    let mut at = POINT::default();
+    // SAFETY: reads into a local.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    [at.x, at.y]
+}
+
+/// Moves the window's top-left corner, without giving it the focus.
+pub fn move_to(title: &str, to: [i32; 2]) {
+    if let Some(window) = titled(title) {
+        // SAFETY: a stale handle only makes the call fail.
+        let _ = unsafe { SetWindowPos(window, None, to[0], to[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+}
+
+/// How much of `area` (pixels inside `window`, one of Chigocord's) is in sight, from 0 to 1, by a
+/// few points of it. What the window titled `except` covers is not counted; `None` when that is
+/// all of it.
+pub fn uncovered(window: isize, area: egui::Rect, except: &str) -> Option<f32> {
+    let window = HWND(window as *mut _);
+    let except = titled(except);
+    let (mut counted, mut clear) = (0, 0);
+    // SAFETY: reads about windows; a stale handle only makes the calls fail.
+    unsafe {
+        if IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() {
+            return Some(0.0);
+        }
+        for across in [0.15, 0.5, 0.85] {
+            for down in [0.15, 0.5, 0.85] {
+                let at = area.lerp_inside(egui::vec2(across, down));
+                let mut point = POINT { x: at.x as i32, y: at.y as i32 };
+                let _ = ClientToScreen(window, &mut point);
+                let top = GetAncestor(WindowFromPoint(point), GA_ROOT);
+                if except == Some(top) {
+                    continue;
+                }
+                counted += 1;
+                clear += i32::from(top == window);
+            }
+        }
+    }
+    (counted > 0).then(|| clear as f32 / counted as f32)
 }
 
 #[cfg(test)]
@@ -359,6 +486,18 @@ mod tests {
         assert_eq!(Hotkey::from_press(Key::F9, None, Modifiers::NONE).map(|k| k.key), Some(0x78));
         assert_eq!(Hotkey::from_press(Key::Num3, None, Modifiers::ALT).map(|k| k.key), Some(u32::from(b'3')));
         assert_eq!(Hotkey::from_press(Key::Escape, None, Modifiers::CTRL), None);
+    }
+
+    #[test]
+    fn the_mini_player_stays_on_its_screen() {
+        // A second screen to the left of the main one, with a taskbar of 48.
+        let room = [-1920, 0, 0, 1032];
+        assert_eq!(from_corner(room, [400, 225], [16, 16]), [-416, 791]);
+        // Kept from a bigger screen, or dragged past the edge.
+        assert_eq!(from_corner(room, [400, 225], [5000, 5000]), [-1920, 0]);
+        assert_eq!(from_corner(room, [400, 225], [-300, -90]), [-400, 807]);
+        // Bigger than the room there is.
+        assert_eq!(from_corner([0, 0, 300, 200], [400, 225], [16, 16]), [0, 0]);
     }
 
     #[test]

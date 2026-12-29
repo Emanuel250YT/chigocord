@@ -532,6 +532,45 @@ impl Rest {
         self.send(|| self.request(Method::PATCH, "/users/@me/settings").json(changes)).await.map(|_| ())
     }
 
+    /// The name and icon of an application, for what a program says it is doing.
+    pub async fn application(&self, id: Id) -> Result<(String, Option<String>), RestError> {
+        #[derive(Deserialize)]
+        struct Application {
+            name: String,
+            icon: Option<String>,
+        }
+        let path = format!("/oauth2/applications/{id}/rpc");
+        let response = self.send(|| self.request(Method::GET, &path)).await?;
+        let app: Application = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok((app.name, app.icon))
+    }
+
+    /// The pictures an application uploaded for its activities: their ids by name.
+    pub async fn application_pictures(&self, id: Id) -> Result<std::collections::HashMap<String, String>, RestError> {
+        #[derive(Deserialize)]
+        struct Picture {
+            id: Id,
+            name: String,
+        }
+        let path = format!("/oauth2/applications/{id}/assets");
+        let response = self.send(|| self.request(Method::GET, &path)).await?;
+        let pictures: Vec<Picture> = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        Ok(pictures.into_iter().map(|picture| (picture.name.to_lowercase(), picture.id.to_string())).collect())
+    }
+
+    /// Where Discord's proxy keeps a picture of the web an application's activity shows.
+    pub async fn external_picture(&self, application: Id, url: &str) -> Result<String, RestError> {
+        #[derive(Deserialize)]
+        struct Picture {
+            external_asset_path: String,
+        }
+        let path = format!("/applications/{application}/external-assets");
+        let body = json!({ "urls": [url] });
+        let response = self.send(|| self.request(Method::POST, &path).json(&body)).await?;
+        let pictures: Vec<Picture> = response.json().await.map_err(|e| RestError::Api(format!("Unexpected answer: {e}")))?;
+        pictures.into_iter().next().map(|picture| picture.external_asset_path).ok_or_else(|| RestError::Api("no picture".into()))
+    }
+
     /// How the account looks in a server: `nick`, `avatar`, the decoration, the name's style.
     pub async fn update_member(&self, guild: Id, changes: &serde_json::Value) -> Result<(), RestError> {
         let path = format!("/guilds/{guild}/members/@me");
