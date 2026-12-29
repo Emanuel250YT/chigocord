@@ -359,7 +359,7 @@ pub fn voice_reactions(app: &mut crate::app::App) {
 /// What the demo's account is doing: a game found by its program, and one that says more.
 pub fn doing() -> Vec<crate::activity::Doing> {
     let since = chrono::Utc::now().timestamp_millis() - 2_715_000;
-    let doing = |id: u64, json: serde_json::Value| crate::activity::Doing { id: Id(id), name: json["name"].as_str().unwrap_or_default().into(), also: Vec::new(), icon: None, json };
+    let doing = |id: u64, json: serde_json::Value| crate::activity::Doing { id: Id(id), name: json["name"].as_str().unwrap_or_default().into(), also: Vec::new(), unsure: false, icon: None, json };
     vec![
         doing(960, serde_json::json!({ "name": "Code Editor", "type": 0, "application_id": "960", "details": "Editing main.rs", "state": "chigocord", "timestamps": { "start": since } })),
         doing(961, serde_json::json!({ "name": "Factorio", "type": 0, "application_id": "961", "timestamps": { "start": since } })),

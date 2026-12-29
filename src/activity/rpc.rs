@@ -7,6 +7,7 @@
 //! channels) gets an error. Discord's app also listens on a local web socket, which any web page
 //! open in a browser can reach; that one is left out.
 
+use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,6 +18,8 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 
 use crate::activity::Doing;
 use crate::activity::apps::{Application, Lookup, Missing};
@@ -41,7 +44,9 @@ const PATIENCE: Duration = Duration::from_secs(8);
 pub struct Said {
     /// Which connection says it.
     pub connection: u64,
-    /// The program it speaks for.
+    /// The program at the other end of the pipe, as Windows says.
+    pub connected: Option<u32>,
+    /// The program it says it speaks for.
     pub process: Option<u32>,
     /// `None`: nothing, or it left.
     pub doing: Option<Doing>,
@@ -76,7 +81,8 @@ pub async fn listen(user: Value, apps: Arc<dyn Lookup>, said: UnboundedSender<Sa
             while programs.try_join_next().is_some() {}
             if programs.len() < MOST_PROGRAMS {
                 let connection = count.fetch_add(1, Ordering::Relaxed);
-                programs.spawn(serve(program, connection, user.clone(), apps.clone(), said.clone()));
+                let connected = client(&program);
+                programs.spawn(serve(program, (connection, connected), user.clone(), apps.clone(), said.clone()));
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -90,6 +96,14 @@ fn open() -> Option<(String, NamedPipeServer)> {
         let pipe = ServerOptions::new().first_pipe_instance(true).create(&name).ok()?;
         Some((name, pipe))
     })
+}
+
+/// The program connected to `pipe`.
+fn client(pipe: &NamedPipeServer) -> Option<u32> {
+    let mut process = 0;
+    // SAFETY: the pipe is open for the whole call and the id is a local.
+    unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut process) }.ok()?;
+    Some(process)
 }
 
 /// Reads whole messages; giving up half way loses nothing, so it can wait next to other things.
@@ -134,16 +148,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Messages<S> {
 /// Tells that a program stopped doing what it said when its connection ends, however it ends.
 struct Leaving {
     connection: u64,
+    connected: Option<u32>,
     said: UnboundedSender<Said>,
 }
 
 impl Drop for Leaving {
     fn drop(&mut self) {
-        let _ = self.said.send(Said { connection: self.connection, process: None, doing: None });
+        let _ = self.said.send(Said { connection: self.connection, connected: self.connected, process: None, doing: None });
     }
 }
 
-async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, connection: u64, user: Arc<Value>, apps: Arc<dyn Lookup>, said: UnboundedSender<Said>) {
+/// `connection` and `connected` as in `Said`.
+async fn serve(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    (connection, connected): (u64, Option<u32>),
+    user: Arc<Value>,
+    apps: Arc<dyn Lookup>,
+    said: UnboundedSender<Said>,
+) {
     let mut messages = Messages { stream, read: Vec::new() };
     let Ok(Some((HANDSHAKE, hello))) = tokio::time::timeout(Duration::from_secs(10), messages.next()).await else { return };
     let client = hello["client_id"].as_str().map(str::to_owned).or_else(|| hello["client_id"].as_u64().map(|id| id.to_string()));
@@ -175,7 +197,7 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, connection: u64, use
         return;
     }
 
-    let leaving = Leaving { connection, said };
+    let leaving = Leaving { connection, connected, said };
     // The last activity asked for, until its turn comes.
     let mut wanted: Option<(Option<u32>, Value)> = None;
     let mut turn = Instant::now();
@@ -191,7 +213,7 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, connection: u64, use
                         Some((process, Some(activity))) => wanted = Some((process, activity)),
                         Some((process, None)) => {
                             wanted = None;
-                            let _ = leaving.said.send(Said { connection, process, doing: None });
+                            let _ = leaving.said.send(Said { connection, connected, process, doing: None });
                         }
                         None => {}
                     }
@@ -209,7 +231,7 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, connection: u64, use
                 turn = Instant::now() + PACE;
                 let Ok(Ok(app)) = tokio::time::timeout(PATIENCE, apps.application(client)).await else { continue };
                 let doing = resolve(&activity, &app, &*apps).await;
-                let _ = leaving.said.send(Said { connection, process, doing: Some(doing) });
+                let _ = leaving.said.send(Said { connection, connected, process, doing: Some(doing) });
             }
         }
     }
@@ -268,7 +290,7 @@ async fn resolve(activity: &Value, app: &Application, apps: &dyn Lookup) -> Doin
         activity.insert("assets".into(), pictures.into());
     }
     let name = activity["name"].as_str().unwrap_or(&app.name).to_owned();
-    Doing { id: app.id, name, also: Vec::new(), icon: app.icon.clone(), json: activity.into() }
+    Doing { id: app.id, name, also: Vec::new(), unsure: false, icon: app.icon.clone(), json: activity.into() }
 }
 
 /// Only what Discord shows of an activity, within its limits: one field out of place and Discord
@@ -367,7 +389,7 @@ mod tests {
     fn connect() -> (Messages<tokio::io::DuplexStream>, tokio::sync::mpsc::UnboundedReceiver<Said>) {
         let (ours, theirs) = tokio::io::duplex(256 * 1024);
         let (said, heard) = unbounded_channel();
-        tokio::spawn(serve(theirs, 1, Arc::new(json!({ "id": "5", "username": "ana" })), Arc::new(Apps), said));
+        tokio::spawn(serve(theirs, (1, Some(30)), Arc::new(json!({ "id": "5", "username": "ana" })), Arc::new(Apps), said));
         (Messages { stream: ours, read: Vec::new() }, heard)
     }
 
@@ -386,7 +408,7 @@ mod tests {
         let (_, answer) = program.next().await.unwrap();
         assert_eq!((&answer["cmd"], &answer["nonce"], &answer["evt"]), (&json!("SET_ACTIVITY"), &json!("n"), &Value::Null));
         let first = heard.recv().await.unwrap();
-        assert_eq!((first.connection, first.process), (1, Some(40)));
+        assert_eq!((first.connection, first.connected, first.process), (1, Some(30), Some(40)));
         let doing = first.doing.unwrap();
         assert_eq!((doing.name.as_str(), doing.id), ("Test Game", Id(7)));
         assert_eq!(doing.json["state"], "In Lobby");
@@ -405,7 +427,7 @@ mod tests {
         program.send(FRAME, &set(Value::Null)).await;
         assert_eq!(heard.recv().await.unwrap().doing, None);
         drop(program);
-        assert_eq!(heard.recv().await.unwrap(), Said { connection: 1, process: None, doing: None });
+        assert_eq!(heard.recv().await.unwrap(), Said { connection: 1, connected: Some(30), process: None, doing: None });
         assert!(heard.recv().await.is_none());
     }
 
@@ -461,14 +483,18 @@ mod tests {
     #[tokio::test]
     async fn a_program_finds_the_pipe() {
         let (name, server) = open().expect("a pipe free");
-        let (said, _heard) = unbounded_channel();
+        let (said, mut heard) = unbounded_channel();
         tokio::spawn(async move {
             server.connect().await.unwrap();
-            serve(server, 1, Arc::new(json!({ "id": "5" })), Arc::new(Apps), said).await;
+            let connected = client(&server);
+            serve(server, (1, connected), Arc::new(json!({ "id": "5" })), Arc::new(Apps), said).await;
         });
         let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(&name).unwrap();
         let mut program = Messages { stream, read: Vec::new() };
         program.send(HANDSHAKE, &json!({ "v": 1, "client_id": "7" })).await.unwrap();
         assert_eq!(program.next().await.unwrap().1["evt"], "READY");
+        // Windows says who it was: this same program.
+        drop(program);
+        assert_eq!(heard.recv().await.unwrap().connected, Some(std::process::id()));
     }
 }
