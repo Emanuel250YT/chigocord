@@ -1,7 +1,7 @@
 pub mod error;
 
 #[cfg(feature = "receive")]
-use super::tasks::udp_rx;
+use super::{tasks::udp_rx, video};
 use super::{
     crypto::Cipher,
     tasks::{
@@ -65,20 +65,27 @@ impl Connection {
         let url = generate_url(&info.endpoint)?;
 
         let mut client = WsStream::connect(url).await?;
+        #[cfg(feature = "receive")]
+        if let Some(video) = &config.video {
+            video.connecting();
+            client = client.video(Some(video.clone()));
+        }
         let (ws_msg_tx, ws_msg_rx) = flume::unbounded();
 
         let mut hello = None;
         let mut ready = None;
 
-        client
-            .send_json(&GatewayEvent::from(Identify {
-                server_id: info.guild_id.into(),
-                session_id: info.session_id.clone(),
-                token: info.token.clone(),
-                user_id: info.user_id.into(),
-                max_dave_protocol_version: Some(davey::DAVE_PROTOCOL_VERSION),
-            }))
-            .await?;
+        let identify = GatewayEvent::from(Identify {
+            server_id: info.guild_id.into(),
+            session_id: info.session_id.clone(),
+            token: info.token.clone(),
+            user_id: info.user_id.into(),
+            max_dave_protocol_version: Some(davey::DAVE_PROTOCOL_VERSION),
+        });
+        #[cfg(feature = "receive")]
+        send_with_video(&mut client, config, &identify, video::add_to_identify).await?;
+        #[cfg(not(feature = "receive"))]
+        client.send_json(&identify).await?;
 
         loop {
             let Some(value) = client.recv_event().await? else {
@@ -174,19 +181,22 @@ impl Connection {
 
             let address = IpAddr::from_str(address_str).map_err(|_| Error::IllegalIp)?;
 
-            client
-                .send_json(&GatewayEvent::from(SelectProtocol {
-                    protocol: "udp".into(),
-                    data: ProtocolData {
-                        address,
-                        mode: chosen_crypto.to_request_str().into(),
-                        port: view.get_port(),
-                    },
-                }))
-                .await?;
+            let select = GatewayEvent::from(SelectProtocol {
+                protocol: "udp".into(),
+                data: ProtocolData {
+                    address,
+                    mode: chosen_crypto.to_request_str().into(),
+                    port: view.get_port(),
+                },
+            });
+            #[cfg(feature = "receive")]
+            send_with_video(&mut client, config, &select, video::add_to_select_protocol).await?;
+            #[cfg(not(feature = "receive"))]
+            client.send_json(&select).await?;
         }
 
-        let (cipher, dave_session, dave_protocol_version) =
+        #[allow(unused_variables)]
+        let (cipher, key, dave_session, dave_protocol_version) =
             init_cipher(&mut client, &info, chosen_crypto, &ws_msg_tx).await?;
         let dave_session = Arc::new(RwLock::new(dave_session));
         let dave_protocol_version = Arc::new(dave_protocol_version);
@@ -215,6 +225,22 @@ impl Connection {
         let udp_tx = udp.into_std()?;
 
         let ssrc = ready.ssrc;
+
+        #[cfg(feature = "receive")]
+        if let Some(video) = &config.video {
+            // A keyframe comes as a burst of packets, more than the usual buffer holds with
+            // several cameras on.
+            let _ = socket2::SockRef::from(&udp_tx).set_recv_buffer_size(VIDEO_RECEIVE_BUFFER);
+            video.connected(video::VideoLink {
+                ssrc,
+                mode: chosen_crypto,
+                key,
+                udp: udp_tx.try_clone()?,
+                ws: ws_msg_tx.downgrade(),
+                dave_session: dave_session.clone(),
+                dave_protocol_version: dave_protocol_version.clone(),
+            });
+        }
 
         let mix_conn = MixerConnection {
             #[cfg(feature = "receive")]
@@ -284,19 +310,23 @@ impl Connection {
     #[instrument(skip(self))]
     pub async fn reconnect(&mut self, config: &Config) -> Result<()> {
         if let Some(t) = config.driver_timeout {
-            timeout(t.into(), self.reconnect_inner()).await?
+            timeout(t.into(), self.reconnect_inner(config)).await?
         } else {
-            self.reconnect_inner().await
+            self.reconnect_inner(config).await
         }
     }
 
     #[instrument(skip(self))]
-    pub async fn reconnect_inner(&mut self) -> Result<()> {
+    pub async fn reconnect_inner(&mut self, #[allow(unused_variables)] config: &Config) -> Result<()> {
         let url = generate_url(&self.info.endpoint)?;
 
         // Thread may have died, we want to send to prompt a clean exit
         // (if at all possible) and then proceed as normal.
         let mut client = WsStream::connect(url).await?;
+        #[cfg(feature = "receive")]
+        {
+            client = client.video(config.video.clone());
+        }
 
         client
             .send_json(&GatewayEvent::from(Resume {
@@ -351,8 +381,32 @@ impl Drop for Connection {
     }
 }
 
+/// Discord gives a host and port, always over TLS. An endpoint that starts with `ws://` is a test's
+/// own server.
 fn generate_url(endpoint: &str) -> Result<Url> {
-    Url::parse(&format!("wss://{endpoint}/?v={VOICE_GATEWAY_VERSION}")).or(Err(Error::EndpointUrl))
+    let scheme = if endpoint.starts_with("ws://") { "" } else { "wss://" };
+    Url::parse(&format!("{scheme}{endpoint}/?v={VOICE_GATEWAY_VERSION}"))
+        .or(Err(Error::EndpointUrl))
+}
+
+/// Room for what arrives while the packets before it are read.
+#[cfg(feature = "receive")]
+const VIDEO_RECEIVE_BUFFER: usize = 1 << 20;
+
+/// Sends `event`, with what `add` puts in it when the connection takes video.
+#[cfg(feature = "receive")]
+async fn send_with_video(
+    client: &mut WsStream,
+    config: &Config,
+    event: &GatewayEvent,
+    add: fn(&mut serde_json::Value),
+) -> Result<()> {
+    if config.video.is_none() {
+        return Ok(client.send_json(event).await?);
+    }
+    let mut message = serde_json::to_value(event)?;
+    add(&mut message);
+    Ok(client.send_text(message.to_string()).await?)
 }
 
 #[inline]
@@ -361,7 +415,7 @@ async fn init_cipher(
     info: &ConnectionInfo,
     mode: CryptoMode,
     tx: &Sender<WsMessage>,
-) -> Result<(Cipher, Option<davey::DaveSession>, AtomicU16)> {
+) -> Result<(Cipher, Vec<u8>, Option<davey::DaveSession>, AtomicU16)> {
     loop {
         let Some(value) = client.recv_event().await? else {
             continue;
@@ -399,6 +453,7 @@ async fn init_cipher(
                 return Ok((
                     mode.cipher_from_key(&desc.secret_key)
                         .map_err(|_| Error::CryptoInvalidLength)?,
+                    desc.secret_key,
                     dave_session,
                     AtomicU16::new(desc.dave_protocol_version),
                 ));

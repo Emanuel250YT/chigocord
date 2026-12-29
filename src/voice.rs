@@ -1,6 +1,7 @@
 //! One voice connection (a server voice channel or a direct-message call). songbird does the
 //! protocol work: the voice gateway, UDP, DAVE end-to-end encryption and Opus. This module feeds
-//! it the microphone, plays what others say, and tells the UI who is talking.
+//! it the microphone, plays what others say, and tells the UI who is talking; the cameras are
+//! `stream::cameras`'.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::audio::{self, Buffer, Controls, MicQueue, MicSource, Resampler, Signal};
 use crate::discord::gateway::GatewayCommand;
 use crate::discord::model::{Id, VoiceServer, VoiceState};
+use crate::stream::cameras::{self, Cameras};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallState {
@@ -38,6 +40,8 @@ pub enum VoiceEvent {
     Speaking(HashSet<Id>),
     /// Something worth telling the person that does not end the call (e.g. no microphone).
     Notice(String),
+    /// A call begins, and these are its cameras.
+    Cameras(Arc<Cameras>),
 }
 
 /// Where to connect, from the gateway's VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE.
@@ -327,7 +331,10 @@ async fn run(
     mut control: tokio::sync::mpsc::UnboundedReceiver<Control>,
 ) {
     let _ = events.send(VoiceEvent::State(CallState::Connecting));
-    let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
+    let shown = Arc::new(Cameras::default());
+    let _ = events.send(VoiceEvent::Cameras(shown.clone()));
+    let (_cameras, video) = cameras::start(shown);
+    let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default())).video(video);
     let mut driver = Driver::new(config);
     // Discord's own rate for voice. songbird's default is twice that, which a slow uplink (more
     // so one with a stream on it) drops part of.

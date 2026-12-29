@@ -32,7 +32,12 @@ use tokio_websockets::{
 use tracing::{debug, instrument};
 use url::Url;
 
-pub struct WsStream(WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub struct WsStream(
+    WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Takes the messages about video, which the model has no event for.
+    #[cfg(feature = "receive")]
+    Option<std::sync::Arc<dyn crate::driver::video::VideoSink>>,
+);
 
 impl WsStream {
     #[instrument]
@@ -56,7 +61,51 @@ impl WsStream {
             .connect()
             .await?;
 
-        Ok(Self(stream))
+        Ok(Self(
+            stream,
+            #[cfg(feature = "receive")]
+            None,
+        ))
+    }
+
+    /// Messages about video go to `video` from now on.
+    #[cfg(feature = "receive")]
+    pub(crate) fn video(
+        mut self,
+        video: Option<std::sync::Arc<dyn crate::driver::video::VideoSink>>,
+    ) -> Self {
+        self.1 = video;
+        self
+    }
+
+    /// Takes a message about video out of the driver's way.
+    #[cfg(feature = "receive")]
+    fn take_video(&self, message: Option<Message>) -> Option<Message> {
+        #[cfg(feature = "tungstenite")]
+        if let (Some(video), Some(Message::Text(text))) = (&self.1, &message) {
+            #[derive(serde::Deserialize)]
+            struct Signal {
+                op: u8,
+                d: serde_json::Value,
+            }
+            // Its opcode is looked for first: most messages are not about video.
+            if text.contains("\"video_ssrc\"") {
+                if let Ok(Signal { op: crate::driver::video::VIDEO, d }) = serde_json::from_str(text) {
+                    video.signal(d);
+                    return None;
+                }
+            }
+        }
+        message
+    }
+
+    #[cfg(not(feature = "receive"))]
+    fn take_video(&self, message: Option<Message>) -> Option<Message> {
+        message
+    }
+
+    pub(crate) async fn send_text(&mut self, text: String) -> Result<()> {
+        Ok(self.0.send(Message::text(text)).await?)
     }
 
     pub(crate) async fn recv_event(&mut self) -> Result<Option<Event>> {
@@ -68,11 +117,12 @@ impl WsStream {
             Ok(None) | Err(_) => None,
         };
 
-        convert_ws_message(ws_message)
+        convert_ws_message(self.take_video(ws_message))
     }
 
     pub(crate) async fn recv_event_no_timeout(&mut self) -> Result<Option<Event>> {
-        convert_ws_message(self.0.try_next().await?)
+        let ws_message = self.0.try_next().await?;
+        convert_ws_message(self.take_video(ws_message))
     }
 
     pub(crate) async fn send_json(&mut self, value: &Event) -> Result<()> {

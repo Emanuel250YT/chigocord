@@ -251,12 +251,18 @@ pub enum CryptoState {
     XChaCha20Poly1305(Wrapping<u32>),
 }
 
+/// Where the driver's packet nonces start: random, but in the upper half of their range and
+/// 2^30 packets (months of sound) from its end. The lower half is left to whoever sends packets
+/// through a `VideoLink`: the same nonce twice with one key would break the encryption.
+fn first_nonce() -> Wrapping<u32> {
+    Wrapping((rand::random::<u32>() >> 2) | (1 << 31))
+}
+
 impl From<CryptoMode> for CryptoState {
     fn from(val: CryptoMode) -> Self {
         match val {
-            CryptoMode::Aes256Gcm => CryptoState::Aes256Gcm(Wrapping(rand::random::<u32>())),
-            CryptoMode::XChaCha20Poly1305 =>
-                CryptoState::XChaCha20Poly1305(Wrapping(rand::random::<u32>())),
+            CryptoMode::Aes256Gcm => CryptoState::Aes256Gcm(first_nonce()),
+            CryptoMode::XChaCha20Poly1305 => CryptoState::XChaCha20Poly1305(first_nonce()),
         }
     }
 }

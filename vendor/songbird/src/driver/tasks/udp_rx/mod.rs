@@ -8,7 +8,7 @@ use super::message::*;
 use crate::driver::{CryptoMode, DecodeMode};
 use crate::{
     constants::*,
-    driver::crypto::Cipher,
+    driver::{crypto::Cipher, video::is_video},
     events::{context_data::VoiceTick, internal_data::*, CoreContext},
     Config,
 };
@@ -62,6 +62,14 @@ impl UdpRx {
 
             select! {
                 Ok((len, _addr)) = self.udp_socket.recv_from(byte_dest.as_mut().unwrap()) => {
+                    if let (Some(video), Some(bytes)) = (&self.config.video, &byte_dest) {
+                        // Not the call's sound: the buffer stays for the next packet.
+                        if is_video(&bytes[..len]) {
+                            video.packet(&bytes[..len]);
+                            continue;
+                        }
+                    }
+
                     let mut pkt = byte_dest.take().unwrap();
                     pkt.truncate(len);
 

@@ -21,7 +21,7 @@ use crate::markup;
 /// Its window's title, which also finds it to place it.
 pub const TITLE: &str = "Chigocord Overlay";
 /// The window while it only shows: wide enough for a name and two lines of a message.
-const SHOWING: Vec2 = vec2(320.0, 460.0);
+pub const SHOWING: Vec2 = vec2(320.0, 460.0);
 /// The window while its chat is open.
 const CHATTING: Vec2 = vec2(420.0, 560.0);
 const MARGIN: f32 = 16.0;

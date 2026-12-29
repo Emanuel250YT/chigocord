@@ -715,5 +715,22 @@
  "WATCHING": "СМОТРИТ",
  "What's happening?": "Что происходит?",
  "You don't have any yet: Discord sells them in its Shop.": "У вас их пока нет: Discord продаёт их в своём Магазине.",
- "{time} elapsed": "прошло {time}"
+ "{time} elapsed": "прошло {time}",
+ "Activity": "Активность",
+ "ACTIVITY SHARING": "ПОКАЗ АКТИВНОСТИ",
+ "Share what you are doing": "Показывать, чем вы заняты",
+ "Others see the game you are playing and what your programs tell Discord, such as the song you are listening to. It is an option of your account, the same in all your Discord apps.": "Другие видят игру, в которую вы играете, и то, что ваши программы сообщают Discord, например песню, которую вы слушаете. Это настройка вашего аккаунта, общая для всех ваших приложений Discord.",
+ "GAMES AND PROGRAMS": "ИГРЫ И ПРОГРАММЫ",
+ "Not running now.": "Сейчас не запущено.",
+ "Nothing right now. Games and programs show here while they run, to choose which ones others see.": "Пока ничего. Игры и программы появляются здесь, пока они запущены, чтобы выбрать, какие из них видят другие.",
+ "Could not save that on your account: {error}": "Не удалось сохранить это в вашем аккаунте: {error}",
+ "MINI PLAYER": "МИНИ-ПЛЕЕР",
+ "Keep watching in a small window": "Продолжать просмотр в маленьком окне",
+ "While you use another program, the stream you are watching or the cameras in your call go on in the bottom-right corner of the screen. Drag it to move it; double-click it to come back.": "Пока вы пользуетесь другой программой, трансляция, которую вы смотрите, или камеры вашего звонка остаются в правом нижнем углу экрана. Перетащите окно, чтобы передвинуть его; дважды щёлкните, чтобы вернуться.",
+ "Size": "Размер",
+ "Small": "Маленький",
+ "Medium": "Средний",
+ "Large": "Большой",
+ "Close": "Закрыть",
+ "Go back to Chigocord": "Вернуться в Chigocord"
 }

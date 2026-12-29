@@ -65,6 +65,8 @@ pub enum GatewayEvent {
     GuildEmojis(Box<GuildEmojisUpdate>),
     GuildStickers(Box<GuildStickersUpdate>),
     UserSettings(Box<UserSettingsUpdate>),
+    /// The account's clients open now, with what each says it is doing.
+    Sessions(Vec<ClientSession>),
 }
 
 /// Commands from the session to the open connection.
@@ -87,8 +89,8 @@ pub enum GatewayCommand {
     RequestMembers { guild: Id, users: Vec<Id> },
     /// The members of a guild whose name starts like this (op 8), to mention them.
     SearchMembers { guild: Id, query: String },
-    /// The account's own status and custom status (op 3).
-    Presence { status: String, custom: Option<CustomStatus> },
+    /// The account's own status, custom status and what it is doing (op 3).
+    Presence { status: String, custom: Option<CustomStatus>, activities: Vec<Value> },
 }
 
 #[derive(Deserialize)]
@@ -349,19 +351,8 @@ async fn connection(
                         });
                         ws.send(WsMessage::text(payload.to_string())).await?;
                     }
-                    Some(GatewayCommand::Presence { status, custom }) => {
-                        let activities: Vec<Value> = custom
-                            .iter()
-                            .map(|custom| {
-                                let mut activity = json!({ "name": "Custom Status", "type": 4, "state": custom.text });
-                                if let Some(name) = &custom.emoji_name {
-                                    activity["emoji"] = json!({ "id": custom.emoji_id.map(|id| id.to_string()), "name": name });
-                                }
-                                activity
-                            })
-                            .collect();
-                        let payload = json!({ "op": 3, "d": { "status": status, "since": 0, "activities": activities, "afk": false } });
-                        ws.send(WsMessage::text(payload.to_string())).await?;
+                    Some(GatewayCommand::Presence { status, custom, activities }) => {
+                        ws.send(WsMessage::text(presence(&status, custom.as_ref(), activities).to_string())).await?;
                     }
                     Some(GatewayCommand::VoiceState { guild, channel, self_mute, self_deaf }) => {
                         let payload = json!({
@@ -418,6 +409,19 @@ where
     let seq = session.as_ref().and_then(|s| s.seq);
     ws.send(WsMessage::text(json!({ "op": 1, "d": seq }).to_string())).await?;
     Ok(())
+}
+
+/// The account's status (op 3): the custom one and what it is doing travel as one list.
+fn presence(status: &str, custom: Option<&CustomStatus>, activities: Vec<Value>) -> Value {
+    let custom = custom.map(|custom| {
+        let mut activity = json!({ "name": "Custom Status", "type": 4, "state": custom.text });
+        if let Some(name) = &custom.emoji_name {
+            activity["emoji"] = json!({ "id": custom.emoji_id.map(|id| id.to_string()), "name": name });
+        }
+        activity
+    });
+    let activities: Vec<Value> = custom.into_iter().chain(activities).collect();
+    json!({ "op": 3, "d": { "status": status, "since": 0, "activities": activities, "afk": false } })
 }
 
 fn identify(token: &str, props: &ClientProps) -> Value {
@@ -495,6 +499,7 @@ fn dispatch(kind: &str, data: &str) -> Option<GatewayEvent> {
         "STREAM_SERVER_UPDATE" => GatewayEvent::StreamServer(parse(data)?),
         "STREAM_DELETE" => GatewayEvent::StreamDelete(parse(data)?),
         "USER_SETTINGS_UPDATE" => GatewayEvent::UserSettings(Box::new(parse(data)?)),
+        "SESSIONS_REPLACE" => GatewayEvent::Sessions(parse(data)?),
         "GUILD_MEMBERS_CHUNK" => GatewayEvent::MembersChunk(Box::new(parse(data)?)),
         "RELATIONSHIP_ADD" => GatewayEvent::RelationshipAdd(Box::new(parse(data)?)),
         "RELATIONSHIP_UPDATE" => GatewayEvent::RelationshipUpdate(Box::new(parse(data)?)),
@@ -530,6 +535,17 @@ mod tests {
             assert_eq!(inflater.push(a).unwrap(), None);
             assert_eq!(inflater.push(b).unwrap().as_deref(), Some(payload));
         }
+    }
+
+    #[test]
+    fn the_custom_status_and_the_activities_go_together() {
+        let custom = CustomStatus { text: Some("busy".into()), emoji_name: Some("🔥".into()), ..Default::default() };
+        let game = json!({ "name": "Factorio", "type": 0 });
+        let sent = presence("dnd", Some(&custom), vec![game.clone()]);
+        assert_eq!((&sent["op"], &sent["d"]["status"]), (&json!(3), &json!("dnd")));
+        let custom = json!({ "name": "Custom Status", "type": 4, "state": "busy", "emoji": { "id": null, "name": "🔥" } });
+        assert_eq!(sent["d"]["activities"], json!([custom, game]));
+        assert_eq!(presence("online", None, Vec::new())["d"]["activities"], json!([]));
     }
 
     #[test]

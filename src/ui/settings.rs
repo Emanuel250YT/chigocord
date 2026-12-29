@@ -448,6 +448,7 @@ pub enum Page {
     #[default]
     Account,
     Profiles,
+    Activity,
     Appearance,
     Voice,
     Chat,
@@ -458,13 +459,14 @@ pub enum Page {
 }
 
 impl Page {
-    const USER: [Page; 2] = [Page::Account, Page::Profiles];
+    const USER: [Page; 3] = [Page::Account, Page::Profiles, Page::Activity];
     const APP: [Page; 7] = [Page::Appearance, Page::Voice, Page::Chat, Page::Notifications, Page::Overlay, Page::Windows, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::Account => t!("My Account"),
             Page::Profiles => t!("Profiles"),
+            Page::Activity => t!("Activity"),
             Page::Appearance => t!("Appearance"),
             Page::Voice => t!("Voice & Video"),
             Page::Chat => t!("Chat & GIFs"),
@@ -559,6 +561,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                 match app.settings_page {
                     Page::Account => account(app, ui, &mut log_out),
                     Page::Profiles => crate::ui::profile_edit::page(app, ui),
+                    Page::Activity => activity(app, ui, &mut settings),
                     Page::Appearance => {
                         section(ui, t!("LAYOUT"));
                         row(ui, t!("Show member list"), t!("The people of a server channel or group, at the right of the chat."), &mut settings.show_members, true);
@@ -731,6 +734,43 @@ fn account(app: &mut App, ui: &mut Ui, log_out: &mut bool) {
     }
 }
 
+/// Settings > Activity: whether others see what the account is doing, and which games and programs.
+fn activity(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
+    section(ui, t!("ACTIVITY SHARING"));
+    let mut share = app.store.share_activity;
+    let help = t!("Others see the game you are playing and what your programs tell Discord, such as the song you are listening to. It is an option of your account, the same in all your Discord apps.");
+    if row(ui, t!("Share what you are doing"), help, &mut share, !app.store.own.status.is_empty()) {
+        app.share_activity(share);
+    }
+    section(ui, t!("GAMES AND PROGRAMS"));
+    // What is running, then what was hidden before.
+    let mut listed: Vec<(u64, String, String)> = Vec::new();
+    if share {
+        for doing in &app.sharing.doing {
+            listed.push((doing.id.0, doing.name.clone(), doing.activity().line().unwrap_or_default()));
+        }
+    }
+    for (id, name) in &settings.hidden_activities {
+        if !listed.iter().any(|(listed, ..)| listed == id) {
+            listed.push((*id, name.clone(), t!("Not running now.").to_owned()));
+        }
+    }
+    if listed.is_empty() {
+        let text = t!("Nothing right now. Games and programs show here while they run, to choose which ones others see.");
+        ui.label(RichText::new(text).size(13.0).color(theme::MUTED));
+    }
+    for (id, name, line) in listed {
+        let mut shown = !settings.hidden_activities.contains_key(&id);
+        if row(ui, &name, &line, &mut shown, share) {
+            if shown {
+                settings.hidden_activities.remove(&id);
+            } else {
+                settings.hidden_activities.insert(id, name);
+            }
+        }
+    }
+}
+
 fn voice(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings) {
     let devices = app.audio_devices.as_ref().and_then(|slot| slot.lock().ok().and_then(|list| list.clone()));
     let (level, problem) = match app.mic_meter.as_mut() {
@@ -893,21 +933,7 @@ fn overlay(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings)
         on,
     );
     overlay_key(app, ui, settings, on);
-    ui.label(RichText::new(t!("Corner")).size(15.5).color(if on { theme::BRIGHT } else { theme::FAINT }));
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for corner in crate::overlay::Corner::ALL {
-            let selected = settings.overlay_corner == corner;
-            let color = if selected { Color32::WHITE } else { theme::TEXT };
-            let button = egui::Button::new(RichText::new(corner.label()).size(13.5).color(color))
-                .fill(if selected { theme::ACCENT } else { theme::SELECTED })
-                .min_size(vec2(0.0, 30.0));
-            if ui.add_enabled(on, button).clicked() {
-                settings.overlay_corner = corner;
-            }
-        }
-    });
+    choices(ui, t!("Corner"), crate::overlay::Corner::ALL.map(|corner| (corner, corner.label())), &mut settings.overlay_corner, on);
     ui.add_space(20.0);
     section(ui, t!("WHAT IT SHOWS"));
     row(ui, t!("Your call"), t!("Who is in your call, lit while they talk, with their mute and deafen state."), &mut settings.overlay_voice, on);
@@ -921,6 +947,36 @@ fn overlay(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings)
         on,
     );
     volume_slider(ui, t!("Background Opacity"), &mut settings.overlay_opacity, on);
+    ui.add_space(20.0);
+    section(ui, t!("MINI PLAYER"));
+    row(
+        ui,
+        t!("Keep watching in a small window"),
+        t!("While you use another program, the stream you are watching or the cameras in your call go on in the bottom-right corner of the screen. Drag it to move it; double-click it to come back."),
+        &mut settings.mini_player,
+        true,
+    );
+    let mini = settings.mini_player;
+    choices(ui, t!("Size"), crate::ui::mini::Size::ALL.map(|size| (size, size.label())), &mut settings.mini_player_size, mini);
+}
+
+/// A few options side by side under a title, the chosen one lit.
+fn choices<T: Copy + PartialEq, const N: usize>(ui: &mut Ui, title: &str, options: [(T, &str); N], chosen: &mut T, on: bool) {
+    ui.label(RichText::new(title).size(15.5).color(if on { theme::BRIGHT } else { theme::FAINT }));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (option, label) in options {
+            let selected = *chosen == option;
+            let color = if selected { Color32::WHITE } else { theme::TEXT };
+            let button = egui::Button::new(RichText::new(label).size(13.5).color(color))
+                .fill(if selected { theme::ACCENT } else { theme::SELECTED })
+                .min_size(vec2(0.0, 30.0));
+            if ui.add_enabled(on, button).clicked() {
+                *chosen = option;
+            }
+        }
+    });
 }
 
 /// The overlay's key: a click, then the keys to use. Escape leaves it as it was.

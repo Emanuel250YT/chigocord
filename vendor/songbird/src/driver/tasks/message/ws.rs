@@ -9,4 +9,6 @@ pub enum WsMessage {
     SetKeepalive(f64),
     Speaking(bool),
     Deliver(GatewayEvent),
+    /// A message as it goes out, for what the model has no event for.
+    Text(String),
 }

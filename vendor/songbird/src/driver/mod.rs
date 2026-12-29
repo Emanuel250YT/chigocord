@@ -23,6 +23,8 @@ pub(crate) mod tasks;
 pub(crate) mod test_config;
 #[cfg(any(test, feature = "internals"))]
 mod test_impls;
+#[cfg(feature = "receive")]
+pub mod video;
 
 use connection::error::{Error, Result};
 pub use crypto::CryptoMode;

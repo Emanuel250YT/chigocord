@@ -211,6 +211,8 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   H.264 with Windows' own Media Foundation decoder on a thread of its own and plays the
   stream's sound (Opus) over the call at the streamer's volume. Pictures are converted only at
   the size they are drawn, and none while nothing shows the stream.
+- See people's cameras in voice channels and calls, over the call's own connection. The voice
+  server is asked only for the cameras on screen, and pictures are made at the size they are drawn.
 - Streams follow the network: lost packets in the server's reports, or frames backing up, lower
   the bitrate (never under 30%) so frames keep arriving whole at the same size and frame rate;
   it climbs back when the network is clean.
@@ -234,6 +236,13 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
   window of its own, never injected into the game, so it shows over borderless and windowed
   games but not over exclusive full screen. While it is off nothing of it runs, and while it
   has nothing to show it has no window.
+- What you are doing, for others to see (Settings > Activity): games are recognized by their
+  program with Discord's own list, and programs that speak Discord's local RPC (named pipes
+  `discord-ipc-0` to `9`) tell their details, pictures and buttons. It follows the account's
+  option to share its activity: turned off, no program is looked at and no pipe is open.
+- A mini player (Settings > Overlay): the stream you are watching, or the cameras in your call,
+  in a small window over the others while Chigocord is not in front. It never takes the focus,
+  stays out of what is captured, and can be dragged anywhere.
 - Zoom from 50% to 200%, at Discord's levels: Ctrl+mouse wheel or Ctrl+Plus and Ctrl+Minus,
   Ctrl+0 to reset, or the settings; it is remembered.
 - Light on memory: only the pictures on screen are loaded, and those not drawn for 20 seconds
@@ -248,7 +257,7 @@ turned off in **Settings > Updates**. The folder has to be writable, so keep it 
 
 ## Status
 
-Not yet: camera video, threads and forums, favorite GIFs, Lottie stickers, message notifications.
+Not yet: sending your camera, threads and forums, favorite GIFs, Lottie stickers, message notifications.
 
 Screen sharing was tested locally (capture, layout and encoding with `--probe-stream`, NVENC and
 the CPU encoder) but the Go Live protocol is written from the desktop client's behavior and other
@@ -256,6 +265,10 @@ open source clients; it is the part most likely to need fixes against Discord's 
 `debug.log` (next to `settings.json`) records each stream connection, the DAVE transitions and
 whether Discord's server reports receiving the video; it never holds tokens or keys. Attach it to
 [bug reports](https://github.com/Emanuel250YT/chigocord/issues/new/choose).
+
+Receiving cameras was tested against a simulated voice server, without end-to-end encryption, so
+it may need fixes against Discord's too. Spotify's own integration (which goes through a linked
+Spotify account) and programs that speak RPC over a WebSocket are not covered by the activity.
 
 ## Why it starts fast
 
@@ -279,7 +292,7 @@ with it).
 ```bash
 cargo run --release              # the client
 cargo run --release -- --demo    # made-up content, no network, no login
-cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-mention, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-reply, --demo-edit, --demo-delete, --demo-message-menu, --demo-message-actions, --demo-quiet, --language es, --probe-instance [secs] (would this start run or hand over?)
+cargo run --release -- --demo --demo-stage   # also --demo-share, --demo-live, --demo-settings [--settings-page voice], --demo-profile, --demo-mention, --demo-whats-new, --demo-update 42, --demo-login, --demo-mfa, --demo-switcher, --demo-unsaved, --demo-call-window, --demo-group-call, --demo-soundboard, --demo-voice-reactions, --demo-stream-window, --demo-watch, --demo-watch-window, --demo-cameras, --demo-mini, --demo-mini-cameras, --demo-mini-window (the real one, while another program is in front), --demo-overlay, --demo-overlay-chat, --demo-overlay-window (the real see-through window), --demo-reply, --demo-edit, --demo-delete, --demo-message-menu, --demo-message-actions, --demo-quiet, --language es, --probe-instance [secs] (would this start run or hand over?)
 cargo run --release -- --bench   # measure startup and exit
 cargo run --release -- --probe-stream out.h264 5 --all-screens   # capture and encode, no Discord
 cargo run --release -- --probe-screen shot.png   # what screen capture sees on the main monitor
@@ -309,6 +322,11 @@ Every push and pull request runs Clippy, the tests and a build on Windows
   speakers' mix, `src/ringer.rs` synthesizes the ringtones, `src/chimes.rs`
   plays the sounds of people coming and going, and `src/attention.rs` flashes the
   taskbar button and places the incoming-call window.
+- `vendor/songbird/`: songbird 0.6.1 with what receiving video needs (a call has one connection
+  for both); `CHANGES.md` there lists every change.
+- `src/activity/`: what the account is doing. `games.rs` (Discord's list of games, matched
+  against the programs running, which `processes.rs` lists), `rpc.rs` (the local RPC server),
+  `apps.rs` (the names and pictures of applications), `mod.rs` (what is told to Discord, and when).
 - `src/instance.rs`: one Chigocord at a time (a named mutex, and an event a second start sets
   to bring the first to the front).
 - `src/i18n.rs`, `locales/`: the languages. The interface's English text is the key
@@ -317,15 +335,16 @@ Every push and pull request runs Clippy, the tests and a build on Windows
 - `src/overlay.rs`, `src/ui/overlay.rs`: the overlay. The first holds its key
   (`RegisterHotKey`) and a hook on the window in front (`SetWinEventHook`) on one sleeping
   thread, tells full-screen programs apart, and places the window; the second draws the call,
-  the new messages and the chat.
+  the new messages and the chat. `src/ui/mini.rs` is the mini player, placed by the first too.
 - `src/stream/`: screen sharing. `capture.rs` (DXGI duplication, grid, scaling to NV12, pointer),
   `encoder.rs` (Media Foundation H.264 on NVENC, AMF, Quick Sync or the CPU), `rate.rs` (the
   bitrate against packet loss), `rtp.rs` (H.264
   RTP packets, RTCP sender reports and feedback, and the `_rtpsize` transport encryption),
   `connection.rs` (the stream's voice gateway, UDP and DAVE transitions), `mod.rs` (Go Live
   signalling, the capture thread and the preview). Watching: `watch.rs` (the viewer
-  connection), `receive.rs` (RTP back into H.264 frames, RTCP feedback), `decoder.rs` (Media
-  Foundation H.264 decoding).
+  connection), `cameras.rs` (cameras, over the call's connection), `incoming.rs` (what both share),
+  `receive.rs` (RTP back into H.264 frames, RTCP feedback), `decoder.rs` (Media Foundation H.264
+  decoding).
 - `src/settings.rs`, `src/tray.rs`: options, start with Windows, the notification-area icon.
 - `src/accounts.rs`: the accounts kept on this PC (`accounts.json`; their tokens are in Credential
   Manager).

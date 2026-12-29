@@ -76,6 +76,8 @@ pub fn panel(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
 /// loaded a window at a time as it scrolls.
 fn guild_list(app: &mut App, ui: &mut Ui, guild_id: Id, channel: Id) {
     let me = app.store.me_id();
+    // What the account does on this PC shows at once, not when Discord sends it back.
+    let own = me.map(|me| app.store.presence(me)).unwrap_or_default();
     let Some(guild) = app.store.guild(guild_id) else { return };
     let Some(list) = app.store.member_lists.get(&guild_id).filter(|l| !l.rows.is_empty()) else {
         watch(app, guild_id, channel, vec![[0, WINDOW - 1]]);
@@ -92,7 +94,7 @@ fn guild_list(app: &mut App, ui: &mut Ui, guild_id: Id, channel: Id) {
                 Some(ListItem::Group(group)) => heading(ui, rect, &group_title(guild, group)),
                 Some(ListItem::Member(member)) => {
                     let Some(user) = member.user.as_ref() else { continue };
-                    let status = app.store.presences.get(&user.id);
+                    let status = if Some(user.id) == me { Some(&own) } else { app.store.presences.get(&user.id) };
                     let person = Person {
                         user,
                         name: member.nick.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| user.display_name().to_owned()),

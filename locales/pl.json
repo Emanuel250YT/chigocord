@@ -715,5 +715,22 @@
  "WATCHING": "OGLĄDA",
  "What's happening?": "Co słychać?",
  "You don't have any yet: Discord sells them in its Shop.": "Nie masz jeszcze żadnych: Discord sprzedaje je w Sklepie.",
- "{time} elapsed": "minęło {time}"
+ "{time} elapsed": "minęło {time}",
+ "Activity": "Aktywność",
+ "ACTIVITY SHARING": "UDOSTĘPNIANIE AKTYWNOŚCI",
+ "Share what you are doing": "Udostępniaj, co robisz",
+ "Others see the game you are playing and what your programs tell Discord, such as the song you are listening to. It is an option of your account, the same in all your Discord apps.": "Inni widzą grę, w którą grasz, i to, co twoje programy przekazują Discordowi, na przykład piosenkę, której słuchasz. To opcja twojego konta, taka sama we wszystkich twoich aplikacjach Discord.",
+ "GAMES AND PROGRAMS": "GRY I PROGRAMY",
+ "Not running now.": "Teraz nie działa.",
+ "Nothing right now. Games and programs show here while they run, to choose which ones others see.": "Na razie nic. Gry i programy pojawiają się tutaj, gdy działają, aby można było wybrać, które widzą inni.",
+ "Could not save that on your account: {error}": "Nie udało się zapisać tego na twoim koncie: {error}",
+ "MINI PLAYER": "MINIODTWARZACZ",
+ "Keep watching in a small window": "Oglądaj dalej w małym oknie",
+ "While you use another program, the stream you are watching or the cameras in your call go on in the bottom-right corner of the screen. Drag it to move it; double-click it to come back.": "Gdy używasz innego programu, oglądana transmisja lub kamery z twojego połączenia są dalej widoczne w prawym dolnym rogu ekranu. Przeciągnij okno, aby je przesunąć; kliknij dwukrotnie, aby wrócić.",
+ "Size": "Rozmiar",
+ "Small": "Mały",
+ "Medium": "Średni",
+ "Large": "Duży",
+ "Close": "Zamknij",
+ "Go back to Chigocord": "Wróć do Chigocord"
 }

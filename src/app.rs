@@ -20,6 +20,7 @@ use crate::settings::Settings;
 use crate::state::{Pending, Store, View};
 use crate::tray::{Tray, TrayAction};
 use crate::uploads::{OutgoingFile, Progress};
+use crate::stream::cameras::Cameras;
 use crate::stream::capture::Monitor;
 use crate::stream::{self, Quality, StreamEvent};
 use crate::voice::{CallState, VoiceEvent};
@@ -117,6 +118,19 @@ pub struct Watching {
     /// Pictures from the decoder, as big as they are drawn.
     pub preview: Arc<stream::Preview>,
     texture: Option<(u64, egui::TextureHandle)>,
+}
+
+/// The cameras of the call the account is in.
+pub struct CallCameras {
+    pub shared: Arc<Cameras>,
+    /// Each person's newest picture on the GPU.
+    textures: HashMap<Id, Option<(u64, egui::TextureHandle)>>,
+}
+
+impl CallCameras {
+    pub fn new(shared: Arc<Cameras>) -> Self {
+        Self { shared, textures: HashMap::new() }
+    }
 }
 
 /// The account's own Go Live stream.
@@ -256,6 +270,7 @@ pub struct App {
     pub stream_window: Option<(StreamSource, bool)>,
     /// Someone's stream being watched.
     pub watching: Option<Watching>,
+    pub cameras: Option<CallCameras>,
     /// The incoming-call window was moved to its corner.
     pub call_window_placed: bool,
     /// `--demo-call-window`: the demo shows the incoming-call window too (still silent).
@@ -267,6 +282,9 @@ pub struct App {
     pub call_window_inline: bool,
     /// The overlay over games: its key, its messages and its chat.
     pub overlay: crate::ui::overlay::Overlay,
+    pub mini: crate::ui::mini::Mini,
+    /// What the account is doing and what Discord was told of it.
+    pub sharing: crate::activity::Sharing,
     pub muted: bool,
     pub deafened: bool,
     pub settings: Settings,
@@ -420,10 +438,13 @@ impl App {
             call_window_placed: false,
             stream_window: None,
             watching: None,
+            cameras: None,
             demo_call_window: false,
             demo_pointer: None,
             call_window_inline: false,
             overlay: Default::default(),
+            mini: Default::default(),
+            sharing: Default::default(),
             muted: false,
             deafened: false,
             started,
@@ -607,6 +628,7 @@ impl App {
                 QrEvent::LoggedIn(_) => {}
             },
             Event::Gateway(event) => self.gateway(event, ctx),
+            Event::Doing(doing) => self.sharing.doing = doing,
             Event::Messages { channel, before, result } => match result {
                 Ok(messages) => {
                     let newest = messages.first().map(|m| m.id);
@@ -763,6 +785,33 @@ impl App {
         texture
     }
 
+    /// Whose cameras are on in the call the account is in, in the call's order.
+    pub fn cameras_on(&self) -> Vec<Id> {
+        let (Some(call), Some(_)) = (&self.call, &self.cameras) else { return Vec::new() };
+        let me = self.store.me_id();
+        self.store.voice_in(call.channel).into_iter().filter(|state| state.self_video && Some(state.user_id) != me).map(|state| state.user_id).collect()
+    }
+
+    /// Lets go of the pictures of cameras nothing draws any more.
+    pub fn forget_cameras(&mut self) {
+        if let Some(cameras) = &mut self.cameras {
+            let shared = &cameras.shared;
+            cameras.textures.retain(|user, _| shared.of(*user).wanted_width().is_some());
+        }
+    }
+
+    /// `user`'s camera's newest picture on the GPU, drawn `width` points wide: that brings it.
+    pub fn camera_frame(&mut self, ctx: &egui::Context, user: Id, width: f32) -> Option<egui::TextureHandle> {
+        let cameras = self.cameras.as_mut()?;
+        let preview = cameras.shared.of(user);
+        let texture = refresh_texture(ctx, &preview, cameras.textures.entry(user).or_default(), &format!("camera-{user}"));
+        preview.want((width * ctx.pixels_per_point()).round() as u32);
+        if !self.demo {
+            ctx.request_repaint_after(preview.interval());
+        }
+        texture
+    }
+
     /// A view draws `source`'s pictures `width` points wide: pictures are made that big.
     pub fn want_pictures(&self, ctx: &egui::Context, source: StreamSource, width: f32) {
         let pixels = (width * ctx.pixels_per_point()).round() as u32;
@@ -874,6 +923,7 @@ impl App {
                 self.call = Some(Call { guild, channel, state: CallState::Connecting, speaking, chimed });
             }
             VoiceEvent::Left(reason) => {
+                self.cameras = None;
                 if self.call.take().is_some_and(|call| call.chimed) {
                     self.chime(Chime::Disconnected);
                 }
@@ -901,6 +951,7 @@ impl App {
                 }
             }
             VoiceEvent::Notice(text) => self.notify(text),
+            VoiceEvent::Cameras(shared) => self.cameras = Some(CallCameras::new(shared)),
         }
     }
 
@@ -915,7 +966,17 @@ impl App {
     pub fn set_status(&mut self, own: crate::state::OwnStatus) {
         self.store.own = own.clone();
         if !self.demo {
+            self.sharing.hurry();
             self.send(Command::SetStatus { status: if own.status.is_empty() { "online".into() } else { own.status }, custom: own.custom });
+        }
+    }
+
+    /// Whether others see what the account is doing, in all its clients.
+    pub fn share_activity(&mut self, on: bool) {
+        self.store.share_activity = on;
+        self.sharing.hurry();
+        if !self.demo {
+            self.send(Command::ShareActivity(on));
         }
     }
 
@@ -1035,6 +1096,7 @@ impl App {
                     self.folders = Layout::from_discord(&discord_folders);
                 }
                 self.store.apply_ready(*ready);
+                self.sharing.new_session();
                 self.remember_account();
                 // A new session has no member-list subscriptions yet.
                 self.watched_members = None;
@@ -1114,6 +1176,7 @@ impl App {
                 self.store.voice_state_update(*state);
             }
             GatewayEvent::UserSettings(update) => self.store.user_settings(*update),
+            GatewayEvent::Sessions(sessions) => self.store.sessions_replace(sessions),
             // Taken by the session for the voice connection.
             GatewayEvent::VoiceServerUpdate(_) => {}
             GatewayEvent::CallUpsert(call) => self.store.call_upsert(*call),
@@ -1896,6 +1959,7 @@ impl App {
         self.accounts = crate::demo::accounts(&self.store);
         self.call = Some(crate::demo::call());
         self.sounds = crate::demo::sounds();
+        self.sharing.doing = crate::demo::doing();
         self.sync_folders(false);
         if let Some(folder) = self.folders.new_folder(Id(20)) {
             self.folders.move_to_folder(Id(30), folder);

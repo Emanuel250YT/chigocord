@@ -81,6 +81,13 @@ pub struct Settings {
     pub overlay_messages: bool,
     /// How opaque its cards are (0..1).
     pub overlay_opacity: f32,
+    /// What is watched in a call goes on in a small window while Chigocord is not in front.
+    pub mini_player: bool,
+    pub mini_player_size: crate::ui::mini::Size,
+    /// How far in from the screen's bottom-right corner that window is, in points.
+    pub mini_player_offset: [f32; 2],
+    /// Games and programs others never see, by application id, with their names.
+    pub hidden_activities: BTreeMap<u64, String>,
 }
 
 impl Settings {
@@ -138,6 +145,10 @@ impl Default for Settings {
             overlay_voice_talking_only: false,
             overlay_messages: true,
             overlay_opacity: 0.8,
+            mini_player: true,
+            mini_player_size: crate::ui::mini::Size::Medium,
+            mini_player_offset: [16.0, 16.0],
+            hidden_activities: BTreeMap::new(),
             last_version: None,
         }
     }

@@ -63,6 +63,13 @@ pub struct Config {
     pub decode_mode: DecodeMode,
 
     #[cfg(all(feature = "driver", feature = "receive"))]
+    #[derivative(Debug = "ignore")]
+    /// Asks Discord for others' video and takes it (not in upstream songbird).
+    ///
+    /// Defaults to `None`: no video is asked for.
+    pub video: Option<std::sync::Arc<dyn crate::driver::video::VideoSink>>,
+
+    #[cfg(all(feature = "driver", feature = "receive"))]
     /// Configures the amount of time after a user/SSRC is inactive before their decoder state
     /// should be removed.
     ///
@@ -212,6 +219,8 @@ impl Default for Config {
             #[cfg(all(feature = "driver", feature = "receive"))]
             decode_mode: DecodeMode::Decrypt,
             #[cfg(all(feature = "driver", feature = "receive"))]
+            video: None,
+            #[cfg(all(feature = "driver", feature = "receive"))]
             decode_state_timeout: Duration::from_secs(60).into(),
             #[cfg(all(feature = "driver", feature = "receive"))]
             playout_buffer_length: NonZeroU8::new(5).unwrap(),
@@ -261,6 +270,14 @@ impl Config {
     #[must_use]
     pub fn decode_mode(mut self, decode_mode: DecodeMode) -> Self {
         self.decode_mode = decode_mode;
+        self
+    }
+
+    #[cfg(feature = "receive")]
+    /// Sets who takes others' video.
+    #[must_use]
+    pub fn video(mut self, sink: std::sync::Arc<dyn crate::driver::video::VideoSink>) -> Self {
+        self.video = Some(sink);
         self
     }
 
@@ -362,6 +379,7 @@ impl Config {
 
     /// Ensures a global disposer has been set, initializing one if not.
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn initialise_disposer(self) -> Self {
         if self.disposer.is_some() {
             self

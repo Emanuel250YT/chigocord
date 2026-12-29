@@ -184,6 +184,13 @@ impl MemberList {
 pub struct Store {
     pub me: Option<User>,
     pub own: OwnStatus,
+    /// Whether the account shows others what it is doing, an option of Discord's.
+    pub share_activity: bool,
+    /// What the account is doing on this PC (see `activity`), as others see it.
+    pub doing: Vec<Activity>,
+    /// This connection's own session, and the account's clients open now.
+    session: String,
+    sessions: Vec<ClientSession>,
     pub guilds: Vec<Guild>,
     pub dms: Vec<Channel>,
     pub reads: HashMap<Id, ReadMark>,
@@ -310,6 +317,9 @@ impl Store {
         if let Some(settings) = &ready.user_settings {
             self.own = OwnStatus { status: settings.status.clone().unwrap_or_default(), custom: settings.custom_status.clone() };
         }
+        self.share_activity = ready.user_settings.as_ref().and_then(|s| s.show_current_game).unwrap_or(true);
+        self.session = ready.session_id;
+        self.sessions = ready.sessions;
         self.people = users.clone();
         self.relationships = ready
             .relationships
@@ -673,7 +683,16 @@ impl Store {
         let mut presence = self.presences.get(&user).cloned().unwrap_or_default();
         if Some(user) == self.me_id() {
             presence.status = self.own.status();
-            presence.activities.retain(|a| a.kind != 4);
+            // What this PC says now, then what the account's other clients do (Discord may not
+            // have echoed the first yet, or still echo it after it ended).
+            let elsewhere = self.others().flat_map(|session| &session.activities).filter(|a| a.kind != 4);
+            let mut activities: Vec<Activity> = Vec::new();
+            for activity in self.doing.iter().chain(elsewhere) {
+                if !activities.iter().any(|a| a.name.eq_ignore_ascii_case(&activity.name)) {
+                    activities.push(activity.clone());
+                }
+            }
+            presence.activities = activities;
             if let Some(custom) = self.own.custom() {
                 presence.activities.insert(0, custom.activity());
             }
@@ -682,7 +701,27 @@ impl Store {
         presence
     }
 
+    /// The account's other clients.
+    fn others(&self) -> impl Iterator<Item = &ClientSession> {
+        self.sessions.iter().filter(|session| session.session_id != self.session && session.session_id != "all")
+    }
+
+    pub fn sessions_replace(&mut self, sessions: Vec<ClientSession>) {
+        self.sessions = sessions;
+    }
+
+    /// Whether another of the account's clients already tells Discord about this activity, so it
+    /// doesn't show twice: Discord's app always wins, and of two like this one, the first by id.
+    pub fn told_elsewhere(&self, name: &str) -> bool {
+        self.others()
+            .filter(|session| session.client_info.client == "desktop" || session.session_id < self.session)
+            .any(|session| session.activities.iter().any(|a| a.kind != 4 && a.name.eq_ignore_ascii_case(name)))
+    }
+
     pub fn user_settings(&mut self, update: UserSettingsUpdate) {
+        if let Some(share) = update.show_current_game {
+            self.share_activity = share;
+        }
         if let Some(status) = update.status {
             self.own.status = status;
         }
@@ -1373,6 +1412,37 @@ mod tests {
         // One whose time passed no longer shows.
         store.user_settings(update(r#"{"custom_status":{"text":"lunch","expires_at":"2020-01-01T00:00:00.000Z"}}"#));
         assert_eq!(store.presence(Id(1)).activity, None);
+    }
+
+    #[test]
+    fn what_the_account_is_doing_shows_once() {
+        let session = |id: &str, client: &str, activity: &str| {
+            let json = serde_json::json!({ "session_id": id, "client_info": { "client": client }, "activities": [{ "type": 0, "name": activity }] });
+            serde_json::from_value::<ClientSession>(json).unwrap()
+        };
+        let mut store = Store { me: Some(User { id: Id(1), ..Default::default() }), session: "m".into(), ..Default::default() };
+        store.doing = vec![Activity { name: "Factorio".into(), ..Default::default() }];
+        // This session's own echo and the sum of all of them add nothing.
+        store.sessions_replace(vec![session("m", "web", "Old game"), session("all", "unknown", "Old game"), session("p", "mobile", "Chess"), session("d", "desktop", "FACTORIO")]);
+        let names: Vec<String> = store.presence(Id(1)).activities.into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["Factorio", "Chess"]);
+        // Discord's app on this PC already says it; a phone after this session in order does not count.
+        assert!(store.told_elsewhere("Factorio"));
+        assert!(!store.told_elsewhere("Chess"));
+        store.sessions_replace(vec![session("a", "web", "Chess")]);
+        assert!(store.told_elsewhere("Chess") && !store.told_elsewhere("Factorio"));
+    }
+
+    #[test]
+    fn sharing_the_activity_follows_the_accounts_option() {
+        let mut store = Store::default();
+        let update = |json: &str| serde_json::from_str::<UserSettingsUpdate>(json).unwrap();
+        store.user_settings(update(r#"{"show_current_game":true}"#));
+        assert!(store.share_activity);
+        store.user_settings(update(r#"{"theme":"dark"}"#));
+        assert!(store.share_activity);
+        store.user_settings(update(r#"{"show_current_game":false}"#));
+        assert!(!store.share_activity);
     }
 
     #[test]

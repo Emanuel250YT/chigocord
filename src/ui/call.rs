@@ -216,6 +216,7 @@ enum Presence {
 /// The people in a direct message's call (and those being rung), with its controls.
 pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     let rect = ui.max_rect();
+    let cameras = cameras_in(app, channel);
     let in_call = app.call.as_ref().is_some_and(|c| c.channel == channel);
     let speaking = app.call.as_ref().filter(|c| c.channel == channel).map(|c| c.speaking.clone()).unwrap_or_default();
 
@@ -252,28 +253,47 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
     let preview = if in_call { app.stream_preview(ui.ctx()) } else { None };
     let watched = app.watching.as_ref().map(|w| w.user).filter(|user| in_call && people.iter().any(|p| p.0 == *user));
     let streams = usize::from(preview.is_some()) + usize::from(watched.is_some());
-    let slots = people.len() as f32 + streams as f32 * 16.0 / 9.0;
-    let size = ((rect.width() - 48.0 - (slots - 1.0).max(0.0) * gap) / slots.max(1.0)).clamp(40.0, 72.0);
-    let preview_width = size * 16.0 / 9.0;
-    let total = people.len() as f32 * size + streams as f32 * (preview_width + gap) + people.len().saturating_sub(1) as f32 * gap;
+    // With a camera on, everyone takes a tile of a video's shape, as tall as there is room for.
+    let tiled = !cameras.is_empty();
+    let shape = 16.0 / 9.0;
+    let slots = people.len() as f32 * if tiled { shape } else { 1.0 } + streams as f32 * shape;
+    let tallest = if tiled { rect.height() - 24.0 - 72.0 } else { 72.0 };
+    let gaps = if tiled { (people.len() + streams).saturating_sub(1) as f32 } else { (slots - 1.0).max(0.0) };
+    let size = ((rect.width() - 48.0 - gaps * gap) / slots.max(1.0)).clamp(40.0, tallest.max(40.0));
+    let preview_width = size * shape;
+    let slot = if tiled { preview_width } else { size };
+    let total = people.len() as f32 * slot + streams as f32 * (preview_width + gap) + people.len().saturating_sub(1) as f32 * gap;
     // Who is streaming in the call, from their voice states.
     let live: Vec<Id> = app.store.voice_in(channel).into_iter().filter(|s| s.self_stream).map(|s| s.user_id).collect();
     let mut watch = None;
     let mut x = rect.center().x - total / 2.0;
-    let y = rect.top() + 24.0 + 36.0;
+    let y = rect.top() + 24.0 + tallest.max(40.0) / 2.0;
     let me = app.store.me_id();
     let mut ring = None;
     for (id, name, presence) in &people {
-        let face = Rect::from_center_size(pos2(x + size / 2.0, y), vec2(size, size));
-        avatar(ui, face, app.store.person(*id), name);
-        if *presence != Presence::In {
-            ui.painter().circle_filled(face.center(), size / 2.0, Color32::from_black_alpha(150));
+        let tile = Rect::from_center_size(pos2(x + slot / 2.0, y), vec2(slot, size));
+        let side = if tiled { (size * 0.4).max(32.0) } else { size };
+        let face = Rect::from_center_size(tile.center(), vec2(side, side));
+        if tiled {
+            ui.painter().rect_filled(tile, 8.0, theme::SIDEBAR);
+        }
+        if !(cameras.contains(id) && camera_tile(app, ui, tile, *id)) {
+            avatar(ui, face, app.store.person(*id), name);
+            if *presence != Presence::In {
+                ui.painter().circle_filled(face.center(), side / 2.0, Color32::from_black_alpha(150));
+            }
+        }
+        if tiled {
+            name_tag(ui, tile, name);
         }
         if speaking.contains(id) {
-            ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
+            match tiled {
+                true => ui.painter().rect_stroke(tile, 8.0, Stroke::new(3.0, theme::GREEN), StrokeKind::Inside),
+                false => ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN)),
+            };
         }
-        soundboard::paint_reactions(app, ui, *id, face);
-        let response = ui.interact(face, egui::Id::unique(("call-face", *id)), Sense::click());
+        soundboard::paint_reactions(app, ui, *id, tile);
+        let response = ui.interact(tile, egui::Id::unique(("call-face", *id)), Sense::click());
         // Streaming: a LIVE mark under the face that opens their stream.
         if live.contains(id) && Some(*id) != me && watched != Some(*id) {
             let galley = ui.painter().layout_no_wrap(t!("LIVE").to_owned(), theme::bold(9.0), Color32::WHITE);
@@ -297,17 +317,17 @@ pub fn call_area(app: &mut App, ui: &mut Ui, channel: Id) {
             }
             Presence::Away => {
                 // A phone badge: clicking rings them.
-                let badge = face.right_bottom() - vec2(size * 0.16, size * 0.16);
-                ui.painter().circle_filled(badge, size * 0.17, theme::RAIL);
-                ui.painter().circle_filled(badge, size * 0.14, theme::GREEN);
-                paint_glyph(ui, badge, glyph::PHONE, size * 0.16, Color32::WHITE);
+                let badge = face.right_bottom() - vec2(side * 0.16, side * 0.16);
+                ui.painter().circle_filled(badge, side * 0.17, theme::RAIL);
+                ui.painter().circle_filled(badge, side * 0.14, theme::GREEN);
+                paint_glyph(ui, badge, glyph::PHONE, side * 0.16, Color32::WHITE);
                 let response = response.on_hover_text(t!("Ring {name}", name = name)).on_hover_cursor(CursorIcon::PointingHand);
                 if response.clicked() {
                     ring = Some(*id);
                 }
             }
         }
-        x += size + gap;
+        x += slot + gap;
     }
     if let Some(user) = ring {
         app.send(Command::Ring { channel, users: vec![user] });
@@ -402,6 +422,9 @@ fn stream_tile(app: &mut App, ui: &mut Ui, tile: Rect, source: StreamSource, tex
             let scale = (tile.width() / size.x).min(tile.height() / size.y);
             let picture = Rect::from_center_size(tile.center(), size * scale);
             app.want_pictures(ui.ctx(), source, picture.width());
+            if source == StreamSource::Watched {
+                app.mini.drawn(ui, picture);
+            }
             egui::Image::new(egui::load::SizedTexture::from_handle(texture)).corner_radius(8.0).paint_at(ui, picture);
         }
         None => {
@@ -522,8 +545,57 @@ pub fn stream_window(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Whose cameras are on in `channel`, when the account is in that call.
+fn cameras_in(app: &App, channel: Id) -> Vec<Id> {
+    if app.call.as_ref().is_some_and(|call| call.channel == channel) { app.cameras_on() } else { Vec::new() }
+}
+
+/// How tall the call area over a direct message is: more with cameras on, to see them.
+pub fn area_height(app: &App, channel: Id) -> f32 {
+    if cameras_in(app, channel).is_empty() { 190.0 } else { 340.0 }
+}
+
+/// `user`'s camera over the whole tile; `false` while no picture has come.
+fn camera_tile(app: &mut App, ui: &Ui, tile: Rect, user: Id) -> bool {
+    let Some(texture) = app.camera_frame(ui.ctx(), user, tile.width()) else { return false };
+    app.mini.drawn(ui, tile);
+    camera_picture(ui, tile, &texture, 8.0);
+    true
+}
+
+/// A camera's picture filling `tile`, what does not fit left out; one taller than wide (a phone's)
+/// shows whole instead.
+pub fn camera_picture(ui: &Ui, tile: Rect, texture: &egui::TextureHandle, radius: f32) {
+    let size = texture.resolution_vec2();
+    let image = egui::Image::new(egui::load::SizedTexture::from_handle(texture));
+    if size.y > size.x {
+        let scale = (tile.width() / size.x).min(tile.height() / size.y);
+        image.paint_at(ui, Rect::from_center_size(tile.center(), size * scale));
+        return;
+    }
+    image.uv(filling(size, tile.size())).corner_radius(radius).paint_at(ui, tile);
+}
+
+/// The middle part of a picture of `size` with the shape of `into`, in texture coordinates.
+fn filling(size: egui::Vec2, into: egui::Vec2) -> Rect {
+    let scale = (into.x / size.x).max(into.y / size.y);
+    Rect::from_center_size(pos2(0.5, 0.5), into / (size * scale))
+}
+
+/// Whose tile it is, at its bottom left; nothing on tiles too small for it.
+pub fn name_tag(ui: &Ui, tile: Rect, name: &str) {
+    if tile.height() < 60.0 {
+        return;
+    }
+    let room = tile.width() - 28.0;
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), FontId::proportional(12.0), Color32::WHITE);
+    let back = Rect::from_min_size(pos2(tile.left() + 6.0, tile.bottom() - 26.0), vec2(galley.size().x.min(room) + 12.0, 20.0));
+    ui.painter().rect_filled(back, 4.0, Color32::from_black_alpha(160));
+    paint_text(ui, pos2(back.left() + 6.0, back.center().y), name, FontId::proportional(12.0), Color32::WHITE, room);
+}
+
 /// Lays out `count` tiles of 16:9, as big as they fit in `area`, with the last row centered.
-fn tile_grid(area: Rect, count: usize, gap: f32) -> Vec<Rect> {
+pub fn tile_grid(area: Rect, count: usize, gap: f32) -> Vec<Rect> {
     let count = count.max(1);
     let mut best = (0.0, 1, vec2(0.0, 0.0));
     for columns in 1..=count {
@@ -560,18 +632,24 @@ struct Person {
     muted: bool,
     deafened: bool,
     live: bool,
+    camera: bool,
 }
 
 /// Someone's tile in a voice channel. Returns true when their stream's Watch button was clicked.
-fn person_tile(app: &App, ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) -> bool {
+fn person_tile(app: &mut App, ui: &mut Ui, tile: Rect, person: &Person, guild: Option<Id>, me: Option<Id>) -> bool {
     let response = ui.interact(tile, egui::Id::unique(("stage-tile", person.user.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     ui.painter().rect_filled(tile, 8.0, if response.hovered() { theme::SELECTED } else { theme::SIDEBAR });
     let size = (tile.height() * 0.4).clamp(32.0, 112.0);
     let face = Rect::from_center_size(tile.center(), vec2(size, size));
-    avatar(ui, face, Some(&person.user), &person.name);
+    let shown = person.camera && camera_tile(app, ui, tile, person.user.id);
+    if !shown {
+        avatar(ui, face, Some(&person.user), &person.name);
+    }
     if person.speaking {
         ui.painter().rect_stroke(tile, 8.0, Stroke::new(3.0, theme::GREEN), StrokeKind::Inside);
-        ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
+        if !shown {
+            ui.painter().circle_stroke(face.center(), size / 2.0 + 3.0, Stroke::new(3.0, theme::GREEN));
+        }
     }
     let mut watch = false;
     if person.live {
@@ -628,6 +706,7 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
     let speaking = app.call.as_ref().filter(|c| c.channel == channel).map(|c| c.speaking.clone()).unwrap_or_default();
     let me = app.store.me_id();
     let preview = if in_call { app.stream_preview(ui.ctx()) } else { None };
+    let cameras = cameras_in(app, channel);
     let mut people: Vec<Person> = app
         .store
         .voice_in(channel)
@@ -640,6 +719,7 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
                 muted: state.self_mute || state.mute,
                 deafened: state.self_deaf || state.deaf,
                 live: state.self_stream,
+                camera: cameras.contains(&state.user_id),
                 name,
             }
         })
@@ -650,7 +730,7 @@ pub fn stage(app: &mut App, ui: &mut Ui, guild: Option<Id>, channel: Id) {
         && !people.iter().any(|p| p.user.id == own.id)
     {
         let name = own.display_name().to_owned();
-        people.insert(0, Person { speaking: speaking.contains(&own.id), muted: app.muted, deafened: app.deafened, live: false, user: own, name });
+        people.insert(0, Person { speaking: speaking.contains(&own.id), muted: app.muted, deafened: app.deafened, live: false, camera: false, user: own, name });
     }
 
     let mut area = Rect::from_min_max(rect.min + vec2(16.0, 16.0), pos2(rect.right() - 16.0, rect.bottom() - 84.0));
@@ -885,5 +965,28 @@ pub fn incoming_call(app: &mut App, ctx: &egui::Context) {
             app.send(Command::DeclineCall(channel));
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::call::*;
+
+    #[test]
+    fn cameras_fill_their_tile_from_the_middle() {
+        // The same shape: all of it.
+        assert_eq!(filling(vec2(640.0, 360.0), vec2(320.0, 180.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+        // A 4:3 camera in a 16:9 tile loses an eighth above and below, and nothing at the sides.
+        assert_eq!(filling(vec2(640.0, 480.0), vec2(320.0, 180.0)), Rect::from_min_max(pos2(0.0, 0.125), pos2(1.0, 0.875)));
+    }
+
+    #[test]
+    fn tiles_stay_inside_their_area() {
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 225.0));
+        for count in 1..=4 {
+            let tiles = tile_grid(area, count, 2.0);
+            assert_eq!(tiles.len(), count);
+            assert!(tiles.iter().all(|tile| area.expand(0.5).contains_rect(*tile)), "{count}: {tiles:?}");
+        }
     }
 }
