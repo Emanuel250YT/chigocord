@@ -38,6 +38,8 @@ const MOST_PROGRAMS: usize = 32;
 const PACE: Duration = Duration::from_secs(4);
 /// How long looking up an activity's name and pictures may take before it shows without them.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// How long to wait before looking an application up again after no answer.
+const AGAIN: Duration = Duration::from_secs(15);
 
 /// What a connected program says it is doing.
 #[derive(Debug, PartialEq)]
@@ -229,7 +231,17 @@ async fn serve(
             _ = tokio::time::sleep_until(turn), if wanted.is_some() => {
                 let Some((process, activity)) = wanted.take() else { continue };
                 turn = Instant::now() + PACE;
-                let Ok(Ok(app)) = tokio::time::timeout(PATIENCE, apps.application(client)).await else { continue };
+                let app = match tokio::time::timeout(PATIENCE, apps.application(client)).await {
+                    Ok(Ok(app)) => app,
+                    Ok(Err(Missing::Unknown)) => continue,
+                    // Programs often say something once: it waits here for the next try. Nothing
+                    // newer came meanwhile, as messages are read by this same loop.
+                    Ok(Err(Missing::Unreachable)) | Err(_) => {
+                        wanted = Some((process, activity));
+                        turn = Instant::now() + AGAIN;
+                        continue;
+                    }
+                };
                 let doing = resolve(&activity, &app, &*apps).await;
                 let _ = leaving.said.send(Said { connection, connected, process, doing: Some(doing) });
             }
@@ -385,11 +397,32 @@ mod tests {
         }
     }
 
+    /// Discord out of reach for the first tries, then as `Apps`.
+    struct Late(std::sync::atomic::AtomicU32);
+
+    #[async_trait]
+    impl Lookup for Late {
+        async fn application(&self, id: Id) -> Result<Arc<Application>, Missing> {
+            match self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)) {
+                Ok(_) => Err(Missing::Unreachable),
+                Err(_) => Apps.application(id).await,
+            }
+        }
+
+        async fn picture(&self, id: Id, name: &str) -> Option<String> {
+            Apps.picture(id, name).await
+        }
+    }
+
     /// A program connected to a server of its own.
     fn connect() -> (Messages<tokio::io::DuplexStream>, tokio::sync::mpsc::UnboundedReceiver<Said>) {
+        connect_with(Arc::new(Apps))
+    }
+
+    fn connect_with(apps: Arc<dyn Lookup>) -> (Messages<tokio::io::DuplexStream>, tokio::sync::mpsc::UnboundedReceiver<Said>) {
         let (ours, theirs) = tokio::io::duplex(256 * 1024);
         let (said, heard) = unbounded_channel();
-        tokio::spawn(serve(theirs, (1, Some(30)), Arc::new(json!({ "id": "5", "username": "ana" })), Arc::new(Apps), said));
+        tokio::spawn(serve(theirs, (1, Some(30)), Arc::new(json!({ "id": "5", "username": "ana" })), apps, said));
         (Messages { stream: ours, read: Vec::new() }, heard)
     }
 
@@ -478,6 +511,18 @@ mod tests {
         assert_eq!((&shaped["buttons"], &shaped["metadata"]), (&json!(["Site"]), &json!({ "button_urls": ["https://a.b"] })));
         assert_eq!(shaped["party"], json!({ "size": [2, 5], "id": "p" }));
         assert!(!shaped.contains_key("state") && !shaped.contains_key("secrets") && !shaped.contains_key("anything"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_program_said_once_waits_for_discord() {
+        // The greeting and two tries find no one.
+        let (mut program, mut heard) = connect_with(Arc::new(Late(3.into())));
+        program.send(HANDSHAKE, &json!({ "v": 1, "client_id": "7" })).await.unwrap();
+        assert_eq!(program.next().await.unwrap().1["evt"], "READY");
+        let before = Instant::now();
+        program.send(FRAME, &set(json!({ "state": "In Lobby" }))).await;
+        assert_eq!(heard.recv().await.unwrap().doing.unwrap().json["state"], "In Lobby");
+        assert!(before.elapsed() >= AGAIN * 2);
     }
 
     #[tokio::test]

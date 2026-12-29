@@ -208,7 +208,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     match action {
         Some(Action::Close) => (app.mini.on, app.mini.closed) = (false, true),
         Some(Action::GoBack) => {
-            app.mini.on = false;
+            // Leaving starts over too: the focus is still on its way back, and it must not show
+            // again meanwhile.
+            (app.mini.on, app.mini.away) = (false, None);
             app.settings_open = false;
             app.open_call_view();
             use egui::ViewportCommand;
