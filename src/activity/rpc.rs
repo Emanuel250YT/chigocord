@@ -268,7 +268,7 @@ async fn resolve(activity: &Value, app: &Application, apps: &dyn Lookup) -> Doin
         activity.insert("assets".into(), pictures.into());
     }
     let name = activity["name"].as_str().unwrap_or(&app.name).to_owned();
-    Doing { id: app.id, name, icon: app.icon.clone(), json: activity.into() }
+    Doing { id: app.id, name, also: Vec::new(), icon: app.icon.clone(), json: activity.into() }
 }
 
 /// Only what Discord shows of an activity, within its limits: one field out of place and Discord

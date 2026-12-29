@@ -743,30 +743,29 @@ fn activity(app: &mut App, ui: &mut Ui, settings: &mut crate::settings::Settings
         app.share_activity(share);
     }
     section(ui, t!("GAMES AND PROGRAMS"));
-    // What is running, then what was hidden before.
-    let mut listed: Vec<(u64, String, String)> = Vec::new();
-    if share {
-        for doing in &app.sharing.doing {
-            listed.push((doing.id.0, doing.name.clone(), doing.activity().line().unwrap_or_default()));
-        }
-    }
-    for (id, name) in &settings.hidden_activities {
-        if !listed.iter().any(|(listed, ..)| listed == id) {
-            listed.push((*id, name.clone(), t!("Not running now.").to_owned()));
-        }
-    }
-    if listed.is_empty() {
+    // What is running, then what was hidden before (once, whatever applications it has).
+    let running: &[crate::activity::Doing] = if share { &app.sharing.doing } else { &[] };
+    let hidden = &mut settings.hidden_activities;
+    let listed: Vec<u64> = running.iter().flat_map(|doing| doing.entries(hidden)).collect();
+    let resting: std::collections::BTreeSet<String> = hidden.iter().filter(|(id, _)| !listed.contains(id)).map(|(_, name)| name.clone()).collect();
+    if running.is_empty() && resting.is_empty() {
         let text = t!("Nothing right now. Games and programs show here while they run, to choose which ones others see.");
         ui.label(RichText::new(text).size(13.0).color(theme::MUTED));
     }
-    for (id, name, line) in listed {
-        let mut shown = !settings.hidden_activities.contains_key(&id);
-        if row(ui, &name, &line, &mut shown, share) {
+    for doing in running {
+        let mut shown = doing.entries(hidden).is_empty();
+        if row(ui, &doing.name, &doing.activity().line().unwrap_or_default(), &mut shown, share) {
             if shown {
-                settings.hidden_activities.remove(&id);
+                doing.unhide(hidden);
             } else {
-                settings.hidden_activities.insert(id, name);
+                doing.hide(hidden);
             }
+        }
+    }
+    for name in resting {
+        let mut shown = false;
+        if row(ui, &name, t!("Not running now."), &mut shown, share) {
+            hidden.retain(|_, other| *other != name);
         }
     }
 }

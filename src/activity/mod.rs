@@ -35,10 +35,16 @@ pub struct Doing {
     /// The game's or program's application.
     pub id: Id,
     pub name: String,
+    /// The same game's other applications: one that speaks for itself often does it as another
+    /// than the one its program is found by.
+    pub also: Vec<Id>,
     pub icon: Option<String>,
     /// The activity as the gateway takes it.
     pub json: Value,
 }
+
+/// What the person keeps to themselves: applications, with the name each was hidden under.
+type Hidden = BTreeMap<u64, String>;
 
 impl Doing {
     /// As it shows on a profile.
@@ -46,6 +52,29 @@ impl Doing {
         let mut activity: Activity = serde_json::from_value(self.json.clone()).unwrap_or_default();
         activity.icon = self.icon.clone();
         activity
+    }
+
+    fn ids(&self) -> impl Iterator<Item = u64> {
+        std::iter::once(self.id.0).chain(self.also.iter().map(|id| id.0))
+    }
+
+    /// The entries of `hidden` about this, by application or by name, with what was hidden along
+    /// with them. Any at all hides it: a game must not come back under its other application.
+    pub fn entries(&self, hidden: &Hidden) -> Vec<u64> {
+        let names: Vec<&String> =
+            hidden.iter().filter(|(id, name)| self.ids().any(|own| own == **id) || same_name(name, &self.name)).map(|(_, name)| name).collect();
+        hidden.iter().filter(|(_, name)| names.iter().any(|other| same_name(other, name))).map(|(id, _)| *id).collect()
+    }
+
+    /// Hides every application of it, under one name.
+    pub fn hide(&self, hidden: &mut Hidden) {
+        let name = self.entries(hidden).first().and_then(|id| hidden.get(id)).unwrap_or(&self.name).clone();
+        hidden.extend(self.ids().map(|id| (id, name.clone())));
+    }
+
+    pub fn unhide(&self, hidden: &mut Hidden) {
+        let entries = self.entries(hidden);
+        hidden.retain(|id, _| !entries.contains(id));
     }
 }
 
@@ -112,23 +141,27 @@ async fn track(rest: Rest, user: Value, report: impl Fn(Vec<Doing>) + Send) {
     let mut look = tokio::time::interval(LOOK);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            Some(change) = said.recv() => {
-                match change.doing {
-                    Some(_) => programs.insert(change.connection, change),
-                    None => programs.remove(&change.connection),
-                };
-            }
-            _ = look.tick() => {
-                // The scanner goes to the blocking thread and comes back.
-                let mut looking = std::mem::take(&mut scanner);
-                let looked = tokio::task::spawn_blocking(move || {
-                    let playing = looking.look();
-                    (looking, playing)
-                });
-                if let Ok((back, found)) = looked.await {
-                    (scanner, playing) = (back, found);
+        let looking = tokio::select! {
+            Some(change) = said.recv() => match change.doing {
+                // Which game a program is has to be known before anything of it is told: it may
+                // be hidden under the application it is found by.
+                Some(_) => programs.insert(change.connection, change).is_none(),
+                None => {
+                    programs.remove(&change.connection);
+                    false
                 }
+            },
+            _ = look.tick() => true,
+        };
+        if looking {
+            // The scanner goes to the blocking thread and comes back.
+            let mut looking = std::mem::take(&mut scanner);
+            let looked = tokio::task::spawn_blocking(move || {
+                let playing = looking.look();
+                (looking, playing)
+            });
+            if let Ok((back, found)) = looked.await {
+                (scanner, playing) = (back, found);
             }
         }
         let now = merge(&programs, &playing);
@@ -158,15 +191,24 @@ fn merge(programs: &BTreeMap<u64, Said>, playing: &[Playing]) -> Vec<Doing> {
         }
     }
     for Playing { process, game, started } in playing {
-        let spoken_for = programs.values().any(|said| said.process == Some(*process));
-        if spoken_for || all.iter().any(|other| other.id == game.id || same_name(&other.name, &game.name)) {
+        let mut spoken_for = false;
+        for other in &mut all {
+            let speaks = programs.values().any(|said| said.process == Some(*process) && said.doing.as_ref().is_some_and(|doing| doing.id == other.id));
+            if speaks || other.id == game.id || same_name(&other.name, &game.name) {
+                spoken_for = true;
+                if other.id != game.id && !other.also.contains(&game.id) {
+                    other.also.push(game.id);
+                }
+            }
+        }
+        if spoken_for {
             continue;
         }
         let mut json = json!({ "name": game.name, "type": 0, "application_id": game.id.to_string() });
         if let Some(started) = started {
             json["timestamps"] = json!({ "start": started });
         }
-        all.push(Doing { id: game.id, name: game.name.clone(), icon: game.icon.clone(), json });
+        all.push(Doing { id: game.id, name: game.name.clone(), also: Vec::new(), icon: game.icon.clone(), json });
     }
     all
 }
@@ -294,8 +336,18 @@ pub fn logic(app: &mut App, ctx: &egui::Context) {
             app.send(Command::TrackActivity(user));
         }
     }
+    // An application just found to be of something hidden is hidden for good: later it may show
+    // on its own, with nothing to tell what it is of.
+    let hidden = &app.settings.hidden_activities;
+    if app.sharing.doing.iter().any(|doing| !doing.entries(hidden).is_empty() && !doing.ids().all(|id| hidden.contains_key(&id))) {
+        let mut settings = app.settings.clone();
+        for doing in app.sharing.doing.iter().filter(|doing| !doing.entries(hidden).is_empty()) {
+            doing.hide(&mut settings.hidden_activities);
+        }
+        app.set_settings(settings);
+    }
     let shown: Vec<Doing> = if app.store.share_activity {
-        app.sharing.doing.iter().filter(|doing| !app.settings.hidden_activities.contains_key(&doing.id.0)).cloned().collect()
+        app.sharing.doing.iter().filter(|doing| doing.entries(&app.settings.hidden_activities).is_empty()).cloned().collect()
     } else {
         Vec::new()
     };
@@ -358,7 +410,7 @@ mod tests {
 
     fn said(connection: u64, process: u32, id: u64, name: &str) -> (u64, Said) {
         let json = json!({ "name": name, "type": 0, "application_id": id.to_string(), "state": "In Lobby" });
-        (connection, Said { connection, process: Some(process), doing: Some(Doing { id: Id(id), name: name.into(), icon: None, json }) })
+        (connection, Said { connection, process: Some(process), doing: Some(Doing { id: Id(id), name: name.into(), also: Vec::new(), icon: None, json }) })
     }
 
     #[test]
@@ -371,6 +423,31 @@ mod tests {
         let alone = merge(&BTreeMap::new(), &found[..1]);
         assert_eq!(alone[0].json, json!({ "name": "League of Legends", "type": 0, "application_id": "1", "timestamps": { "start": 5 } }));
         assert_eq!(alone[0].activity().line().as_deref(), Some("Playing League of Legends"));
+    }
+
+    #[test]
+    fn what_is_hidden_stays_hidden_under_its_other_application() {
+        let found = [playing(10, 1, "League of Legends", 5), playing(12, 3, "Editor", 7)];
+        // One speaks under the same name, the other from the same program under another name.
+        let programs = BTreeMap::from([said(0, 99, 50, "league of legends"), said(1, 12, 51, "Some Editor")]);
+        let silent = merge(&BTreeMap::new(), &found);
+        let speaking = merge(&programs, &found);
+        assert_eq!(speaking.iter().map(|doing| (doing.id.0, doing.also.clone())).collect::<Vec<_>>(), [(51, vec![Id(3)]), (50, vec![Id(1)])]);
+        let hides = |hidden: &Hidden, all: &[Doing]| all.iter().map(|doing| !doing.entries(hidden).is_empty()).collect::<Vec<_>>();
+
+        // Hidden before it speaks, and hidden while it does.
+        let mut hidden = Hidden::new();
+        silent.iter().for_each(|doing| doing.hide(&mut hidden));
+        assert_eq!(hides(&hidden, &speaking), [true, true]);
+        let mut hidden = Hidden::new();
+        speaking.iter().for_each(|doing| doing.hide(&mut hidden));
+        assert_eq!(hides(&hidden, &silent), [true, true]);
+        assert_eq!(hides(&hidden, &merge(&BTreeMap::new(), &[playing(5, 7, "Factorio", 1)])), [false]);
+
+        // Showing it again leaves nothing of it behind, whichever application it has now.
+        silent[1].unhide(&mut hidden);
+        assert_eq!(hides(&hidden, &speaking), [false, true]);
+        assert_eq!(hidden.into_keys().collect::<Vec<_>>(), [1, 50]);
     }
 
     #[test]

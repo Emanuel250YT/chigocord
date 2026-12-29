@@ -91,6 +91,11 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
+/// An option that shows something to others: anything there but `true` is a no.
+fn clear_yes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    serde_json::Value::deserialize(d).map(|value| Some(value == serde_json::Value::Bool(true)))
+}
+
 /// Permission bit sets arrive as decimal strings (they no longer fit in a JSON number).
 fn permissions<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     struct PermVisitor;
@@ -878,8 +883,8 @@ pub struct LegacyUserSettings {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub custom_status: Option<CustomStatus>,
-    /// "Display current activity as a status message"; on unless it says otherwise.
-    #[serde(default)]
+    /// "Display current activity as a status message".
+    #[serde(default, deserialize_with = "clear_yes")]
     pub show_current_game: Option<bool>,
 }
 
@@ -890,7 +895,7 @@ pub struct UserSettingsUpdate {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub custom_status: Option<Option<CustomStatus>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "clear_yes")]
     pub show_current_game: Option<bool>,
 }
 

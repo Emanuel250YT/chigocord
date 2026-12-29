@@ -316,8 +316,9 @@ impl Store {
 
         if let Some(settings) = &ready.user_settings {
             self.own = OwnStatus { status: settings.status.clone().unwrap_or_default(), custom: settings.custom_status.clone() };
+            // Only a clear yes shares anything. Without the settings, what was known stays.
+            self.share_activity = settings.show_current_game == Some(true);
         }
-        self.share_activity = ready.user_settings.as_ref().and_then(|s| s.show_current_game).unwrap_or(true);
         self.session = ready.session_id;
         self.sessions = ready.sessions;
         self.people = users.clone();
@@ -1442,6 +1443,23 @@ mod tests {
         store.user_settings(update(r#"{"theme":"dark"}"#));
         assert!(store.share_activity);
         store.user_settings(update(r#"{"show_current_game":false}"#));
+        assert!(!store.share_activity);
+
+        // Connecting again: with the settings missing nothing changes, and only a yes is a yes.
+        let ready = |settings: &str| serde_json::from_str(&format!(r#"{{"user":{{"id":"1"}},"session_id":"s"{settings}}}"#)).unwrap();
+        store.apply_ready(ready(""));
+        assert!(!store.share_activity);
+        store.apply_ready(ready(r#","user_settings":{"status":"online","show_current_game":true}"#));
+        assert!(store.share_activity);
+        store.apply_ready(ready(""));
+        assert!(store.share_activity);
+        for unclear in [r#"{"status":"online"}"#, r#"{"show_current_game":null}"#, r#"{"show_current_game":"yes"}"#] {
+            store.share_activity = true;
+            store.apply_ready(ready(&format!(r#","user_settings":{unclear}"#)));
+            assert!(!store.share_activity, "{unclear}");
+        }
+        store.share_activity = true;
+        store.user_settings(update(r#"{"show_current_game":1}"#));
         assert!(!store.share_activity);
     }
 
