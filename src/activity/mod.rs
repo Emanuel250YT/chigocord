@@ -9,7 +9,7 @@ pub mod games;
 mod processes;
 mod rpc;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -204,6 +204,20 @@ struct Seen {
     /// Every program looked up, by process id, and the game it is of: also those without a
     /// window, and each of a game's.
     programs: HashMap<u32, Option<Id>>,
+    /// The programs running that could not be looked up (the list of games was not there).
+    unknown: HashSet<u32>,
+}
+
+impl Seen {
+    /// The games of the programs behind what `said` says, and whether that is all of them.
+    fn games(&self, said: &Said) -> (Vec<Id>, bool) {
+        let connected = said.connected.and_then(|process| self.programs.get(&process));
+        let claimed = said.process.and_then(|process| self.programs.get(&process));
+        // The one connected runs for certain, so it has to be known. The one it says it speaks
+        // for may not run here at all (a program inside a sandbox numbers its own).
+        let all = connected.is_some() && said.process.is_none_or(|process| !self.unknown.contains(&process));
+        ([connected, claimed].into_iter().flatten().flatten().copied().collect(), all)
+    }
 }
 
 /// Everything being done: what programs say, then the games no program speaks for. A game often
@@ -217,9 +231,9 @@ fn merge(programs: &BTreeMap<u64, Said>, seen: &Seen) -> Vec<Doing> {
             all.push(doing.clone());
             all.len() - 1
         });
-        let of: Vec<Option<Id>> = [said.connected, said.process].into_iter().flatten().filter_map(|process| seen.programs.get(&process).copied()).collect();
-        all[index].unsure |= of.is_empty();
-        of.into_iter().flatten().for_each(|game| all[index].is_also(game));
+        let (games, sure) = seen.games(said);
+        all[index].unsure |= !sure;
+        games.into_iter().for_each(|game| all[index].is_also(game));
     }
     for Playing { game, started, .. } in &seen.playing {
         let mut spoken_for = false;
@@ -269,13 +283,14 @@ impl Scanner {
                 self.learn(&list, new);
             }
         }
-        let running: std::collections::HashSet<(u32, String)> = running.into_iter().collect();
+        let running: HashSet<(u32, String)> = running.into_iter().collect();
         self.known.retain(|program, _| running.contains(program));
         let programs = self.known.iter().map(|((process, _), playing)| (*process, playing.as_ref().map(|playing| playing.game.id))).collect();
+        let unknown = running.iter().filter(|program| !self.known.contains_key(*program)).map(|(process, _)| *process).collect();
         let mut games: Vec<Playing> = self.known.values().flatten().cloned().collect();
         if games.is_empty() {
             self.front.clear();
-            return Seen { playing: games, programs };
+            return Seen { playing: games, programs, unknown };
         }
         let windows = processes::with_window();
         games.retain(|playing| windows.contains(&playing.process));
@@ -283,7 +298,7 @@ impl Scanner {
         if let Some(playing) = games.iter().find(|playing| playing.process == front) {
             self.front.insert(playing.game.id, Instant::now());
         }
-        Seen { playing: order(games, &self.front), programs }
+        Seen { playing: order(games, &self.front), programs, unknown }
     }
 
     fn learn(&mut self, list: &str, new: Vec<(u32, String)>) {
@@ -440,13 +455,13 @@ mod tests {
     fn said(connection: u64, process: u32, id: u64, name: &str) -> (u64, Said) {
         let json = json!({ "name": name, "type": 0, "application_id": id.to_string(), "state": "In Lobby" });
         let doing = Doing { id: Id(id), name: name.into(), also: Vec::new(), unsure: false, icon: None, json };
-        (connection, Said { connection, connected: None, process: Some(process), doing: Some(doing) })
+        (connection, Said { connection, connected: Some(process), process: Some(process), doing: Some(doing) })
     }
 
     /// A look that found these games and looked `others` up too.
     fn seen(playing: &[Playing], others: &[(u32, Option<u64>)]) -> Seen {
         let programs = playing.iter().map(|playing| (playing.process, Some(playing.game.id))).chain(others.iter().map(|(process, game)| (*process, game.map(Id))));
-        Seen { playing: playing.to_vec(), programs: programs.collect() }
+        Seen { playing: playing.to_vec(), programs: programs.collect(), unknown: HashSet::new() }
     }
 
     #[test]
@@ -495,9 +510,19 @@ mod tests {
         // From one without a window, or that is not the one the game shows by.
         assert!(!shows(speaking(), &seen(&[], &[(12, Some(3))])));
         assert!(!shows(speaking(), &seen(&[playing(10, 3, "Editor", 7)], &[(12, Some(3))])));
-        // Whatever program it says it speaks for, the one connected counts too.
-        let (connection, other) = speaking();
-        assert!(!shows((connection, Said { connected: Some(13), ..other }), &seen(&[], &[(12, None), (13, Some(3))])));
+        // The one connected and the one it says it speaks for: either can be the hidden game's.
+        let from = |connected: Option<u32>, process: Option<u32>| (1, Said { connected, process, ..speaking().1 });
+        assert!(!shows(from(Some(13), Some(12)), &seen(&[], &[(12, None), (13, Some(3))])));
+        assert!(!shows(from(Some(13), Some(12)), &seen(&[], &[(12, Some(3)), (13, None)])));
+
+        // One of them known does not make up for the other.
+        let one = |unknown: u32, known: u32| Seen { unknown: HashSet::from([unknown]), ..seen(&[], &[(known, None)]) };
+        assert!(!shows(from(Some(13), Some(12)), &one(13, 12)));
+        assert!(!shows(from(Some(13), Some(12)), &one(12, 13)));
+        assert!(!shows(from(None, Some(12)), &seen(&[], &[(12, None)])));
+        // It may speak for no program, or for one that does not run here.
+        assert!(shows(from(Some(13), None), &seen(&[], &[(13, None)])));
+        assert!(shows(from(Some(13), Some(12)), &seen(&[], &[(13, None)])));
 
         // Not looked up yet (no list of games, say): it waits, unless nothing is hidden.
         assert!(!shows(speaking(), &Seen::default()));
@@ -514,6 +539,9 @@ mod tests {
         let seen = scanner.look();
         assert!(!seen.playing.iter().any(|playing| playing.process == own));
         assert_eq!(seen.programs[&own], Some(Id(3)));
+        // Every other one was either looked up or, without the list of games, is known not to be.
+        assert!(!seen.unknown.contains(&own) && seen.programs.keys().all(|process| !seen.unknown.contains(process)));
+        assert_eq!(seen.unknown.is_empty(), scanner.had_list);
     }
 
     #[test]
